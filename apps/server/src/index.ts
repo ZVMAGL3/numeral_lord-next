@@ -18,7 +18,7 @@ import type {
   TerrainCatalog,
   UnitCatalog
 } from "@numeral-lord/game-core/node";
-import { RelayRoom, Server, WebSocketTransport, type Client } from "colyseus";
+import { CloseCode, Room, Server, WebSocketTransport, type Client } from "colyseus";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -26,11 +26,13 @@ import { SafeLobbyRoom } from "./lobby-room.js";
 import {
   initializeWorkshopStore,
   isWorkshopEnabled,
+  resolvePlayerIdentity,
   saveUploadedTerrainAsset,
   startWorkshopAssetCleanupScheduler,
   WorkshopInputError,
   WorkshopRoom,
-  unavailableTerrainModIds
+  unavailableTerrainModIds,
+  type WorkshopUserIdentity
 } from "./workshop.js";
 import { defaultWorkshopDataDirectory, getTerrainAssetContentType, workshopTerrainAssetDirectory } from "./workshop-assets.js";
 
@@ -53,18 +55,34 @@ export { getLegalIntents };
  */
 export const MAX_CLIENT_MESSAGE_BYTES = 1024 * 1024;
 const MAX_TERRAIN_ASSET_BYTES = 128 * 1024;
-const REPLACED_BROWSER_SESSION_CLOSE_CODE = 4001;
+const CONTROLLER_RECONNECT_GRACE_MS = 4_000;
 
 interface MutableLobbyMember {
-  sessionId: string;
-  accountId: string;
-  displayName: string;
-  connected: boolean;
+  readonly accountId: string;
+  readonly displayName: string;
+  controllerSessionId: string | null;
+  recovery?: ControllerRecovery;
   seat: number | null;
   participating: boolean;
   playerColorId: string | null;
   ready: boolean;
   joinOrder: number;
+}
+
+interface RoomConnection {
+  readonly member: MutableLobbyMember;
+  readonly reconnectKey: string | undefined;
+}
+
+interface ControllerRecovery {
+  readonly sessionId: string;
+  readonly reconnectKey: string | undefined;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+interface ControlHandoff {
+  readonly handoffId: number;
+  readonly sequence: number;
 }
 
 interface CachedHostSnapshot {
@@ -80,17 +98,17 @@ interface RoomCreateOptions {
 }
 
 /** Relay metadata used by the browser to keep player ownership deterministic. */
-export class PvpRelayRoom extends RelayRoom {
+export class PvpRelayRoom extends Room {
   private static readonly ROOM_SYNC_COOLDOWN_MS = 750;
 
-  private hostSessionId: string | undefined;
-  /**
-   * A newly elected host is only authoritative after the server has queued
-   * the cached board state to that socket. This prevents a stale local board
-   * from winning the host-migration race.
-   */
+  private hostAccountId: string | undefined;
   private authoritativeHostSessionId: string | undefined;
   private readonly members = new Map<string, MutableLobbyMember>();
+  private readonly connections = new Map<string, RoomConnection>();
+  private readonly controlHandoffs = new Map<string, ControlHandoff>();
+  private readonly freshSnapshotReceivers = new Map<string, number>();
+  private nextHandoffId = 0;
+  allowReconnectionTime = 0;
   private readonly lastRoomSyncAtBySession = new Map<string, number>();
   private phase: LobbyRoomState["phase"] = "lobby";
   private mapPlayerCount = 0;
@@ -107,6 +125,14 @@ export class PvpRelayRoom extends RelayRoom {
   private latestHostSnapshot: CachedHostSnapshot | undefined;
   /** Re-sendable initial state seed if the first host disappears before its first snapshot. */
   private matchStartPayload: MatchStartPayload | undefined;
+
+  private get hostSessionId(): string | undefined {
+    return this.hostAccountId ? this.members.get(this.hostAccountId)?.controllerSessionId ?? undefined : undefined;
+  }
+
+  override async onAuth(_client: Client, options: Record<string, unknown>): Promise<WorkshopUserIdentity> {
+    return resolvePlayerIdentity(options.name);
+  }
 
   override onCreate(options: RoomCreateOptions): void {
     if (typeof options.mapCode !== "string" || options.mapCode.trim() === "") {
@@ -140,8 +166,8 @@ export class PvpRelayRoom extends RelayRoom {
     // authority for board rules in the host client.
     this.onMessage("player-intent", (client, rawPayload: unknown = {}) => {
       const payload = isRecord(rawPayload) ? rawPayload : {};
-      const member = this.members.get(client.sessionId);
-      if (this.phase !== "playing" || this.authoritativeHostSessionId !== this.hostSessionId
+      const member = this.controllingMember(client.sessionId);
+      if (this.phase !== "playing" || !this.authoritativeHostSessionId
         || !member?.participating || member.seat === null) {
         const commandId = isRecord(payload.command) && typeof payload.command.commandId === "string"
           ? payload.command.commandId
@@ -150,7 +176,7 @@ export class PvpRelayRoom extends RelayRoom {
           roomId: this.roomId,
           sessionId: client.sessionId,
           phase: this.phase,
-          isAuthoritativeHost: this.authoritativeHostSessionId === this.hostSessionId,
+          hasAuthoritativeHost: this.authoritativeHostSessionId !== undefined,
           participating: member?.participating ?? false,
           seat: member?.seat ?? null,
           commandId
@@ -223,15 +249,22 @@ export class PvpRelayRoom extends RelayRoom {
       // Local-first command replication keeps snapshots out of the normal
       // action path. Only initial join, handoff, or explicit conflict repair
       // fans a full board out to the room.
+      const outgoing = { ...snapshot.payload, serverSentAtEpochMs: receivedAtEpochMs };
       if (payload.cacheOnly !== true || payload.reconcile === true) {
-        this.broadcast("host-snapshot", {
-          ...snapshot.payload,
-          serverSentAtEpochMs: receivedAtEpochMs
-        }, { except: client });
+        this.broadcast("host-snapshot", outgoing, { except: client });
+        this.freshSnapshotReceivers.clear();
+      } else {
+        for (const receiver of this.clients) {
+          const syncedSequence = this.freshSnapshotReceivers.get(receiver.sessionId);
+          if (syncedSequence !== undefined && syncedSequence < snapshot.sequence) {
+            if (receiver !== client) receiver.send("host-snapshot", outgoing);
+            this.freshSnapshotReceivers.delete(receiver.sessionId);
+          }
+        }
       }
     });
     this.onMessage("command-conflict", (client, payload: Record<string, unknown> = {}) => {
-      if (this.phase !== "playing" || !this.members.has(client.sessionId)) return;
+      if (this.phase !== "playing" || !this.connections.has(client.sessionId)) return;
       const host = this.clients.find((candidate) => candidate.sessionId === this.authoritativeHostSessionId);
       if (!host) return;
       host.send("command-conflict", {
@@ -241,7 +274,7 @@ export class PvpRelayRoom extends RelayRoom {
       });
     });
     this.onMessage("snapshot-check", (client, payload: Record<string, unknown> = {}) => {
-      if (this.phase !== "playing" || !this.members.has(client.sessionId)
+      if (this.phase !== "playing" || !this.connections.has(client.sessionId)
         || client.sessionId === this.hostSessionId) return;
       const clientSequence = payload.sequence;
       if (typeof clientSequence !== "number" || !Number.isSafeInteger(clientSequence) || clientSequence < 0) return;
@@ -259,33 +292,33 @@ export class PvpRelayRoom extends RelayRoom {
       }
     });
     this.onMessage("lobby-ready", (client, payload: Record<string, unknown> = {}) => {
-      const member = this.members.get(client.sessionId);
+      const member = this.controllingMember(client.sessionId);
       if (this.phase !== "lobby" || !member?.participating) return;
       member.ready = payload.ready === true;
       this.broadcastRoomState();
       this.startWhenReady();
     });
     this.onMessage("lobby-settings", (client, payload: Record<string, unknown> = {}) => {
-      if (this.phase !== "lobby" || client.sessionId !== this.hostSessionId) return;
+      if (this.phase !== "lobby" || !this.canManageRoom(client.sessionId)) return;
       this.updateSettings(client, payload);
     });
     this.onMessage("lobby-map", (client, payload: Record<string, unknown> = {}) => {
-      if (this.phase !== "lobby" || client.sessionId !== this.hostSessionId) return;
+      if (this.phase !== "lobby" || !this.canManageRoom(client.sessionId)) return;
       this.selectMap(client, payload.mapCode);
     });
     this.onMessage("lobby-mod-settings", (client, payload: Record<string, unknown> = {}) => {
-      if (this.phase !== "lobby" || client.sessionId !== this.hostSessionId) return;
+      if (this.phase !== "lobby" || !this.canManageRoom(client.sessionId)) return;
       this.updateModSettings(client, payload.modSettings);
     });
     this.onMessage("lobby-seat", (client, payload: Record<string, unknown> = {}) => {
       if (this.phase !== "lobby") return;
-      const member = this.members.get(client.sessionId);
+      const member = this.controllingMember(client.sessionId);
       if (!member) return;
       this.chooseSeat(client, member, payload.seat);
     });
     this.onMessage("lobby-color", (client, payload: Record<string, unknown> = {}) => {
       if (this.phase !== "lobby") return;
-      const member = this.members.get(client.sessionId);
+      const member = this.controllingMember(client.sessionId);
       if (!member?.participating) return;
       const colorId = typeof payload.playerColorId === "string" ? payload.playerColorId : "";
       if (!PLAYER_COLOR_OPTIONS.some((color) => color.id === colorId)) {
@@ -303,55 +336,46 @@ export class PvpRelayRoom extends RelayRoom {
     });
     this.onMessage("lobby-participation", (client, payload: Record<string, unknown> = {}) => {
       if (this.phase !== "lobby") return;
-      const member = this.members.get(client.sessionId);
+      const member = this.controllingMember(client.sessionId);
       if (!member) return;
       this.chooseParticipation(client, member, payload.participating === true);
     });
     this.onMessage("lobby-assign", (client, payload: Record<string, unknown> = {}) => {
-      if (this.phase !== "lobby" || client.sessionId !== this.hostSessionId) return;
+      if (this.phase !== "lobby" || !this.canManageRoom(client.sessionId)) return;
       this.assignMember(client, payload);
     });
     this.onMessage("match-return-to-lobby", (client) => {
       if (this.phase !== "playing") return;
-      if (client.sessionId !== this.hostSessionId || !this.members.has(client.sessionId)) {
+      if (!this.canManageRoom(client.sessionId)) {
         this.sendError(client, "只有房主可以结束对局并返回准备房间。");
         return;
       }
       this.returnToLobby();
     });
+    this.onMessage("room-control-ready", (client, payload: unknown) => {
+      this.completeControlHandoff(client, payload);
+    });
     this.onMessage("room-sync", (client) => {
-      if (!this.members.has(client.sessionId)) return;
+      if (!this.connections.has(client.sessionId)) return;
       const now = Date.now();
       const lastSyncAt = this.lastRoomSyncAtBySession.get(client.sessionId);
       if (lastSyncAt !== undefined && now - lastSyncAt < PvpRelayRoom.ROOM_SYNC_COOLDOWN_MS) return;
       this.lastRoomSyncAtBySession.set(client.sessionId, now);
 
-      // A replacement host first needs the last accepted board. If the first
-      // host vanished before sending one, replay match-start so it can build
-      // the same initial board. Only then may it become authoritative.
-      if (this.phase === "playing" && client.sessionId === this.hostSessionId
-        && client.sessionId !== this.authoritativeHostSessionId) {
-        if (this.sendCachedSnapshot(client, true) || this.sendMatchStart(client)) {
-          this.authoritativeHostSessionId = client.sessionId;
-        }
-      }
       this.sendClientContext(client);
-      if (this.phase === "playing") {
-        if (client.sessionId === this.hostSessionId) {
-          // Room-host normally triggers the upload. This explicit request also
-          // recovers if that earlier event was missed before handlers existed.
-          if (!this.latestHostSnapshot && client.sessionId === this.authoritativeHostSessionId) {
-            client.send("snapshot-request", { sessionId: client.sessionId });
-          }
-        } else if (!this.sendCachedSnapshot(client)) {
-          // A room can enter `playing` a moment before its new host publishes
-          // the first snapshot. Give refreshes/late spectators the deterministic
-          // opening board immediately, then request the live host snapshot to
-          // replace it. This avoids an endless loading screen if that request
-          // races with host handoff or reconnect.
-          this.sendMatchStart(client);
-          this.requestHostSnapshot(client.sessionId);
-        }
+      if (this.phase !== "playing") return;
+      // A new connection may have missed an intent whose board has yet to
+      // reach the cache. Deliver the next newer snapshot to that socket once.
+      if (lastSyncAt === undefined && client.sessionId !== this.authoritativeHostSessionId) {
+        this.freshSnapshotReceivers.set(client.sessionId, this.latestHostSnapshot?.sequence ?? -1);
+      }
+      if (this.controlHandoffs.has(client.sessionId)) {
+        this.offerControlHandoff(client);
+      } else if (client.sessionId === this.authoritativeHostSessionId) {
+        if (!this.latestHostSnapshot) client.send("snapshot-request", { sessionId: client.sessionId });
+      } else if (!this.sendCachedSnapshot(client)) {
+        this.sendMatchStart(client);
+        this.requestHostSnapshot(client.sessionId);
       }
     });
   }
@@ -391,8 +415,51 @@ export class PvpRelayRoom extends RelayRoom {
   }
 
   private requestHostSnapshot(sessionId: string): void {
-    const host = this.clients.find((candidate) => candidate.sessionId === this.hostSessionId);
+    const host = this.clients.find((candidate) => candidate.sessionId === this.authoritativeHostSessionId);
     if (host) host.send("snapshot-request", { sessionId });
+  }
+
+  private controllingMember(sessionId: string): MutableLobbyMember | undefined {
+    const member = this.connections.get(sessionId)?.member;
+    return member?.controllerSessionId === sessionId && !this.controlHandoffs.has(sessionId) ? member : undefined;
+  }
+
+  private canManageRoom(sessionId: string): boolean {
+    const member = this.controllingMember(sessionId);
+    return member !== undefined && member.accountId === this.hostAccountId;
+  }
+
+  private hasActiveConnection(member: MutableLobbyMember): boolean {
+    return [...this.connections.values()].some((connection) => connection.member === member);
+  }
+
+  private offerControlHandoff(client: Client): void {
+    const sequence = this.latestHostSnapshot?.sequence ?? 0;
+    const previous = this.controlHandoffs.get(client.sessionId);
+    const handoff = previous?.sequence === sequence ? previous : { handoffId: ++this.nextHandoffId, sequence };
+    this.controlHandoffs.set(client.sessionId, handoff);
+    if (this.sendCachedSnapshot(client, true) || this.sendMatchStart(client)) {
+      client.send("room-control-handoff", handoff);
+    }
+  }
+
+  private completeControlHandoff(client: Client, payload: unknown): void {
+    const sessionId = client.sessionId;
+    const handoff = this.controlHandoffs.get(sessionId);
+    if (!handoff || this.phase !== "playing" || !isRecord(payload)
+      || this.connections.get(sessionId)?.member.controllerSessionId !== sessionId
+      || payload.handoffId !== handoff.handoffId || typeof payload.sequence !== "number"
+      || !Number.isSafeInteger(payload.sequence) || payload.sequence < handoff.sequence) return;
+    if (payload.sequence < (this.latestHostSnapshot?.sequence ?? 0)) {
+      this.offerControlHandoff(client);
+      return;
+    }
+    this.controlHandoffs.delete(sessionId);
+    if (sessionId === this.hostSessionId) {
+      this.authoritativeHostSessionId = sessionId;
+      this.broadcast("room-host", { sessionId });
+    }
+    this.broadcastRoomState();
   }
 
   private roomState(): LobbyRoomState {
@@ -404,17 +471,7 @@ export class PvpRelayRoom extends RelayRoom {
         }
         return left.joinOrder - right.joinOrder;
       })
-      .map((member): LobbyMember => ({
-        sessionId: member.sessionId,
-        accountId: member.accountId,
-        displayName: member.displayName,
-        connected: member.connected,
-        isHost: member.sessionId === this.hostSessionId,
-        seat: member.seat,
-        participating: member.participating,
-        playerColorId: member.playerColorId,
-        ready: member.ready
-      }));
+      .map((member) => this.publicMember(member));
     return {
       phase: this.phase,
       mapCode: this.mapCode,
@@ -439,25 +496,29 @@ export class PvpRelayRoom extends RelayRoom {
   private sendClientContext(client: Client): void {
     this.sendClientRole(client);
     client.send("room-state", this.roomState());
-    client.send("room-host", { sessionId: this.hostSessionId });
+    client.send("room-host", { sessionId: this.authoritativeHostSessionId });
   }
 
   private sendClientRole(client: Client): void {
-    const member = this.members.get(client.sessionId);
+    const member = this.connections.get(client.sessionId)?.member;
     if (!member) return;
+    const canControl = this.controllingMember(client.sessionId) !== undefined;
     client.send("room-role", {
       ...this.publicMember(member),
-      ...(member.seat === null ? {} : { playerId: playerIdForSeat(member.seat) })
+      sessionId: client.sessionId,
+      canControl,
+      isHost: canControl && member.accountId === this.hostAccountId,
+      ...(canControl && member.participating && member.seat !== null ? { playerId: playerIdForSeat(member.seat) } : {})
     });
   }
 
   private publicMember(member: MutableLobbyMember): LobbyMember {
     return {
-      sessionId: member.sessionId,
+      sessionId: member.controllerSessionId ?? "",
       accountId: member.accountId,
       displayName: member.displayName,
-      connected: member.connected,
-      isHost: member.sessionId === this.hostSessionId,
+      connected: this.hasActiveConnection(member),
+      isHost: member.accountId === this.hostAccountId,
       seat: member.seat,
       participating: member.participating,
       playerColorId: member.playerColorId,
@@ -466,7 +527,7 @@ export class PvpRelayRoom extends RelayRoom {
   }
 
   private updateLobbyListingMetadata(): void {
-    const noConnectedClients = this.clients.length === 0;
+    const noConnectedClients = this.connections.size === 0;
     const metadata = {
       // Keep a running room discoverable while anyone is connected. If every
       // socket drops, hide it during Colyseus' reconnect grace period: the
@@ -479,7 +540,7 @@ export class PvpRelayRoom extends RelayRoom {
       requiredTerrainModIds: this.requiredTerrainModIds,
       playerCount: this.participantCount(),
       openSeats: Math.max(0, this.mapPlayerCount - this.participantCount()),
-      hostName: [...this.members.values()].find((member) => member.sessionId === this.hostSessionId)?.displayName ?? ""
+      hostName: this.hostAccountId ? this.members.get(this.hostAccountId)?.displayName ?? "" : ""
     };
     const signature = JSON.stringify(metadata);
     if (signature === this.lastLobbyListingSignature) return;
@@ -491,154 +552,149 @@ export class PvpRelayRoom extends RelayRoom {
     void this.setPrivate(noConnectedClients);
   }
 
-  override onJoin(client: Client, options: Record<string, unknown> = {}): void {
-    super.onJoin(client, options);
-    const requestedAccountId = typeof options.accountId === "string" ? options.accountId.trim() : "";
-    const requestedName = typeof options.name === "string" ? options.name.trim() : "";
-    const previous = requestedAccountId
-      ? [...this.members.values()].find((member) => member.accountId === requestedAccountId)
+  override onJoin(client: Client, options: Record<string, unknown> = {}, identity?: WorkshopUserIdentity): void {
+    if (!identity) throw new Error("玩家账号尚未就绪。");
+    const reconnectKey = typeof options.reconnectKey === "string" && /^[a-zA-Z0-9_-]{16,128}$/.test(options.reconnectKey)
+      ? options.reconnectKey
       : undefined;
-    if (previous) {
-      const oldSessionId = previous.sessionId;
-      const oldClient = this.clients.find((candidate) => candidate.sessionId === oldSessionId);
-      console.info("PvP member identity resumed", {
-        roomId: this.roomId,
-        phase: this.phase,
-        oldSessionId,
-        newSessionId: client.sessionId,
-        seat: previous.seat,
-        participating: previous.participating,
-        wasHost: oldSessionId === this.hostSessionId
-      });
-      this.members.delete(oldSessionId);
-      this.lastRoomSyncAtBySession.delete(oldSessionId);
-      previous.sessionId = client.sessionId;
-      previous.displayName = requestedName || previous.displayName;
-      previous.connected = true;
-      if (this.phase === "lobby") this.resetReady();
-      this.members.set(client.sessionId, previous);
-      // Match-start is retained so a replacement host can rebuild the opening
-      // state if no authoritative snapshot has been published yet. Keep its
-      // session mapping in step with the resumed browser identity; otherwise
-      // the refreshed host receives the right seat from room-role but appears
-      // as a spectator when the retained payload is replayed.
-      if (this.matchStartPayload) {
-        this.matchStartPayload = {
-          ...this.matchStartPayload,
-          assignments: this.matchStartPayload.assignments.map((assignment) =>
-            assignment.sessionId === oldSessionId
-              ? { ...assignment, sessionId: client.sessionId }
-              : assignment
-          )
-        };
-      }
-      if (oldClient) {
-        console.info("PvP browser identity moved to a new tab", {
-          roomId: this.roomId,
-          oldSessionId,
-          newSessionId: client.sessionId
-        });
-        oldClient.leave(REPLACED_BROWSER_SESSION_CLOSE_CODE, "This browser identity joined from another tab.");
-      }
-      if (this.hostSessionId === oldSessionId || !this.hostSessionId) {
-        this.hostSessionId = client.sessionId;
-        // The replacement host first receives the last accepted board.
-        // Until then it cannot submit a new authoritative snapshot.
-        this.authoritativeHostSessionId = this.phase === "playing" ? undefined : client.sessionId;
-      }
-      this.broadcastRoomState();
-      this.broadcast("room-host", { sessionId: this.hostSessionId });
-      return;
-    }
-    const defaultSeat = this.phase === "lobby" && !this.settings.randomizePositions
-      ? this.firstOpenSeat()
-      : null;
-    const canParticipate = this.phase === "lobby"
-      && (this.settings.randomizePositions
-        ? this.participantCount() < Math.min(this.mapPlayerCount, PLAYER_COLOR_OPTIONS.length)
-        : defaultSeat !== null && this.firstAvailablePlayerColor() !== null);
-    const member: MutableLobbyMember = {
-      sessionId: client.sessionId,
-      accountId: requestedAccountId || `guest-${client.sessionId.slice(0, 6)}`,
-      displayName: requestedName || `玩家 ${this.nextJoinOrder + 1}`,
-      connected: true,
-      seat: canParticipate ? defaultSeat : null,
-      participating: canParticipate,
-      playerColorId: canParticipate ? this.firstAvailablePlayerColor() : null,
-      ready: false,
-      joinOrder: this.nextJoinOrder++
-    };
-    console.info("PvP new room member joined", {
-      roomId: this.roomId,
-      phase: this.phase,
-      sessionId: client.sessionId,
-      seat: member.seat,
-      participating: member.participating,
-      accountMatched: false
-    });
-    this.members.set(client.sessionId, member);
-    if (!this.hostSessionId) this.hostSessionId = client.sessionId;
-    this.broadcastRoomState();
-    this.broadcast("room-host", { sessionId: this.hostSessionId });
+    this.attachConnection(client, identity, reconnectKey);
   }
 
   override async onLeave(client: Client, code: number): Promise<void> {
-    const member = this.members.get(client.sessionId);
-    if (member) {
-      console.info("PvP socket left", {
-        roomId: this.roomId,
-        sessionId: client.sessionId,
-        closeCode: code,
-        phase: this.phase,
-        wasHost: client.sessionId === this.hostSessionId
-      });
-      member.connected = false;
-      member.ready = false;
-      // Do not leave the match without an authority for the entire Colyseus
-      // reconnection grace period. A returning player keeps their seat, but
-      // the connected successor remains host for this handoff.
-      if (client.sessionId === this.hostSessionId) this.promoteConnectedHost(client.sessionId);
-      this.broadcastRoomState();
+    const connection = this.connections.get(client.sessionId);
+    if (!connection) return;
+    const { member, reconnectKey } = connection;
+    this.connections.delete(client.sessionId);
+    this.controlHandoffs.delete(client.sessionId);
+    this.freshSnapshotReceivers.delete(client.sessionId);
+    this.lastRoomSyncAtBySession.delete(client.sessionId);
+    const mayReconnect = this.allowReconnectionTime > 0 && code !== CloseCode.CONSENTED;
+
+    if (member.controllerSessionId === client.sessionId) {
+      member.controllerSessionId = null;
+      const refreshed = mayReconnect && reconnectKey
+        ? [...this.connections.entries()].find(([, other]) => other.member === member && other.reconnectKey === reconnectKey)
+        : undefined;
+      if (refreshed) {
+        this.appointController(member, refreshed[0]);
+      } else if (mayReconnect) {
+        const recovery: ControllerRecovery = {
+          sessionId: client.sessionId,
+          reconnectKey,
+          timer: setTimeout(() => {
+            if (member.recovery !== recovery) return;
+            delete member.recovery;
+            this.finishMemberDisconnect(member);
+            this.updateAfterDisconnect();
+          }, CONTROLLER_RECONNECT_GRACE_MS)
+        };
+        member.recovery = recovery;
+      }
     }
-    await super.onLeave(client, code);
-    // A new socket using the same account may have replaced this member while
-    // allowReconnection was pending. Never remove or demote that new session.
-    if (!member || this.members.get(client.sessionId) !== member) return;
-    const reconnected = this.clients.some((candidate) => candidate.sessionId === client.sessionId);
-    if (reconnected && member) {
-      member.connected = true;
-      this.broadcastRoomState();
+    this.finishMemberDisconnect(member);
+    this.updateAfterDisconnect();
+
+    if (!mayReconnect) return;
+    let reconnected: Client;
+    try {
+      reconnected = await this.allowReconnection(client, this.allowReconnectionTime);
+    } catch {
       return;
     }
-    if (this.phase === "lobby") this.members.delete(client.sessionId);
-    this.lastRoomSyncAtBySession.delete(client.sessionId);
-    if (client.sessionId === this.hostSessionId) this.promoteConnectedHost(client.sessionId);
+    this.attachConnection(reconnected, { userId: member.accountId, displayName: member.displayName }, reconnectKey);
+  }
+
+  override onDispose(): void {
+    for (const member of this.members.values()) {
+      if (member.recovery) clearTimeout(member.recovery.timer);
+    }
+  }
+
+  private attachConnection(client: Client, identity: WorkshopUserIdentity, reconnectKey?: string): void {
+    let member = this.members.get(identity.userId);
+    if (!member) {
+      const defaultSeat = this.phase === "lobby" && !this.settings.randomizePositions ? this.firstOpenSeat() : null;
+      const color = this.firstAvailablePlayerColor();
+      const canParticipate = this.phase === "lobby" && color !== null
+        && (this.settings.randomizePositions ? this.participantCount() < this.mapPlayerCount : defaultSeat !== null);
+      member = {
+        accountId: identity.userId,
+        displayName: identity.displayName,
+        controllerSessionId: null,
+        seat: canParticipate ? defaultSeat : null,
+        participating: canParticipate,
+        playerColorId: canParticipate ? color : null,
+        ready: false,
+        joinOrder: this.nextJoinOrder++
+      };
+      this.members.set(member.accountId, member);
+    }
+    this.connections.set(client.sessionId, { member, reconnectKey });
+    const recovery = member.recovery;
+    if (!member.controllerSessionId && (!recovery || recovery.sessionId === client.sessionId
+      || (reconnectKey !== undefined && recovery.reconnectKey === reconnectKey))) {
+      if (recovery) {
+        clearTimeout(recovery.timer);
+        delete member.recovery;
+      }
+      this.appointController(member, client.sessionId);
+    }
+    this.refreshHost();
     this.broadcastRoomState();
-    // A disconnected participant may have been the only member preventing
-    // the remaining ready participants from starting. Once their reconnect
-    // window expires, re-evaluate the lobby with the smaller participant set.
     this.startWhenReady();
   }
 
-  private promoteConnectedHost(excludeSessionId: string): void {
-    // Prefer an active player who received match-start. A spectator can still
-    // take over from a cached board if every active player is disconnected.
-    const successor = [...this.members.values()]
-      .filter((candidate) => candidate.connected && candidate.sessionId !== excludeSessionId)
-      .sort((left, right) => Number(right.participating) - Number(left.participating)
-        || left.joinOrder - right.joinOrder)[0];
-    this.hostSessionId = successor?.sessionId;
+  private finishMemberDisconnect(member: MutableLobbyMember): void {
+    if (member.controllerSessionId || member.recovery) return;
+    // The connection map preserves the order in which the remaining devices joined.
+    const next = [...this.connections.entries()].find(([, connection]) => connection.member === member);
+    if (next) {
+      this.appointController(member, next[0]);
+    } else if (this.phase === "lobby" || !member.participating) {
+      this.members.delete(member.accountId);
+    }
+  }
+
+  private appointController(member: MutableLobbyMember, sessionId: string): void {
+    member.controllerSessionId = sessionId;
+    if (this.phase !== "playing" || !member.participating) return;
+    const client = this.clients.find((candidate) => candidate.sessionId === sessionId);
+    if (client) this.offerControlHandoff(client);
+  }
+
+  private updateAfterDisconnect(): void {
+    this.refreshHost();
+    this.broadcastRoomState();
+    this.startWhenReady();
+  }
+
+  private refreshHost(): void {
+    const previousOwner = this.hostAccountId;
+    const currentOwner = previousOwner ? this.members.get(previousOwner) : undefined;
+    if (!currentOwner?.controllerSessionId && !currentOwner?.recovery) {
+      const successor = [...this.members.values()]
+        .filter((member) => member.controllerSessionId !== null)
+        .sort((left, right) => Number(right.participating) - Number(left.participating)
+          || left.joinOrder - right.joinOrder)[0];
+      this.hostAccountId = successor?.accountId;
+    }
+    const sessionId = this.hostSessionId;
     if (this.phase === "lobby") {
-      this.resetReady();
+      if (previousOwner && previousOwner !== this.hostAccountId) this.resetReady();
+      if (this.authoritativeHostSessionId !== sessionId) {
+        this.authoritativeHostSessionId = sessionId;
+        this.broadcast("room-host", { sessionId });
+      }
+      return;
     }
-    this.authoritativeHostSessionId = undefined;
-    const nextClient = this.clients.find((candidate) => candidate.sessionId === successor?.sessionId);
-    if (nextClient && (this.phase !== "playing"
-      || this.sendCachedSnapshot(nextClient, true)
-      || this.sendMatchStart(nextClient))) {
-      this.authoritativeHostSessionId = nextClient.sessionId;
+    if (this.authoritativeHostSessionId === sessionId) return;
+    if (this.authoritativeHostSessionId) {
+      this.authoritativeHostSessionId = undefined;
+      this.broadcast("room-host", { sessionId: undefined });
     }
-    this.broadcast("room-host", { sessionId: this.hostSessionId });
+    if (!sessionId || this.controlHandoffs.has(sessionId)) return;
+    const client = this.clients.find((candidate) => candidate.sessionId === sessionId);
+    if (client) this.offerControlHandoff(client);
   }
 
   private updateSettings(client: Client, payload: Record<string, unknown>): void {
@@ -730,13 +786,13 @@ export class PvpRelayRoom extends RelayRoom {
       .filter((member) => member.participating)
       .sort((left, right) => left.joinOrder - right.joinOrder)
       .slice(0, this.mapPlayerCount);
-    const selected = new Set(participants.map((member) => member.sessionId));
+    const selected = new Set(participants);
     for (const member of this.members.values()) {
-      member.participating = selected.has(member.sessionId);
+      member.participating = selected.has(member);
       if (!member.participating) member.playerColorId = null;
       member.seat = this.settings.randomizePositions || !member.participating
         ? null
-        : participants.findIndex((candidate) => candidate.sessionId === member.sessionId) + 1;
+        : participants.indexOf(member) + 1;
     }
   }
 
@@ -799,7 +855,7 @@ export class PvpRelayRoom extends RelayRoom {
   }
 
   private assignMember(client: Client, payload: Record<string, unknown>): void {
-    const target = typeof payload.sessionId === "string" ? this.members.get(payload.sessionId) : undefined;
+    const target = typeof payload.accountId === "string" ? this.members.get(payload.accountId) : undefined;
     if (!target) {
       this.sendError(client, "找不到要调整的房间成员。 ");
       return;
@@ -843,10 +899,10 @@ export class PvpRelayRoom extends RelayRoom {
 
   private async startWhenReady(): Promise<void> {
     if (this.phase !== "lobby" || this.startingMatch) return;
-    const isReady = (participants: readonly MutableLobbyMember[]): boolean => participants.length > 0
+    const isReady = (participants: readonly MutableLobbyMember[]): boolean => this.hostSessionId !== undefined && participants.length > 0
       && participants.length <= this.mapPlayerCount
       && new Set(participants.map((member) => member.playerColorId)).size === participants.length
-      && participants.every((member) => member.connected && member.ready && Boolean(member.playerColorId))
+      && participants.every((member) => member.controllerSessionId !== null && member.ready && Boolean(member.playerColorId))
       && (this.settings.randomizePositions || (new Set(participants.map((member) => member.seat)).size === participants.length
         && participants.every((member) => member.seat !== null)));
     const initialParticipants = [...this.members.values()].filter((member) => member.participating);
@@ -883,7 +939,7 @@ export class PvpRelayRoom extends RelayRoom {
         roomModSettings: this.roomModSettings,
         startedAtEpochMs: this.matchStartedAtEpochMs,
         assignments: participants.map((member) => ({
-          sessionId: member.sessionId,
+          accountId: member.accountId,
           seat: member.seat!,
           playerId: playerIdForSeat(member.seat!),
           displayName: member.displayName,
@@ -913,8 +969,11 @@ export class PvpRelayRoom extends RelayRoom {
     this.matchStartedAtEpochMs = null;
     this.latestHostSnapshot = undefined;
     this.matchStartPayload = undefined;
-    this.authoritativeHostSessionId = this.hostSessionId;
+    this.controlHandoffs.clear();
+    this.freshSnapshotReceivers.clear();
     this.lastRoomSyncAtBySession.clear();
+    for (const member of this.members.values()) this.finishMemberDisconnect(member);
+    this.refreshHost();
     this.resetReady();
     // Random seats were only assigned for the finished match. Participants
     // choose participate/spectate again in the lobby, not those old seats.
@@ -975,7 +1034,7 @@ export function validateIntent(
 /**
  * The first online slice deliberately keeps the backend thin:
  * - Colyseus owns room discovery, seats, reconnect windows and transport.
- * - RelayRoom broadcasts the host's authoritative snapshot/messages.
+ * - The PvP room broadcasts the host's authoritative snapshot/messages.
  * - The browser and the headless game-core remain responsible for rules.
  *
  * `validateIntent` stays exported for a later server-authoritative mode, but

@@ -1,6 +1,6 @@
-import { getMessageBytes, Protocol, type Client, type MessageContext } from "colyseus";
+import { CloseCode, Deferred, getMessageBytes, Protocol, type Client, type MessageContext } from "colyseus";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { LobbyRoomState, MatchStartPayload } from "@numeral-lord/game-core/node";
+import type { LobbyRolePayload, LobbyRoomState, MatchStartPayload } from "@numeral-lord/game-core/node";
 import { coreTerrainCatalog, createMatchFromMapCode, serializeMapCode } from "@numeral-lord/core-content";
 import { TEST_MAP_CODE, TEST_MAP_DEFINITION } from "../../../packages/core-content/test-fixtures/maps.js";
 import { oilFieldMod, oilFieldTerrainCatalog } from "@numeral-lord/oil-field-mod";
@@ -141,17 +141,23 @@ function join(
   room: TestPvpRelayRoom,
   sessionId: string,
   name = sessionId,
-  accountId = `account-${sessionId}`
+  accountId = `account-${sessionId}`,
+  reconnectKey?: string
 ): FakeClient {
   const client = fakeClient(sessionId);
   room.clients.push(client);
-  room.onJoin(client, { accountId, name });
+  room.onJoin(client, { reconnectKey }, { userId: accountId, displayName: name });
   return client;
 }
 
 function dropSocket(room: TestPvpRelayRoom, client: FakeClient): void {
   const index = room.clients.indexOf(client);
   if (index !== -1) room.clients.splice(index, 1);
+}
+
+async function leave(room: TestPvpRelayRoom, client: FakeClient): Promise<void> {
+  dropSocket(room, client);
+  await room.onLeave(client, CloseCode.CONSENTED);
 }
 
 function lastBroadcast<T>(room: TestPvpRelayRoom, type: string): T {
@@ -164,6 +170,11 @@ function lastSent<T>(client: FakeClient, type: string): T {
   const event = client.sent.findLast((candidate) => candidate.type === type);
   if (!event) throw new Error(`No ${type} message was sent to ${client.sessionId}`);
   return event.payload as T;
+}
+
+function acknowledgeHandoff(room: TestPvpRelayRoom, client: FakeClient): void {
+  const handoff = lastSent<{ handoffId: number; sequence: number }>(client, "room-control-handoff");
+  room.receive("room-control-ready", client, handoff);
 }
 
 it("accepts an initial host snapshot beyond Colyseus' 4 KiB transport default", () => {
@@ -198,7 +209,7 @@ describe("PvpRelayRoom lobby contract", () => {
     join(room, "dan");
 
     room.receive("lobby-seat", bob, { seat: null });
-    room.receive("lobby-assign", alice, { sessionId: "cara", seat: 1 });
+    room.receive("lobby-assign", alice, { accountId: "account-cara", seat: 1 });
 
     const state = lastBroadcast<LobbyRoomState>(room, "room-state");
     expect(state.members.map((member) => [member.sessionId, member.seat, member.participating])).toEqual([
@@ -240,12 +251,10 @@ describe("PvpRelayRoom lobby contract", () => {
     room.receive("lobby-ready", peer, { ready: true });
     expect(lastBroadcast<LobbyRoomState>(room, "room-state").phase).toBe("playing");
 
-    dropSocket(room, host);
-    await room.onLeave(host, 1000);
+    await leave(room, host);
     expect(room.metadataSnapshot).toMatchObject({ visibility: "public" });
 
-    dropSocket(room, peer);
-    await room.onLeave(peer, 1000);
+    await leave(room, peer);
     expect(room.metadataSnapshot).toMatchObject({ visibility: "private", phase: "playing" });
     expect(room.privateSnapshot).toBe(true);
 
@@ -256,25 +265,41 @@ describe("PvpRelayRoom lobby contract", () => {
       (member) => member.accountId === "stable-host"
     )).toMatchObject({ sessionId: "host-return", seat: 1, participating: true });
     room.receive("room-sync", resumedHost);
+    expect(lastSent<LobbyRolePayload>(resumedHost, "room-role").canControl).toBe(false);
+    acknowledgeHandoff(room, resumedHost);
     expect(lastSent<Record<string, unknown>>(resumedHost, "room-role"))
       .toMatchObject({ seat: 1, participating: true, playerId: "player-1" });
   });
 
-  it("replaces and disconnects the old tab when a browser identity joins the same room again", () => {
-    const room = createRoom(3);
-    const oldTab = join(room, "old-tab", "ZVMAGL3", "same-browser");
-    join(room, "peer", "对手", "peer-account");
+  it("keeps one ready seat and gives the later device a private read-only role", () => {
+    const room = createRoom(2);
+    const desktop = join(room, "desktop", "ZVMAGL3", "shared-account");
+    const peer = join(room, "peer", "对手", "peer-account");
+    room.receive("lobby-ready", desktop, { ready: true });
 
-    const newTab = join(room, "new-tab", "ZVMAGL3", "same-browser");
+    const phone = join(room, "phone", "ZVMAGL3", "shared-account");
 
-    expect(oldTab.leave).toHaveBeenCalledWith(4001, "This browser identity joined from another tab.");
-    const members = lastBroadcast<LobbyRoomState>(room, "room-state").members;
-    expect(members.filter((member) => member.accountId === "same-browser")).toHaveLength(1);
-    expect(members.find((member) => member.accountId === "same-browser")).toMatchObject({
-      sessionId: newTab.sessionId,
-      seat: 1,
-      participating: true
+    expect(desktop.leave).not.toHaveBeenCalled();
+    expect(lastSent<LobbyRolePayload>(desktop, "room-role")).toMatchObject({
+      canControl: true, isHost: true, playerId: "player-1"
     });
+    expect(lastSent<LobbyRolePayload>(phone, "room-role")).toMatchObject({
+      accountId: "shared-account", sessionId: "phone", canControl: false, isHost: false, seat: 1
+    });
+    expect(lastSent<LobbyRolePayload>(phone, "room-role")).not.toHaveProperty("playerId");
+    expect(room.metadataSnapshot).toMatchObject({ playerCount: 2, openSeats: 0 });
+
+    room.receive("lobby-seat", phone, { seat: null });
+    room.receive("lobby-ready", phone, { ready: false });
+    room.receive("lobby-settings", phone, { friendlyFire: true });
+    const state = lastBroadcast<LobbyRoomState>(room, "room-state");
+    expect(state.members.filter((member) => member.accountId === "shared-account")).toEqual([
+      expect.objectContaining({ sessionId: "desktop", seat: 1, participating: true, ready: true })
+    ]);
+    expect(state.settings.friendlyFire).toBe(false);
+    room.receive("lobby-ready", peer, { ready: true });
+    expect(lastBroadcast<MatchStartPayload>(room, "match-start").assignments.map(({ accountId }) => accountId))
+      .toEqual(["shared-account", "peer-account"]);
   });
 
   it("starts a fixed-position map with only the occupied seats assigned", () => {
@@ -286,7 +311,7 @@ describe("PvpRelayRoom lobby contract", () => {
 
     const start = lastBroadcast<MatchStartPayload>(room, "match-start");
     expect(start.assignments).toEqual([
-      { sessionId: "host", seat: 3, playerId: "player-3", displayName: "房主名字", playerColorId: "legacy-1" }
+      { accountId: "account-host", seat: 3, playerId: "player-3", displayName: "房主名字", playerColorId: "legacy-1" }
     ]);
     expect(start.mapCode).toBe(mapCodeForSeats(4));
     expect(start.assignments).toHaveLength(1);
@@ -322,7 +347,7 @@ describe("PvpRelayRoom lobby contract", () => {
 
     const start = lastBroadcast<MatchStartPayload>(room, "match-start");
     const assignedSeats = start.assignments.map((assignment) => assignment.seat);
-    expect(start.assignments.map((assignment) => assignment.sessionId).sort()).toEqual(["host", "second"]);
+    expect(start.assignments.map((assignment) => assignment.accountId).sort()).toEqual(["account-host", "account-second"]);
     expect(new Set(assignedSeats).size).toBe(2);
     expect(assignedSeats.every((seat) => seat >= 1 && seat <= 4)).toBe(true);
     expect([1, 2, 3, 4].filter((seat) => !assignedSeats.includes(seat))).toHaveLength(2);
@@ -433,6 +458,26 @@ describe("PvpRelayRoom lobby contract", () => {
       .toMatchObject({ sessionId: "peer", sequence: 4 });
   });
 
+  it("catches up a newly synced spectator when the next debounced snapshot reaches the relay", () => {
+    const room = createRoom(2);
+    const host = join(room, "host");
+    const peer = join(room, "peer");
+    room.receive("lobby-ready", host, { ready: true });
+    room.receive("lobby-ready", peer, { ready: true });
+    room.receive("host-snapshot", host, { state: { sequence: 1 }, cacheOnly: true });
+
+    const watcher = join(room, "watcher");
+    room.receive("room-sync", watcher);
+    expect(lastSent(watcher, "host-snapshot")).toMatchObject({ state: { sequence: 1 } });
+    watcher.sent.length = 0;
+    peer.sent.length = 0;
+
+    room.receive("host-snapshot", host, { state: { sequence: 2 }, cacheOnly: true });
+    expect(lastSent(watcher, "host-snapshot")).toMatchObject({ state: { sequence: 2 } });
+    expect(peer.sent.some(({ type }) => type === "host-snapshot")).toBe(false);
+    expect(room.broadcasts.some(({ type }) => type === "host-snapshot")).toBe(false);
+  });
+
   it("rebases host clocks to server time and stamps cached deliveries at send time", () => {
     const now = vi.spyOn(Date, "now").mockReturnValue(100_000);
     const room = createRoom(2);
@@ -509,75 +554,104 @@ describe("PvpRelayRoom lobby contract", () => {
     expect(host.sent.some((event) => event.type === "snapshot-request")).toBe(true);
   });
 
-  it("recognizes a refreshed account and preserves its seat without a duplicate spectator", () => {
+  it("promotes the oldest remaining device in the lobby and preserves its account's readiness", async () => {
     const room = createRoom(2);
-    const original = join(room, "old", "棋手", "stable-account");
-    join(room, "other");
-    const refreshed = join(room, "new", "棋手", "stable-account");
+    const original = join(room, "original", "棋手", "stable-account");
+    join(room, "peer");
+    room.receive("lobby-ready", original, { ready: true });
+    const backup = join(room, "backup", "棋手", "stable-account");
+    const third = join(room, "third", "棋手", "stable-account");
+    await leave(room, original);
 
-    const members = lastBroadcast<LobbyRoomState>(room, "room-state").members;
-    expect(members).toHaveLength(2);
-    expect(members.find((member) => member.sessionId === "new")).toMatchObject({
-      seat: 1,
-      participating: true,
-      isHost: true
-    });
-    expect(members.some((member) => member.sessionId === "old")).toBe(false);
-    room.receive("room-sync", refreshed);
-    expect(lastSent<Record<string, unknown>>(refreshed, "room-role")).toMatchObject({
-      seat: 1,
-      isHost: true,
-      playerId: "player-1"
-    });
-    // The superseded socket is no longer allowed to change this room.
     room.receive("lobby-seat", original, { seat: null });
-    expect(lastBroadcast<LobbyRoomState>(room, "room-state").members.find(
-      (member) => member.sessionId === "new"
-    )?.seat).toBe(1);
+    expect(lastBroadcast<LobbyRoomState>(room, "room-state").members).toMatchObject([
+      { accountId: "stable-account", sessionId: "backup", seat: 1, ready: true, isHost: true },
+      { sessionId: "peer", seat: 2 }
+    ]);
+    expect(lastSent<LobbyRolePayload>(backup, "room-role")).toMatchObject({
+      canControl: true, seat: 1, isHost: true, playerId: "player-1"
+    });
+    expect(lastSent<LobbyRolePayload>(third, "room-role")).toMatchObject({ canControl: false, isHost: false });
   });
 
-  it("restores a refreshed participant's seat during a live match", () => {
+  it("restores a live non-host participant only after the replacement catches up", async () => {
     const room = createRoom(2);
     const host = join(room, "host", "房主");
     const player = join(room, "player-old", "棋手", "stable-account");
     room.receive("lobby-ready", host, { ready: true });
     room.receive("lobby-ready", player, { ready: true });
+    room.receive("host-snapshot", host, { state: { sequence: 5 } });
 
-    const refreshed = join(room, "player-new", "棋手", "stable-account");
+    const replacement = join(room, "player-new", "棋手", "stable-account");
+    await leave(room, player);
 
-    expect(lastSent<Record<string, unknown>>(refreshed, "room-role")).toMatchObject({
-      sessionId: "player-new",
-      seat: 2,
-      participating: true,
-      playerId: "player-2"
+    const firstHandoff = lastSent<{ handoffId: number; sequence: number }>(replacement, "room-control-handoff");
+    expect(firstHandoff.sequence).toBe(5);
+    room.receive("host-snapshot", host, { state: { sequence: 6 } });
+    room.receive("room-control-ready", replacement, firstHandoff);
+    const currentHandoff = lastSent<{ handoffId: number; sequence: number }>(replacement, "room-control-handoff");
+    expect(currentHandoff).toMatchObject({ sequence: 6 });
+    expect(currentHandoff.handoffId).not.toBe(firstHandoff.handoffId);
+
+    room.receive("room-control-ready", replacement, { ...firstHandoff, sequence: 6 });
+    expect(lastSent<LobbyRolePayload>(replacement, "room-role").canControl).toBe(false);
+    const command = { type: "end-action-phase", commandId: "new-device", expectedSequence: 6 };
+    room.receive("player-intent", replacement, { command });
+    expect(lastSent(replacement, "intent-rejected")).toMatchObject({ commandId: "new-device" });
+
+    acknowledgeHandoff(room, replacement);
+    expect(lastSent<LobbyRolePayload>(replacement, "room-role")).toMatchObject({
+      sessionId: "player-new", seat: 2, participating: true, canControl: true, playerId: "player-2"
     });
+    room.receive("player-intent", replacement, { command });
+    expect(lastSent(host, "player-intent")).toMatchObject({ command: { commandId: "new-device", actorId: "player-2" } });
     expect(lastBroadcast<LobbyRoomState>(room, "room-state").members.filter(
       (member) => member.accountId === "stable-account"
     )).toHaveLength(1);
   });
 
-  it("updates the retained match assignment when the host refreshes during a live match", () => {
+  it("retains the account assignment when another device bootstraps a match before the first snapshot", async () => {
     const room = createRoom(2);
     const host = join(room, "host-old", "房主", "stable-host-account");
     const player = join(room, "player", "棋手", "stable-player-account");
     room.receive("lobby-ready", host, { ready: true });
     room.receive("lobby-ready", player, { ready: true });
 
+    await leave(room, host);
+    acknowledgeHandoff(room, player);
     const refreshedHost = join(room, "host-new", "房主", "stable-host-account");
     refreshedHost.sent.length = 0;
     room.receive("room-sync", refreshedHost);
 
     expect(lastSent<MatchStartPayload>(refreshedHost, "match-start").assignments).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ sessionId: "host-new", seat: 1, playerId: "player-1" })
-      ])
+      lastBroadcast<MatchStartPayload>(room, "match-start").assignments
     );
-    expect(lastSent<Record<string, unknown>>(refreshedHost, "room-role")).toMatchObject({
-      sessionId: "host-new",
-      seat: 1,
-      participating: true,
-      playerId: "player-1"
+    expect(lastSent<MatchStartPayload>(refreshedHost, "match-start").assignments[0]).toMatchObject({
+      accountId: "stable-host-account", seat: 1, playerId: "player-1"
     });
+    acknowledgeHandoff(room, refreshedHost);
+    expect(lastSent<LobbyRolePayload>(refreshedHost, "room-role")).toMatchObject({
+      sessionId: "host-new", seat: 1, participating: true, canControl: true, playerId: "player-1", isHost: false
+    });
+    expect(lastSent<LobbyRolePayload>(player, "room-role").isHost).toBe(true);
+  });
+
+  it("keeps the same account's membership and control independent across simultaneous rooms", async () => {
+    const firstRoom = createRoom(2);
+    const secondRoom = createRoom(2);
+    const first = join(firstRoom, "first", "棋手", "shared-account");
+    const watcher = join(firstRoom, "watcher", "棋手", "shared-account");
+    const second = join(secondRoom, "second", "棋手", "shared-account");
+
+    expect(lastSent<LobbyRolePayload>(first, "room-role").canControl).toBe(true);
+    expect(lastSent<LobbyRolePayload>(watcher, "room-role").canControl).toBe(false);
+    expect(lastSent<LobbyRolePayload>(second, "room-role").canControl).toBe(true);
+
+    await leave(firstRoom, first);
+    expect(lastSent<LobbyRolePayload>(watcher, "room-role")).toMatchObject({ canControl: true, seat: 1 });
+    secondRoom.receive("lobby-ready", second, { ready: true });
+    expect(lastBroadcast<LobbyRoomState>(firstRoom, "room-state").phase).toBe("lobby");
+    expect(lastBroadcast<LobbyRoomState>(secondRoom, "room-state").phase).toBe("playing");
   });
 
   it("room-sync returns authoritative lobby context without requesting a game snapshot", () => {
@@ -898,16 +972,20 @@ describe("PvpRelayRoom lobby contract", () => {
     room.receive("host-snapshot", host, { state: { sequence: 7 } });
     peer.sent.length = 0;
 
-    dropSocket(room, host);
-    await room.onLeave(host, 1000);
+    await leave(room, host);
 
-    expect(lastBroadcast<LobbyRoomState>(room, "room-state").members.find((member) => member.sessionId === "host"))
-      .toMatchObject({ connected: false, seat: 1 });
+    expect(lastBroadcast<LobbyRoomState>(room, "room-state").members.find((member) => member.accountId === "account-host"))
+      .toMatchObject({ sessionId: "", connected: false, seat: 1 });
 
-    const handoffIndex = peer.sent.findIndex((message) => message.type === "host-snapshot"
+    const snapshotIndex = peer.sent.findIndex((message) => message.type === "host-snapshot"
       && (message.payload as { handoff?: boolean }).handoff === true);
-    const hostIndex = peer.sent.findIndex((message) => message.type === "room-host");
-    expect(handoffIndex).toBeGreaterThanOrEqual(0);
+    const handoffIndex = peer.sent.findIndex((message) => message.type === "room-control-handoff");
+    expect(snapshotIndex).toBeGreaterThanOrEqual(0);
+    expect(handoffIndex).toBeGreaterThan(snapshotIndex);
+    expect(lastSent<LobbyRolePayload>(peer, "room-role")).toMatchObject({ canControl: false, isHost: false });
+    acknowledgeHandoff(room, peer);
+    const hostIndex = peer.sent.findIndex((message) => message.type === "room-host"
+      && (message.payload as { sessionId?: string }).sessionId === "peer");
     expect(hostIndex).toBeGreaterThan(handoffIndex);
     expect(lastSent<{ sessionId: string }>(peer, "room-host").sessionId).toBe("peer");
 
@@ -927,13 +1005,13 @@ describe("PvpRelayRoom lobby contract", () => {
     room.receive("lobby-ready", peer, { ready: true });
     peer.sent.length = 0;
 
-    dropSocket(room, host);
-    await room.onLeave(host, 1000);
+    await leave(room, host);
 
     const startIndex = peer.sent.findIndex((message) => message.type === "match-start");
-    const hostIndex = peer.sent.findIndex((message) => message.type === "room-host");
+    const handoffIndex = peer.sent.findIndex((message) => message.type === "room-control-handoff");
     expect(startIndex).toBeGreaterThanOrEqual(0);
-    expect(hostIndex).toBeGreaterThan(startIndex);
+    expect(handoffIndex).toBeGreaterThan(startIndex);
+    acknowledgeHandoff(room, peer);
     room.receive("room-sync", peer);
     expect(lastSent<{ sessionId: string }>(peer, "room-host").sessionId).toBe("peer");
     expect(peer.sent.some((message) => message.type === "snapshot-request")).toBe(true);
@@ -949,14 +1027,14 @@ describe("PvpRelayRoom lobby contract", () => {
     const host = join(room, "old", "棋手", "stable-account");
     room.receive("lobby-ready", host, { ready: true });
 
-    dropSocket(room, host);
-    await room.onLeave(host, 1000);
+    await leave(room, host);
     const replacement = join(room, "new", "棋手", "stable-account");
     replacement.sent.length = 0;
     room.receive("room-sync", replacement);
 
-    expect(replacement.sent.map((message) => message.type).slice(0, 4))
-      .toEqual(["match-start", "room-role", "room-state", "room-host"]);
+    expect(replacement.sent.map((message) => message.type))
+      .toEqual(["room-role", "room-state", "room-host", "match-start", "room-control-handoff"]);
+    acknowledgeHandoff(room, replacement);
     expect(lastSent<Record<string, unknown>>(replacement, "room-role"))
       .toMatchObject({ seat: 1, participating: true, isHost: true, playerId: "player-1" });
     room.receive("host-snapshot", replacement, { state: { sequence: 0 } });
@@ -965,25 +1043,24 @@ describe("PvpRelayRoom lobby contract", () => {
     expect(lastSent<{ state: { sequence: number } }>(spectator, "host-snapshot").state.sequence).toBe(0);
   });
 
-  it("does not revoke a replacement host when the old socket's leave finishes later", async () => {
+  it("lets a refreshing tab reclaim control during the grace window without a late leave revoking it", async () => {
     const room = createRoom(2);
-    const original = join(room, "old", "棋手", "stable-account");
+    const reconnectKey = "stable-original-tab";
+    const original = join(room, "old", "棋手", "stable-account", reconnectKey);
+    const backup = join(room, "backup", "棋手", "stable-account");
     room.receive("lobby-ready", original, { ready: true });
     room.allowReconnectionTime = 30;
-    let finishLeave!: () => void;
-    const pendingReconnection = new Promise<Client>((_, reject) => {
-      finishLeave = () => reject(new Error("old socket expired"));
-    });
-    vi.spyOn(room, "allowReconnection").mockReturnValue(
-      pendingReconnection as unknown as ReturnType<typeof room.allowReconnection>
-    );
+    const pendingReconnection = new Deferred<Client>();
+    vi.spyOn(room, "allowReconnection").mockReturnValue(pendingReconnection);
 
     dropSocket(room, original);
     const leaving = room.onLeave(original, 1006);
-    const replacement = join(room, "new", "棋手", "stable-account");
+    expect(lastSent<LobbyRolePayload>(backup, "room-role").canControl).toBe(false);
+    const replacement = join(room, "new", "棋手", "stable-account", reconnectKey);
     room.receive("room-sync", replacement);
+    acknowledgeHandoff(room, replacement);
     room.receive("host-snapshot", replacement, { state: { sequence: 1 } });
-    finishLeave();
+    pendingReconnection.reject(new Error("old socket expired"));
     await leaving;
 
     expect(lastSent<{ sessionId: string }>(replacement, "room-host").sessionId).toBe("new");
@@ -995,23 +1072,82 @@ describe("PvpRelayRoom lobby contract", () => {
     )).toHaveLength(1);
   });
 
-  it("replays a trusted handoff to a refreshed host and rejects stale snapshots", () => {
+  it("appoints an already connected refresh of the original tab before older standby devices", async () => {
+    const room = createRoom(2);
+    room.allowReconnectionTime = 30;
+    const reconnectKey = "same-desktop-tab";
+    const original = join(room, "original", "棋手", "shared-account", reconnectKey);
+    const phone = join(room, "phone", "棋手", "shared-account", "another-mobile-tab");
+    const refreshed = join(room, "refreshed", "棋手", "shared-account", reconnectKey);
+    expect(lastSent<LobbyRolePayload>(refreshed, "room-role").canControl).toBe(false);
+    const pendingReconnection = new Deferred<Client>();
+    vi.spyOn(room, "allowReconnection").mockReturnValue(pendingReconnection);
+
+    dropSocket(room, original);
+    const departure = room.onLeave(original, 1006);
+    pendingReconnection.reject(new Error("original socket expired"));
+    await departure;
+
+    try {
+      expect(lastSent<LobbyRolePayload>(refreshed, "room-role")).toMatchObject({ canControl: true, seat: 1, isHost: true });
+      expect(lastSent<LobbyRolePayload>(phone, "room-role")).toMatchObject({ canControl: false, isHost: false });
+    } finally {
+      room.onDispose();
+    }
+  });
+
+  it("transfers control after reconnect grace and leaves a late native reconnection read-only", async () => {
+    const room = createRoom(2);
+    room.allowReconnectionTime = 30;
+    vi.useFakeTimers();
+    try {
+      const original = join(room, "original", "棋手", "shared-account", "reconnect-desktop");
+      const backup = join(room, "backup", "棋手", "shared-account", "reconnect-mobile-");
+      room.receive("lobby-ready", original, { ready: true });
+      const nativeReconnection = new Deferred<Client>();
+      vi.spyOn(room, "allowReconnection").mockReturnValue(nativeReconnection);
+
+      dropSocket(room, original);
+      const departure = room.onLeave(original, 1006);
+      await vi.advanceTimersByTimeAsync(3_999);
+      expect(backup.sent.some(({ type }) => type === "room-control-handoff")).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      acknowledgeHandoff(room, backup);
+      expect(lastSent<LobbyRolePayload>(backup, "room-role")).toMatchObject({ canControl: true, isHost: true });
+
+      room.clients.push(original);
+      nativeReconnection.resolve(original);
+      await departure;
+      expect(lastSent<LobbyRolePayload>(original, "room-role")).toMatchObject({ canControl: false, isHost: false });
+      expect(lastSent<LobbyRolePayload>(backup, "room-role")).toMatchObject({ canControl: true, isHost: true });
+    } finally {
+      room.onDispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("replays a trusted handoff to a new host without accepting old commands or stale snapshots", async () => {
     const room = createRoom(2);
     const original = join(room, "old", "棋手", "stable-account");
     room.receive("lobby-ready", original, { ready: true });
     room.receive("host-snapshot", original, { state: { sequence: 5 } });
 
     const replacement = join(room, "new", "棋手", "stable-account");
+    await leave(room, original);
     replacement.sent.length = 0;
-    // onJoin's role message can race browser handler registration; the explicit
-    // room-sync handshake must recover the cached board before host authority.
     room.receive("host-snapshot", original, { state: { sequence: 6 } });
+    room.receive("player-intent", original, { command: { type: "end-action-phase", commandId: "old-device", expectedSequence: 5 } });
+    expect(lastSent(original, "intent-rejected")).toMatchObject({ commandId: "old-device" });
     room.receive("room-sync", replacement);
-    expect(replacement.sent.map((message) => message.type).slice(0, 4))
-      .toEqual(["host-snapshot", "room-role", "room-state", "room-host"]);
+    expect(replacement.sent.map((message) => message.type))
+      .toEqual(["room-role", "room-state", "room-host", "host-snapshot", "room-control-handoff"]);
     expect(lastSent<{ handoff?: boolean; state: { sequence: number } }>(replacement, "host-snapshot"))
       .toMatchObject({ handoff: true, state: { sequence: 5 } });
+    expect(lastSent<LobbyRolePayload>(replacement, "room-role").canControl).toBe(false);
+    room.receive("host-snapshot", replacement, { state: { sequence: 6 } });
+    expect(lastSent(replacement, "snapshot-rejected")).toMatchObject({ reason: "host-not-authoritative" });
 
+    acknowledgeHandoff(room, replacement);
     room.receive("host-snapshot", replacement, { state: { sequence: 4 } });
     const late = join(room, "late");
     room.receive("room-sync", late);

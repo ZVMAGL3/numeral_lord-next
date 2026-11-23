@@ -1,30 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { resolveCurrentPlayerId } from "./room-role.js";
+import { getControlledPlayerId } from "./room-role.js";
 
 describe("current room role", () => {
-  const assignments = [
-    { sessionId: "old-session", playerId: "player-2" },
-    { sessionId: "new-session", playerId: "player-1" }
-  ];
-
-  it("prefers the room's current seat over a stale match-start session mapping", () => {
-    expect(resolveCurrentPlayerId("new-session", assignments, {
-      received: true,
+  it("grants a gameplay identity to the controller with an assigned seat", () => {
+    expect(getControlledPlayerId({
+      canControl: true,
       playerId: "player-2"
     })).toBe("player-2");
   });
 
-  it("does not let a stale assignment turn an explicit spectator into a player", () => {
-    expect(resolveCurrentPlayerId("new-session", assignments, {
-      received: true,
-      playerId: null
+  it("does not grant gameplay identity to another connection for the seated account", () => {
+    expect(getControlledPlayerId({
+      canControl: false,
+      playerId: "player-2"
     })).toBeNull();
   });
 
-  it("falls back to match-start when the current room role has not arrived", () => {
-    expect(resolveCurrentPlayerId("old-session", assignments, {
-      received: false,
-      playerId: null
-    })).toBe("player-2");
+  it("waits for the role and seat before granting a gameplay identity", () => {
+    expect(getControlledPlayerId(null)).toBeNull();
+    expect(getControlledPlayerId({ canControl: true })).toBeNull();
   });
 });

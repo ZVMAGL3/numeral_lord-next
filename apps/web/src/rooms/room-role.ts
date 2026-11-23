@@ -1,20 +1,8 @@
-export interface SessionAssignment {
-  readonly sessionId: string;
-  readonly playerId: string;
-}
+import type { LobbyRolePayload } from "@numeral-lord/game-core";
 
-export interface CurrentRoomRole {
-  /** Distinguishes an explicit spectator role from a role message not received yet. */
-  readonly received: boolean;
-  readonly playerId: string | null;
-}
-
-/** Prefer the server's current-session role over a stale match-start session mapping. */
-export function resolveCurrentPlayerId(
-  sessionId: string | null,
-  assignments: readonly SessionAssignment[],
-  role: CurrentRoomRole
+/** Only a private, explicit controller role grants a local gameplay identity. */
+export function getControlledPlayerId(
+  role: Pick<LobbyRolePayload, "canControl" | "playerId"> | null
 ): string | null {
-  if (role.received) return role.playerId;
-  return assignments.find((assignment) => assignment.sessionId === sessionId)?.playerId ?? null;
+  return role?.canControl === true ? role.playerId ?? null : null;
 }

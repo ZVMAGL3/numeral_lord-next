@@ -54,7 +54,7 @@ import { latestTerrainModVersions } from "../workshop/workshop-terrain-catalog";
 import { requestReturnToLobby } from "../rooms/room-reset";
 import { useBoardInteraction } from "../board/board-interaction";
 import { getDisconnectedPlayerIds } from "../rooms/player-presence";
-import { resolveCurrentPlayerId } from "../rooms/room-role";
+import { getControlledPlayerId } from "../rooms/room-role";
 import { getLobbyPreviewPlayerColors } from "../rooms/lobby-preview";
 import { selectQuickMatchRoom, updateBattleRoomListings, type BattleRoomListing } from "../rooms/battle-lobby";
 import { withoutRoomInvite } from "../rooms/room-route";
@@ -82,7 +82,7 @@ export interface AppRuntime {
 
 export function useAppRuntime(): AppRuntime {
   const PLAYER_NAME_STORAGE_KEY = "numeral-lord.player-name";
-  const ACCOUNT_ID_STORAGE_KEY = "numeral-lord.account-id";
+  const ROOM_RECONNECT_STORAGE_KEY = "numeral-lord.room-reconnect.v1";
   const CONNECTION_LOG_STORAGE_KEY = "numeral-lord.connection-log.v1";
 
   function readConnectionLog(): string[] {
@@ -234,14 +234,18 @@ export function useAppRuntime(): AppRuntime {
     return value;
   }
 
-  function loadOrCreateBrowserIdentity(key: string): string {
-    const saved = localStorage.getItem(key)?.trim();
-    if (saved) return saved;
-    // Migrate the earlier per-tab guest identity when upgrading an existing tab.
-    const legacyTabIdentity = sessionStorage.getItem(key)?.trim();
-    const value = legacyTabIdentity || createCommandId();
-    localStorage.setItem(key, value);
-    return value;
+  function createRoomReconnectKey(): string {
+    const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+    const freshKey = createCommandId();
+    try {
+      // A newly opened tab can inherit sessionStorage from its opener.
+      const savedKey = navigation?.type === "reload" ? sessionStorage.getItem(ROOM_RECONNECT_STORAGE_KEY) : null;
+      const key = savedKey || freshKey;
+      sessionStorage.setItem(ROOM_RECONNECT_STORAGE_KEY, key);
+      return key;
+    } catch {
+      return freshKey;
+    }
   }
 
   const matchStore = useMatchStore();
@@ -293,6 +297,10 @@ export function useAppRuntime(): AppRuntime {
     playerName.value = value;
     localStorage.setItem(PLAYER_NAME_STORAGE_KEY, value);
     if (previousKey === normalizedWorkshopName(value)) return;
+    workshopUserId.value = null;
+    subscribedTerrainModIds.value = [];
+    pendingSubscriptionChanges.clear();
+    remoteTerrainMods.value = remoteTerrainMods.value.map((entry) => ({ ...entry, subscribed: false }));
     mapImportNotice.value = "";
     mapActionMessage.value = "";
     mapActionError.value = false;
@@ -307,9 +315,7 @@ export function useAppRuntime(): AppRuntime {
     return workshopClient.syncPersonalMaps(createPersonalMapSyncRequest(identityName));
   }
   let lastLobbyModCatalogCheckKey = "";
-  // One browser profile uses one temporary PvP identity across its tabs. This
-  // is only a local guest identity, not a verified account or login credential.
-  const relayAccountKey = loadOrCreateBrowserIdentity(ACCOUNT_ID_STORAGE_KEY);
+  const relayReconnectKey = createRoomReconnectKey();
   const invitedRoomId = new URLSearchParams(window.location.search).get("room")?.trim() ?? "";
   // A room link is already an explicit game entry. Only the bare site URL shows
   // the name/start home page; invite links join immediately with the saved (or
@@ -321,18 +327,21 @@ export function useAppRuntime(): AppRuntime {
   const relayStatus = ref(invitedRoomId ? "连接中…" : "未连接");
   const relayRoomId = ref("");
   const roomIdInput = ref("");
-  const relayPlayerId = ref<string | null>(null);
-  const relayAccountId = ref<string | null>(null);
-  const relaySessionId = ref<string | null>(null);
-  const relayRoleReceived = ref(false);
+  const relayRole = ref<LobbyRolePayload | null>(null);
+  const relayPlayerId = computed(() => getControlledPlayerId(relayRole.value));
+  const relayAccountId = computed(() => relayRole.value?.accountId ?? null);
+  const relayCanControl = computed(() => relayRole.value?.canControl === true);
+  const relayIsHost = computed(() => relayCanControl.value && relayRole.value?.isHost === true);
+  const relayIsMatchAuthority = ref(false);
+  let pendingControlHandoff: { handoffId: number; sequence: number } | null = null;
   let pendingMatchStartPayload: MatchStartPayload | null = null;
   const workshopReturnRoute = ref<string | null>(null);
-  const relayIsHost = ref(false);
   let relayRoom: Room | undefined;
   let relayEndpoint = "";
   let connectionAttempt = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   const leaveDialogOpen = ref(false);
+  const leaveDestination = ref<"/" | "/rooms">("/");
   const clockNow = ref(Date.now());
   const matchClock = ref<MatchClockSnapshot | null>(null);
   let clockTimer: ReturnType<typeof setInterval> | undefined;
@@ -532,6 +541,7 @@ export function useAppRuntime(): AppRuntime {
     (id) => !resolveMapCatalogs(lobbyState.value.mapCode)?.mods?.[id]
   ));
   const isSpectator = computed(() => lobbyState.value.phase === "playing" && relayPlayerId.value === null);
+  const isReadOnlyPeer = computed(() => relayRole.value?.canControl === false && relayRole.value.participating);
   const canActCurrentPlayer = computed(() => !relayRoom || (lobbyState.value.phase === "playing"
     && relayPlayerId.value === currentPlayer.value?.id) && !isRepairing.value);
   const stepSecondsRemaining = computed(() => remainingTurnSeconds(matchClock.value, game.value.turn.phase, clockNow.value));
@@ -570,7 +580,7 @@ export function useAppRuntime(): AppRuntime {
   }
 
   const hostSnapshotCache = createDeferredSnapshotCache(() => {
-    if (!relayRoom || !relayIsHost.value || lobbyState.value.phase !== "playing" || !matchStore.game) return;
+    if (!relayRoom || !relayIsMatchAuthority.value || lobbyState.value.phase !== "playing" || !hasLiveSnapshot.value || !matchStore.game) return;
     const sequence = game.value.sequence;
     const startedAt = performance.now();
     broadcastSnapshot({ cacheOnly: true });
@@ -588,7 +598,7 @@ export function useAppRuntime(): AppRuntime {
     readonly reconcile?: boolean;
     readonly cacheOnly?: boolean;
   }): void {
-    if (relayRoom && relayIsHost.value && lobbyState.value.phase === "playing" && matchStore.game) {
+    if (relayRoom && relayIsMatchAuthority.value && lobbyState.value.phase === "playing" && hasLiveSnapshot.value && matchStore.game) {
       try {
         relayRoom.send("host-snapshot", toNetworkPayload({
           state: toNetworkGameState(game.value),
@@ -610,7 +620,7 @@ export function useAppRuntime(): AppRuntime {
   }
 
   /** Every participant executes locally first; the relay distributes commands in the background. */
-  function executeLocalCommand(command: GameCommand, quiet = false): CommandResult {
+  function executeLocalCommand(command: GameCommand, quiet = false, fromMatchClock = false): CommandResult {
     const startedAt = performance.now();
     const before = game.value;
     const envelope = commandTimeline.envelope(command);
@@ -659,12 +669,13 @@ export function useAppRuntime(): AppRuntime {
     const localBookkeepingMs = performance.now() - bookkeepingStartedAt;
     let intentSendMs = 0;
     let hostSnapshotScheduleMs = 0;
-    if (relayRoom) {
+    if (fromMatchClock) broadcastSnapshot({ reconcile: true, resolvedCommandId: command.commandId });
+    else if (relayRoom) {
       try {
         const intentSendStartedAt = performance.now();
         relayRoom.send("player-intent", { ...envelope, playerId: relayPlayerId.value });
         intentSendMs = performance.now() - intentSendStartedAt;
-        if (relayIsHost.value) {
+        if (relayIsMatchAuthority.value) {
           const snapshotScheduleStartedAt = performance.now();
           hostSnapshotCache.schedule();
           hostSnapshotScheduleMs = performance.now() - snapshotScheduleStartedAt;
@@ -690,7 +701,7 @@ export function useAppRuntime(): AppRuntime {
     clearSelectionSilently();
     clearReinforcementHold();
     logConnection("command.conflict", { reason, sequence: game.value.sequence, commandHeadId: commandTimeline.headId });
-    if (relayIsHost.value) {
+    if (relayIsMatchAuthority.value) {
       broadcastSnapshot({ reconcile: true, errorMessage: reason });
       return;
     }
@@ -707,7 +718,7 @@ export function useAppRuntime(): AppRuntime {
     if (!relayRoom) return true;
     // The interval may not have fired yet when a click lands exactly at the
     // deadline. Resolve the timeout before accepting a host-side command.
-    if (relayIsHost.value && clockExpiration(matchClock.value, game.value.turn.phase, lobbyState.value.settings, Date.now())) {
+    if (relayIsMatchAuthority.value && clockExpiration(matchClock.value, game.value.turn.phase, lobbyState.value.settings, Date.now())) {
       tickClocks();
       return false;
     }
@@ -716,7 +727,7 @@ export function useAppRuntime(): AppRuntime {
       return false;
     }
     if (!relayPlayerId.value) {
-      notice.value = "你当前在观战位，不能操作棋盘。";
+      notice.value = isReadOnlyPeer.value ? "本端观战，由同账号的主端操作。" : "你当前在观战位，不能操作棋盘。";
       clearSelectionSilently();
       return false;
     }
@@ -731,6 +742,13 @@ export function useAppRuntime(): AppRuntime {
   function cancelReconnect(): void {
     if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = undefined;
+  }
+
+  function resetRelayRole(): void {
+    relayRole.value = null;
+    relayIsMatchAuthority.value = false;
+    pendingControlHandoff = null;
+    pendingMatchStartPayload = null;
   }
 
   function scheduleReconnect(roomId: string, attempt: number): void {
@@ -798,13 +816,8 @@ export function useAppRuntime(): AppRuntime {
     relayStatus.value = "连接失败";
     relayRoomId.value = "";
     roomIdInput.value = "";
-    relayPlayerId.value = null;
-    relayAccountId.value = null;
-    relaySessionId.value = null;
-    relayRoleReceived.value = false;
-    relayIsHost.value = false;
+    resetRelayRole();
     hasLiveSnapshot.value = false;
-    pendingMatchStartPayload = null;
     commandTimeline.reset(null);
     isRepairing.value = false;
     boardInteraction.clear();
@@ -906,15 +919,13 @@ export function useAppRuntime(): AppRuntime {
     logConnection("connect.begin", { mode, roomId: requestedRoomId ?? null, retry: reconnectAttempt, endpoint: relayEndpointForLog(relayEndpoint) });
     relayStatus.value = "连接中…";
     lobbyError.value = "";
-    relayRoleReceived.value = false;
-    relayPlayerId.value = null;
-    relayAccountId.value = null;
-    pendingMatchStartPayload = null;
+    resetRelayRole();
+    hasLiveSnapshot.value = false;
     try {
       const client = new Client(relayEndpoint);
       const options = {
         name: playerName.value,
-        accountId: relayAccountKey,
+        reconnectKey: relayReconnectKey,
         ...(mode === "create" ? { mapCode: configuredMaps.value.find((map) => map.definition.id === selectedMapLibraryId.value)?.code } : {})
       };
       const room = mode === "join" && requestedRoomId
@@ -927,20 +938,35 @@ export function useAppRuntime(): AppRuntime {
       relayRoom = room;
       cancelReconnect();
       logConnection("connect.joined", { roomId: room.roomId, retry: reconnectAttempt });
-      relaySessionId.value = room.sessionId;
       relayRoomId.value = room.roomId;
       roomIdInput.value = room.roomId;
       relayStatus.value = "已连接";
       void router.replace({ path: "/rooms", query: { ...route.query, room: room.roomId } });
-      room.onMessage("room-role", (payload: LobbyRolePayload) => {
-        relayRoleReceived.value = true;
-        relayPlayerId.value = payload.playerId ?? null;
-        relayAccountId.value = payload.accountId ?? null;
-        relayIsHost.value = Boolean(payload.isHost);
-        logConnection("room.role", { host: payload.isHost, playerId: payload.playerId ?? null, seat: payload.seat });
+      function onCurrentRoomMessage<T>(type: string, handler: (payload: T) => void): void {
+        room.onMessage(type, (payload: T) => {
+          if (relayRoom === room) handler(payload);
+        });
+      }
+      onCurrentRoomMessage("room-role", (payload: LobbyRolePayload) => {
+        if (payload.sessionId !== room.sessionId) return;
+        const previousPlayerId = relayPlayerId.value;
+        relayRole.value = payload;
+        if (relayCanControl.value) pendingControlHandoff = null;
+        if (previousPlayerId && previousPlayerId !== relayPlayerId.value) {
+          clearSelectionSilently();
+          clearReinforcementHold();
+        }
+        logConnection("room.role", {
+          host: relayIsHost.value, canControl: relayCanControl.value,
+          playerId: relayPlayerId.value, seat: payload.seat
+        });
         flushPendingMatchStart();
       });
-      room.onMessage("room-state", (payload: LobbyRoomState) => {
+      onCurrentRoomMessage("room-control-handoff", (payload: { handoffId: number; sequence: number }) => {
+        pendingControlHandoff = payload;
+        acknowledgeControlHandoff();
+      });
+      onCurrentRoomMessage("room-state", (payload: LobbyRoomState) => {
         const wasPlaying = lobbyState.value.phase === "playing";
         const normalizedPayload = payload;
         lobbyState.value = normalizedPayload;
@@ -951,20 +977,11 @@ export function useAppRuntime(): AppRuntime {
           lastLobbyModCatalogCheckKey = catalogCheckKey;
           if (normalizedPayload.requiredTerrainModIds.length > 0) connectWorkshopForLobbyModUpdates(refreshModCatalog);
         }
-        const ownMember = normalizedPayload.members.find((member) => member.sessionId === relaySessionId.value);
-        if (ownMember) {
-          relayRoleReceived.value = true;
-          relayPlayerId.value = ownMember.participating && ownMember.seat !== null
-            ? `player-${ownMember.seat}`
-            : null;
-          relayAccountId.value = ownMember.accountId;
-          relayIsHost.value = ownMember.isHost;
-          flushPendingMatchStart();
-        }
         logConnection("room.state", { phase: payload.phase, members: payload.members.length, map: payload.mapName });
         lobbyError.value = "";
         if (payload.phase === "lobby") {
           hasLiveSnapshot.value = false;
+          pendingControlHandoff = null;
           commandTimeline.reset(null);
           isRepairing.value = false;
           matchClock.value = null;
@@ -978,34 +995,34 @@ export function useAppRuntime(): AppRuntime {
             : "选择参战位置并准备；只要参战玩家全部准备即可开始。";
         }
       });
-      room.onMessage("lobby-error", (payload: { message?: string }) => {
+      onCurrentRoomMessage("lobby-error", (payload: { message?: string }) => {
         lobbyError.value = payload.message ?? "房间设置没有生效。";
         notice.value = lobbyError.value;
         logConnection("room.error", { message: lobbyError.value.slice(0, 250) });
       });
-      room.onMessage("intent-rejected", (payload: { commandId?: string; reason?: string }) => {
+      onCurrentRoomMessage("intent-rejected", (payload: { commandId?: string; reason?: string }) => {
         logConnection("intent.rejected-relay", { commandId: payload.commandId, reason: payload.reason });
         requestCommandRepair("服务器未能转发本地已执行的操作。");
       });
-      room.onMessage("snapshot-rejected", (payload: { reason?: string }) => {
+      onCurrentRoomMessage("snapshot-rejected", (payload: { reason?: string }) => {
         logConnection("snapshot.rejected-relay", {
           reason: payload.reason,
           sequence: matchStore.game?.sequence ?? null,
-          host: relayIsHost.value
+          host: relayIsMatchAuthority.value
         });
-        if (relayIsHost.value) relayRoom?.send("room-sync", {});
+        if (relayIsMatchAuthority.value) relayRoom?.send("room-sync", {});
       });
-      room.onMessage("match-start", (payload: MatchStartPayload) => {
+      onCurrentRoomMessage("match-start", (payload: MatchStartPayload) => {
         logConnection("match.start", { assignments: payload.assignments.length, roomId: room.roomId });
         startLobbyMatch(payload);
       });
-      room.onMessage("snapshot-request", (payload?: { commandId?: string; errorMessage?: string }) => {
+      onCurrentRoomMessage("snapshot-request", (payload?: { commandId?: string; errorMessage?: string }) => {
         logConnection("snapshot.requested", {
-          host: relayIsHost.value,
+          host: relayIsMatchAuthority.value,
           sequence: matchStore.game?.sequence ?? null,
           hasCommandId: typeof payload?.commandId === "string"
         });
-        if (relayIsHost.value) {
+        if (relayIsMatchAuthority.value) {
           const resolution = typeof payload?.commandId === "string"
             ? {
               resolvedCommandId: payload.commandId,
@@ -1015,21 +1032,23 @@ export function useAppRuntime(): AppRuntime {
           broadcastSnapshot(resolution);
         }
       });
-      room.onMessage("command-conflict", (payload: { sequence?: number; commandHeadId?: string | null }) => {
+      onCurrentRoomMessage("command-conflict", (payload: { sequence?: number; commandHeadId?: string | null }) => {
         logConnection("command.conflict-received", {
-          host: relayIsHost.value, localSequence: matchStore.game?.sequence ?? null,
+          host: relayIsMatchAuthority.value, localSequence: matchStore.game?.sequence ?? null,
           remoteSequence: payload.sequence, localHeadId: commandTimeline.headId,
           remoteHeadId: payload.commandHeadId ?? null
         });
-        if (relayIsHost.value) broadcastSnapshot({ reconcile: true });
+        if (relayIsMatchAuthority.value) broadcastSnapshot({ reconcile: true });
       });
-      room.onMessage("room-host", (payload: { sessionId?: string }) => {
-        relayIsHost.value = payload.sessionId === room.sessionId;
-        logConnection("room.host", { selfIsHost: relayIsHost.value, hasSnapshot: hasLiveSnapshot.value });
-        if (relayIsHost.value && lobbyState.value.phase === "playing") broadcastSnapshot();
+      onCurrentRoomMessage("room-host", (payload: { sessionId?: string }) => {
+        const wasAuthority = relayIsMatchAuthority.value;
+        relayIsMatchAuthority.value = payload.sessionId === room.sessionId;
+        logConnection("room.host", { selfIsHost: relayIsMatchAuthority.value, hasSnapshot: hasLiveSnapshot.value });
+        if (relayIsMatchAuthority.value && !wasAuthority) broadcastSnapshot();
+        if (!relayIsMatchAuthority.value && wasAuthority) hostSnapshotCache.cancel();
       });
-      room.onMessage("player-intent", (payload: { playerId?: string; command?: GameCommand; parentCommandId?: string | null }) => {
-        if (!payload.command) return;
+      onCurrentRoomMessage("player-intent", (payload: { playerId?: string; command?: GameCommand; parentCommandId?: string | null }) => {
+        if (!payload.command || !hasLiveSnapshot.value) return;
         const envelope: CommandEnvelope = { command: payload.command, parentCommandId: payload.parentCommandId ?? null };
         const inspection = commandTimeline.inspect(envelope);
         if (inspection === "duplicate") return;
@@ -1074,9 +1093,9 @@ export function useAppRuntime(): AppRuntime {
         } else if (payload.command.type === "end-action-phase") recordSpecial("action");
         else if (payload.command.type === "end-reinforcement-phase") recordSpecial("reinforcement");
         applyResult(result, true);
-        if (relayIsHost.value) hostSnapshotCache.schedule();
+        if (relayIsMatchAuthority.value) hostSnapshotCache.schedule();
       });
-      room.onMessage("host-snapshot", (payload: {
+      onCurrentRoomMessage("host-snapshot", (payload: {
         state?: GameState;
         commandHeadId?: string | null;
         clock?: MatchClockSnapshot;
@@ -1084,15 +1103,16 @@ export function useAppRuntime(): AppRuntime {
         errorMessage?: string;
         handoff?: boolean;
       }) => {
-        if (!payload.state || (relayIsHost.value && payload.handoff !== true)) return;
-        const currentGame = matchStore.game;
-        if (currentGame && payload.state.sequence < currentGame.sequence) {
+        if (!payload.state || (relayIsMatchAuthority.value && payload.handoff !== true)) return;
+        const currentGame = hasLiveSnapshot.value ? matchStore.game : null;
+        if (currentGame && payload.state.sequence < currentGame.sequence && !(payload.handoff && isRepairing.value)) {
           logConnection("snapshot.ignored-stale", {
             sequence: payload.state.sequence,
             currentSequence: currentGame.sequence,
             handoff: payload.handoff === true
           });
-          if (relayIsHost.value && payload.handoff) broadcastSnapshot();
+          if (relayIsMatchAuthority.value && payload.handoff) broadcastSnapshot();
+          acknowledgeControlHandoff();
           return;
         }
         if (missingLoadedModIds.value.length > 0) {
@@ -1104,12 +1124,15 @@ export function useAppRuntime(): AppRuntime {
         logConnection("snapshot.received", {
           sequence: payload.state.sequence,
           handoff: payload.handoff === true,
-          selfIsHost: relayIsHost.value,
+          selfIsHost: relayIsMatchAuthority.value,
           previousSequence: currentGame?.sequence ?? null
         });
         // Snapshots are recovery only; routine player actions travel as commands.
-        if (!isRepairing.value && hasLiveSnapshot.value && payload.handoff !== true
-          && currentGame && payload.state.sequence === currentGame.sequence) return;
+        if (!isRepairing.value && payload.handoff !== true
+          && currentGame && payload.state.sequence === currentGame.sequence) {
+          acknowledgeControlHandoff();
+          return;
+        }
         matchStore.setGame(payload.state);
         commandTimeline.reset(payload.commandHeadId ?? null);
         isRepairing.value = false;
@@ -1124,14 +1147,37 @@ export function useAppRuntime(): AppRuntime {
         expiredStepSequence = null;
         clearSelectionSilently();
         notice.value = payload.errorMessage ?? "已从房主恢复最新棋盘。";
-        if (payload.handoff && relayIsHost.value) broadcastSnapshot();
+        acknowledgeControlHandoff();
+        if (payload.handoff && relayIsMatchAuthority.value) broadcastSnapshot();
+      });
+      room.onDrop((code) => {
+        if (relayRoom !== room) return;
+        logConnection("socket.dropped", { code, roomId: room.roomId });
+        relayStatus.value = "连接中…";
+        hostSnapshotCache.cancel();
+        resetRelayRole();
+        hasLiveSnapshot.value = false;
+        clearSelectionSilently();
+        clearReinforcementHold();
+      });
+      room.onReconnect(() => {
+        // The SDK acknowledges JOIN_ROOM after firing this event.
+        queueMicrotask(() => {
+          if (relayRoom !== room) {
+            void room.leave();
+            return;
+          }
+          logConnection("socket.resumed", { roomId: room.roomId });
+          relayStatus.value = "已连接";
+          lastSnapshotSyncAt = Date.now();
+          room.send("room-sync", {});
+        });
       });
       room.onLeave((code) => {
         if (relayRoom !== room) return;
-        const replacedByAnotherTab = code === 4001;
         logConnection("socket.closed", {
           code, roomId: room.roomId, phase: lobbyState.value.phase,
-          selfIsHost: relayIsHost.value, sequence: matchStore.game?.sequence ?? null, replacedByAnotherTab,
+          selfIsHost: relayIsHost.value, sequence: matchStore.game?.sequence ?? null,
           online: navigator.onLine, visibility: document.visibilityState
         });
         console.warn("PvP room socket closed", { code, roomId: room.roomId });
@@ -1140,22 +1186,10 @@ export function useAppRuntime(): AppRuntime {
         relayRoom = undefined;
         relayRoomId.value = "";
         boardInteraction.clear();
-        relayPlayerId.value = null;
-        relayAccountId.value = null;
-        relaySessionId.value = null;
-        relayRoleReceived.value = false;
-        pendingMatchStartPayload = null;
-        relayIsHost.value = false;
+        resetRelayRole();
         hasLiveSnapshot.value = false;
         commandTimeline.reset(null);
         isRepairing.value = false;
-        if (replacedByAnotherTab) {
-          cancelReconnect();
-          const message = "同一浏览器身份已在另一个标签页进入此房间；本标签页已退出，已返回战斗大厅。";
-          if (isCurrentRoomRoute(room.roomId)) returnToBattleHall(room.roomId, message);
-          else notice.value = message;
-          return;
-        }
         scheduleReconnect(room.roomId, 1);
       });
       room.onError((code, message) => {
@@ -1247,6 +1281,7 @@ export function useAppRuntime(): AppRuntime {
     if (!workshopClient) {
       workshopClient = new WorkshopClient(resolveRelayEndpoint(), {
         account: (account) => {
+          if (normalizedWorkshopName(account.displayName) !== normalizedWorkshopName(playerName.value)) return;
           workshopUserId.value = account.userId;
           subscribedTerrainModIds.value = [...account.subscribedModIds];
           setPlayerNameAndPersonalMaps(account.displayName);
@@ -1321,7 +1356,7 @@ export function useAppRuntime(): AppRuntime {
             pendingRoomModUpdateId.value = null;
             roomModUpdateMessage.value = `已从服务器加载「${detail.entry.modId}」的当前版本。`;
           }
-          if (pendingMatchStartPayload && relayRoleReceived.value) flushPendingMatchStart();
+          flushPendingMatchStart();
         },
         preview: (payload: WorkshopTerrainModPreview) => {
           remoteTerrainMods.value = remoteTerrainMods.value.map((entry) => entry.id === payload.id
@@ -1568,33 +1603,37 @@ export function useAppRuntime(): AppRuntime {
   }
 
   function requestHome(): void {
+    requestLeave("/");
+  }
+
+  function requestBattleHall(): void {
+    requestLeave("/rooms");
+  }
+
+  function requestLeave(destination: "/" | "/rooms"): void {
+    leaveDestination.value = destination;
     if (relayRoom) {
       leaveDialogOpen.value = true;
       return;
     }
-    void leaveToHome();
+    void leaveRoom();
   }
 
-  async function leaveToHome(): Promise<void> {
+  async function leaveRoom(): Promise<void> {
     leaveDialogOpen.value = false;
     connectionAttempt += 1;
     cancelReconnect();
     if (relayRoom) logConnection("room.left-by-user", { roomId: relayRoom.roomId });
     const room = relayRoom;
+    broadcastSnapshot({ cacheOnly: true });
     hostSnapshotCache.cancel();
     relayRoom = undefined;
-    const workshop = workshopClient;
-    workshopClient = undefined;
-    void router.push("/");
+    const workshop = leaveDestination.value === "/" ? workshopClient : undefined;
+    if (workshop) workshopClient = undefined;
     relayStatus.value = "未连接";
     relayRoomId.value = "";
     roomIdInput.value = "";
-    relayPlayerId.value = null;
-    relayAccountId.value = null;
-    relaySessionId.value = null;
-    relayRoleReceived.value = false;
-    pendingMatchStartPayload = null;
-    relayIsHost.value = false;
+    resetRelayRole();
     hasLiveSnapshot.value = false;
     lastSnapshotSyncAt = 0;
     lobbyError.value = "";
@@ -1614,9 +1653,7 @@ export function useAppRuntime(): AppRuntime {
       settings: { ...DEFAULT_LOBBY_SETTINGS },
       members: []
     };
-    const query = { ...route.query };
-    delete query.room;
-    void router.replace({ path: "/", query });
+    void router.replace({ path: leaveDestination.value, query: withoutRoomInvite(route.query) });
     if (room) {
       try { await room.leave(); } catch { /* The local page has already left. */ }
     }
@@ -1671,7 +1708,11 @@ export function useAppRuntime(): AppRuntime {
   }
 
   function startLobbyMatch(payload: MatchStartPayload): void {
-    if (!relayRoleReceived.value) {
+    if (hasLiveSnapshot.value) {
+      acknowledgeControlHandoff();
+      return;
+    }
+    if (!relayRole.value) {
       pendingMatchStartPayload = payload;
       logConnection("match.waiting-for-room-role", { roomId: relayRoomId.value });
       return;
@@ -1696,32 +1737,8 @@ export function useAppRuntime(): AppRuntime {
     pendingMatchStartPayload = null;
     commandTimeline.reset(null);
     isRepairing.value = false;
-    const playerId = resolveCurrentPlayerId(relaySessionId.value, payload.assignments, {
-      received: relayRoleReceived.value,
-      playerId: relayPlayerId.value
-    });
-    relayPlayerId.value = playerId;
-    const ownMember = lobbyState.value.members.find((member) => member.sessionId === relaySessionId.value);
-    const assignments = [...payload.assignments];
-    if (playerId && !assignments.some((candidate) => candidate.playerId === playerId)) {
-      const seat = ownMember?.seat ?? Number(playerId.replace(/^player-/, ""));
-      if (Number.isInteger(seat) && seat > 0) {
-        assignments.push({
-          sessionId: relaySessionId.value ?? "",
-          seat,
-          playerId,
-          displayName: ownMember?.displayName ?? playerName.value,
-          ...(ownMember?.playerColorId ? { playerColorId: ownMember.playerColorId } : {})
-        });
-      }
-    }
-    const assignment = playerId ? assignments.find((candidate) => candidate.playerId === playerId) : undefined;
-    logConnection("match.role-resolved", {
-      roleReceived: relayRoleReceived.value,
-      playerId,
-      assignmentFound: Boolean(assignment),
-      assignmentSessionMatches: assignment?.sessionId === relaySessionId.value
-    });
+    const { assignments } = payload;
+    const assignment = assignments.find((candidate) => candidate.accountId === relayAccountId.value);
     try {
       const exactMapCatalogs = resolveMapCatalogs(payload.mapCode);
       if (!exactMapCatalogs) throw new Error("无法从服务器解析本局使用的地块 Mod。");
@@ -1730,7 +1747,7 @@ export function useAppRuntime(): AppRuntime {
       activePlayerIds: assignments.map((candidate) => candidate.playerId as PlayerId),
       playerDisplayNames: Object.fromEntries(assignments.map((candidate) => [
         candidate.playerId,
-        candidate.displayName ?? lobbyState.value.members.find((member) => member.sessionId === candidate.sessionId)?.displayName ?? `玩家 ${candidate.seat}`
+        candidate.displayName ?? lobbyState.value.members.find((member) => member.accountId === candidate.accountId)?.displayName ?? `玩家 ${candidate.seat}`
       ])),
       playerColors: Object.fromEntries(assignments.flatMap((candidate) => {
         const color = getPlayerColor(candidate.playerColorId);
@@ -1750,49 +1767,58 @@ export function useAppRuntime(): AppRuntime {
     expiredStepSequence = null;
     notation.value = [];
     clearSelectionSilently();
-    notice.value = assignment
+    notice.value = assignment && relayPlayerId.value
       ? `对局开始：你被分配到 ${assignment.seat} 号位。`
       : "对局开始：你正在观战。";
-    if (relayIsHost.value) broadcastSnapshot();
+    acknowledgeControlHandoff();
+    if (relayIsMatchAuthority.value) broadcastSnapshot();
   }
 
   function sendLobbyReady(ready: boolean): void {
-    relayRoom?.send("lobby-ready", { ready });
+    if (relayCanControl.value) relayRoom?.send("lobby-ready", { ready });
+  }
+
+  function acknowledgeControlHandoff(): void {
+    const handoff = pendingControlHandoff;
+    const sequence = matchStore.game?.sequence;
+    if (!relayRoom || !handoff || !hasLiveSnapshot.value || isRepairing.value
+      || sequence === undefined || sequence < handoff.sequence) return;
+    relayRoom.send("room-control-ready", { handoffId: handoff.handoffId, sequence });
   }
 
   function flushPendingMatchStart(): void {
-    if (!relayRoleReceived.value || !pendingMatchStartPayload) return;
+    if (!relayRole.value || !pendingMatchStartPayload) return;
     const payload = pendingMatchStartPayload;
     pendingMatchStartPayload = null;
     startLobbyMatch(payload);
   }
 
   function sendLobbyColor(playerColorId: string): void {
-    relayRoom?.send("lobby-color", { playerColorId });
+    if (relayCanControl.value) relayRoom?.send("lobby-color", { playerColorId });
   }
 
   function sendLobbySeat(seat: number | null): void {
-    relayRoom?.send("lobby-seat", { seat });
+    if (relayCanControl.value) relayRoom?.send("lobby-seat", { seat });
   }
 
   function sendLobbyParticipation(participating: boolean): void {
-    relayRoom?.send("lobby-participation", { participating });
+    if (relayCanControl.value) relayRoom?.send("lobby-participation", { participating });
   }
 
   function sendLobbySettings(settings: Record<string, boolean | number>): void {
-    relayRoom?.send("lobby-settings", settings);
+    if (relayIsHost.value) relayRoom?.send("lobby-settings", settings);
   }
 
   function sendLobbyModSettings(modSettings: LobbyModSettings): void {
-    relayRoom?.send("lobby-mod-settings", { modSettings });
+    if (relayIsHost.value) relayRoom?.send("lobby-mod-settings", { modSettings });
   }
 
-  function sendLobbyAssignment(payload: { sessionId: string; seat?: number | null; participating?: boolean }): void {
-    relayRoom?.send("lobby-assign", payload);
+  function sendLobbyAssignment(payload: { accountId: string; seat?: number | null; participating?: boolean }): void {
+    if (relayIsHost.value) relayRoom?.send("lobby-assign", payload);
   }
 
   function sendLobbyMap(mapCode: string): void {
-    relayRoom?.send("lobby-map", { mapCode });
+    if (relayIsHost.value) relayRoom?.send("lobby-map", { mapCode });
   }
 
   function onCellClick(cellId: CellId, boardCellHitTestMs?: number): void {
@@ -2161,7 +2187,7 @@ export function useAppRuntime(): AppRuntime {
       actorId: active.id,
       expectedSequence: game.value.sequence
     };
-    const result = executeLocalCommand(command, true);
+    const result = executeLocalCommand(command, true, true);
     return result.accepted;
   }
 
@@ -2169,13 +2195,14 @@ export function useAppRuntime(): AppRuntime {
     clockNow.value = Date.now();
     // A late joiner must not wait forever when its first snapshot request raced
     // with a host handoff or an empty server cache.
-    if (relayRoom && lobbyState.value.phase === "playing" && !hasLiveSnapshot.value
+    if (relayRoom && relayStatus.value === "已连接" && lobbyState.value.phase === "playing" && (!hasLiveSnapshot.value || pendingControlHandoff)
       && clockNow.value - lastSnapshotSyncAt >= 2_000) {
       logConnection("snapshot.sync-request", { roomId: relayRoom.roomId, initial: false, sequence: matchStore.game?.sequence ?? null });
       relayRoom.send("room-sync", {});
       lastSnapshotSyncAt = clockNow.value;
     }
-    if (!relayRoom || !relayIsHost.value || lobbyState.value.phase !== "playing" || isMatchFinished.value) return;
+    if (!relayRoom || !relayIsMatchAuthority.value || !hasLiveSnapshot.value
+      || lobbyState.value.phase !== "playing" || isMatchFinished.value) return;
     const expiration = clockExpiration(matchClock.value, game.value.turn.phase, lobbyState.value.settings, clockNow.value);
     if (!expiration || expiredStepSequence === game.value.sequence) return;
     expiredStepSequence = game.value.sequence;
@@ -2206,7 +2233,7 @@ export function useAppRuntime(): AppRuntime {
   }
 
   onMounted(() => {
-    if (showMaps.value || showWorkshop.value || showRoomEntry.value) {
+    if (showMaps.value || showWorkshop.value || activeRouteSection.value === "rooms") {
       const name = playerName.value.trim().slice(0, 24) || randomPlayerName();
       setPlayerNameAndPersonalMaps(name);
       if (showMaps.value || showWorkshop.value) void ensureWorkshopClient().connect({ name });
@@ -2245,10 +2272,10 @@ export function useAppRuntime(): AppRuntime {
         hoveredTeamColor, currentPlayer, teamColors, relayStatus, relayRoomId, relayIsHost, isSpectator, battleLobbyStatus,
         relayPlayerId, stepClockLabel, matchClockLabel, configuredMaps, workshopStatus, publicBattleRooms,
         lobbyState, privateReservePlayer, privateReserveIncome, gameOptionsOpen, gameActionsOpen, game,
-        registerGameBoard, zoomBoard, requestHome, openNotationDialog, resetMatch
+        registerGameBoard, zoomBoard, requestHome, requestBattleHall, openNotationDialog, resetMatch
       },
       dialogs: {
-        leaveDialogOpen, relayIsHost, leaveToHome, notationDialogOpen, notationText, latestContinuation,
+        leaveDialogOpen, leaveDestination, leaveRoom, notationDialogOpen, notationText, latestContinuation,
         notationCopyMessage, copyNotation, connectionLogDialogOpen, connectionLogText,
         connectionLogCopyMessage, copyConnectionLog
       },
@@ -2272,7 +2299,7 @@ export function useAppRuntime(): AppRuntime {
         showRoomEntry, battleLobbyStatus, publicBattleRooms, sortedPublicBattleRooms, refreshBattleLobby,
         battleLobbyError, relayStatus, battleLobbyWorking, joinPublicBattleRoom, quickMatch, createRoom,
         roomIdInput, joinRoom, playerName, configuredMaps, notice, showLobby, lobbyState, relayRoomId,
-        relaySessionId, lobbyPreviewState, lobbyPreviewPoweredUnitIds, activeTerrainCatalog,
+        relayAccountId, relayCanControl, lobbyPreviewState, lobbyPreviewPoweredUnitIds, activeTerrainCatalog,
         activeTerrainVisualAssets, lobbyError, pendingRoomModUpdateId, roomModUpdateMessage,
         pendingSubscribedModUpdateIds, sendLobbyReady, sendLobbySeat, sendLobbyParticipation,
         sendLobbyColor, sendLobbySettings, sendLobbyModSettings, sendLobbyAssignment, sendLobbyMap,
@@ -2283,7 +2310,7 @@ export function useAppRuntime(): AppRuntime {
         selectedUnitId, legalActionCellIds, counterattackCellIds, noCounterattackCellIds,
         actionableUnitIds, highlightedUnitIds, poweredUnitIds, hoveredPlayerId, onCellClick, onBoardDrawMeasured,
         onInteractionDrawMeasured, clearSelection, onCellPressStart, onCellPressEnd,
-        isActionPhase, isReinforcementPhase, canActCurrentPlayer, isSpectator, isRepairing,
+        isActionPhase, isReinforcementPhase, canActCurrentPlayer, isSpectator, isReadOnlyPeer, isRepairing,
         endActionPhase, endReinforcementPhase, registerGameBoard
       }
     };

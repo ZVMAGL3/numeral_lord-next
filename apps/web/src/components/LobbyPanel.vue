@@ -11,7 +11,9 @@ import HexBoard from "./HexBoard.vue";
 const props = defineProps<{
   room: LobbyRoomState;
   roomId: string;
-  selfSessionId: string | null;
+  selfAccountId: string | null;
+  canControl: boolean;
+  amHost: boolean;
   previewState: GameState | null;
   previewPoweredUnitIds: readonly UnitId[];
   previewTerrainCatalog?: TerrainCatalog;
@@ -29,15 +31,15 @@ const emit = defineEmits<{
   participation: [participating: boolean];
   color: [playerColorId: string];
   settings: [settings: Record<string, boolean | number>];
-  assign: [payload: { sessionId: string; seat?: number | null; participating?: boolean }];
+  assign: [payload: { accountId: string; seat?: number | null; participating?: boolean }];
   map: [mapCode: string];
   "mod-settings": [settings: LobbyModSettings];
   "open-workshop-mod": [id: string];
   "update-mod": [id: string];
 }>();
 
-const me = computed(() => props.room.members.find((member) => member.sessionId === props.selfSessionId));
-const amHost = computed(() => Boolean(me.value?.isHost));
+const me = computed(() => props.room.members.find((member) => member.accountId === props.selfAccountId));
+const onlineCount = computed(() => props.room.members.filter((member) => member.connected).length);
 const participants = computed(() => props.room.members.filter((member) => member.participating));
 const mapOptions = computed(() => {
   if (props.availableMaps.some((map) => map.code === props.room.mapCode)) return props.availableMaps;
@@ -74,8 +76,8 @@ const mapPickerOpen = ref(false);
 const visibleMapCount = ref(10);
 const visibleMapOptions = computed(() => mapOptions.value.slice(0, visibleMapCount.value));
 const mapPreviewModalOpen = ref(false);
-const openColorPickerSessionId = ref<string | null>(null);
-const openSeatPickerSessionId = ref<string | null>(null);
+const openColorPickerAccountId = ref<string | null>(null);
+const openSeatPickerAccountId = ref<string | null>(null);
 const activeTab = ref<"players" | "settings" | "mods">("players");
 const readyActionLabel = computed(() => props.subscribedUpdatesPending
   ? "正在从服务器加载地块…"
@@ -181,8 +183,8 @@ function memberStatusLabel(member: LobbyMember): string {
   return member.ready ? "已准备" : "未准备";
 }
 
-function seatIsOccupied(seat: number, exceptSessionId: string): boolean {
-  return props.room.members.some((member) => member.sessionId !== exceptSessionId && member.seat === seat);
+function seatIsOccupied(seat: number, exceptAccountId: string): boolean {
+  return props.room.members.some((member) => member.accountId !== exceptAccountId && member.seat === seat);
 }
 
 function memberRoleValue(member: LobbyMember): string {
@@ -199,7 +201,7 @@ function memberRoleOptions(member: LobbyMember): { value: string; label: string;
     { value: "spectate", label: "观战位" },
     ...Array.from({ length: Math.max(0, Math.floor(props.room.mapPlayerCount)) }, (_, index) => {
       const seat = index + 1;
-      return { value: String(seat), label: `${seat} 号位`, disabled: seatIsOccupied(seat, member.sessionId) };
+      return { value: String(seat), label: `${seat} 号位`, disabled: seatIsOccupied(seat, member.accountId) };
     })
   ];
 }
@@ -208,8 +210,8 @@ function memberRoleLabel(member: LobbyMember): string {
   return memberRoleOptions(member).find((option) => option.value === memberRoleValue(member))?.label ?? seatLabel(member);
 }
 
-function colorIsOccupied(playerColorId: string, exceptSessionId: string): boolean {
-  return props.room.members.some((member) => member.sessionId !== exceptSessionId
+function colorIsOccupied(playerColorId: string, exceptAccountId: string): boolean {
+  return props.room.members.some((member) => member.accountId !== exceptAccountId
     && member.participating && member.playerColorId === playerColorId);
 }
 
@@ -219,40 +221,40 @@ function colorName(playerColorId: string | null): string {
 
 function availableColorsFor(member: LobbyMember) {
   return PLAYER_COLOR_OPTIONS.filter((color) => color.id === member.playerColorId
-    || !colorIsOccupied(color.id, member.sessionId));
+    || !colorIsOccupied(color.id, member.accountId));
 }
 
-function toggleColorPicker(sessionId: string): void {
-  openSeatPickerSessionId.value = null;
-  openColorPickerSessionId.value = openColorPickerSessionId.value === sessionId ? null : sessionId;
+function toggleColorPicker(accountId: string): void {
+  openSeatPickerAccountId.value = null;
+  openColorPickerAccountId.value = openColorPickerAccountId.value === accountId ? null : accountId;
 }
 
 function choosePlayerColor(playerColorId: string): void {
   emit("color", playerColorId);
-  openColorPickerSessionId.value = null;
+  openColorPickerAccountId.value = null;
 }
 
 function onMemberRoleChange(member: LobbyMember, value: string): void {
-  const isSelf = member.sessionId === props.selfSessionId;
+  const isSelf = member.accountId === props.selfAccountId;
   if (props.room.settings.randomizePositions) {
     const participating = value === "play";
     if (isSelf) emit("participation", participating);
-    else emit("assign", { sessionId: member.sessionId, participating });
+    else emit("assign", { accountId: member.accountId, participating });
     return;
   }
   const seat = value === "spectate" ? null : Number(value);
   if (isSelf) emit("seat", seat);
-  else emit("assign", { sessionId: member.sessionId, seat });
+  else emit("assign", { accountId: member.accountId, seat });
 }
 
-function toggleSeatPicker(sessionId: string): void {
-  openColorPickerSessionId.value = null;
-  openSeatPickerSessionId.value = openSeatPickerSessionId.value === sessionId ? null : sessionId;
+function toggleSeatPicker(accountId: string): void {
+  openColorPickerAccountId.value = null;
+  openSeatPickerAccountId.value = openSeatPickerAccountId.value === accountId ? null : accountId;
 }
 
 function chooseMemberRole(member: LobbyMember, value: string, event: MouseEvent): void {
   onMemberRoleChange(member, value);
-  openSeatPickerSessionId.value = null;
+  openSeatPickerAccountId.value = null;
   (event.currentTarget as HTMLElement).closest(".seat-picker")?.querySelector<HTMLButtonElement>(".seat-select")?.focus();
 }
 
@@ -260,7 +262,7 @@ function onSeatPickerKeydown(event: KeyboardEvent, member: LobbyMember): void {
   const picker = event.currentTarget as HTMLElement;
   if (event.key === "Escape") {
     event.preventDefault();
-    openSeatPickerSessionId.value = null;
+    openSeatPickerAccountId.value = null;
     picker.querySelector<HTMLButtonElement>(".seat-select")?.focus();
     return;
   }
@@ -277,9 +279,9 @@ function onSeatPickerKeydown(event: KeyboardEvent, member: LobbyMember): void {
         : (from + (event.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
     options[nextIndex]?.focus();
   };
-  if (openSeatPickerSessionId.value !== member.sessionId) {
-    openColorPickerSessionId.value = null;
-    openSeatPickerSessionId.value = member.sessionId;
+  if (openSeatPickerAccountId.value !== member.accountId) {
+    openColorPickerAccountId.value = null;
+    openSeatPickerAccountId.value = member.accountId;
     void nextTick(focusOption);
   } else focusOption();
 }
@@ -287,7 +289,7 @@ function onSeatPickerKeydown(event: KeyboardEvent, member: LobbyMember): void {
 </script>
 
 <template>
-  <section class="lobby-shell" @click="openColorPickerSessionId = null; openSeatPickerSessionId = null; mapPickerOpen = false" @keydown.esc.window="mapPreviewModalOpen = false; mapPickerOpen = false">
+  <section class="lobby-shell" @click="openColorPickerAccountId = null; openSeatPickerAccountId = null; mapPickerOpen = false" @keydown.esc.window="mapPreviewModalOpen = false; mapPickerOpen = false">
     <header class="lobby-header">
       <div>
         <p class="kicker">PVP LOBBY</p>
@@ -313,9 +315,9 @@ function onSeatPickerKeydown(event: KeyboardEvent, member: LobbyMember): void {
         </nav>
 
         <section v-if="activeTab === 'players'" class="lobby-card member-card tab-page" role="tabpanel" aria-labelledby="lobby-tab-players">
-        <div class="section-title"><div><h3>参战成员</h3><span class="section-subtitle">选择位置与棋子颜色，全部就绪后由房主开始</span></div><span>{{ room.members.length }} 人在线</span></div>
+        <div class="section-title"><div><h3>参战成员</h3><span class="section-subtitle">选择位置与棋子颜色，全部就绪后由房主开始</span></div><span>{{ onlineCount }} 人在线</span></div>
         <div class="member-list">
-          <article v-for="member in room.members" :key="member.sessionId" class="member-row" :class="{ disconnected: !member.connected, 'member-self': member.sessionId === selfSessionId, 'member-ready': member.ready }">
+          <article v-for="member in room.members" :key="member.accountId" class="member-row" :class="{ disconnected: !member.connected, 'member-self': member.accountId === selfAccountId, 'member-ready': member.ready }">
             <div class="member-name">
               <span class="presence" />
               <div>
@@ -325,7 +327,7 @@ function onSeatPickerKeydown(event: KeyboardEvent, member: LobbyMember): void {
             </div>
 
             <div
-              v-if="member.sessionId === selfSessionId || amHost"
+              v-if="amHost || (canControl && member.accountId === selfAccountId)"
               class="seat-picker"
               @click.stop
               @keydown="onSeatPickerKeydown($event, member)"
@@ -335,11 +337,11 @@ function onSeatPickerKeydown(event: KeyboardEvent, member: LobbyMember): void {
                 class="seat-select"
                 :aria-label="`调整 ${member.displayName} 的位置`"
                 aria-haspopup="listbox"
-                :aria-expanded="openSeatPickerSessionId === member.sessionId"
-                :aria-controls="`seat-picker-${member.sessionId}`"
-                @click="toggleSeatPicker(member.sessionId)"
+                :aria-expanded="openSeatPickerAccountId === member.accountId"
+                :aria-controls="`seat-picker-${member.accountId}`"
+                @click="toggleSeatPicker(member.accountId)"
               ><span>{{ memberRoleLabel(member) }}</span><span class="seat-select-chevron" aria-hidden="true" /></button>
-              <div v-if="openSeatPickerSessionId === member.sessionId" :id="`seat-picker-${member.sessionId}`" class="seat-picker-menu" role="listbox" :aria-label="`${member.displayName}的可选位置`">
+              <div v-if="openSeatPickerAccountId === member.accountId" :id="`seat-picker-${member.accountId}`" class="seat-picker-menu" role="listbox" :aria-label="`${member.displayName}的可选位置`">
                 <button
                   v-for="option in memberRoleOptions(member)"
                   :key="option.value"
@@ -357,7 +359,7 @@ function onSeatPickerKeydown(event: KeyboardEvent, member: LobbyMember): void {
             <span v-else class="seat-readonly">{{ seatLabel(member) }}</span>
 
             <div
-              v-if="member.participating && member.sessionId === selfSessionId"
+              v-if="canControl && member.participating && member.accountId === selfAccountId"
               class="color-picker"
               @click.stop
             >
@@ -365,12 +367,12 @@ function onSeatPickerKeydown(event: KeyboardEvent, member: LobbyMember): void {
                 class="color-preview-button"
                 type="button"
                 :aria-label="`当前花色：${colorName(member.playerColorId)}，点击更换`"
-                :aria-expanded="openColorPickerSessionId === member.sessionId"
-                @click="toggleColorPicker(member.sessionId)"
+                :aria-expanded="openColorPickerAccountId === member.accountId"
+                @click="toggleColorPicker(member.accountId)"
               >
                 <img :src="getPlayerColorSprite(member.playerColorId)" alt="" />
               </button>
-              <div v-if="openColorPickerSessionId === member.sessionId" class="color-picker-menu" role="listbox" aria-label="可选棋子花色">
+              <div v-if="openColorPickerAccountId === member.accountId" class="color-picker-menu" role="listbox" aria-label="可选棋子花色">
                 <button
                   v-for="color in availableColorsFor(member)"
                   :key="color.id"
@@ -407,8 +409,9 @@ function onSeatPickerKeydown(event: KeyboardEvent, member: LobbyMember): void {
         <p class="dependency-scope-note">地图所需地块由服务器数据库统一提供；是否订阅不影响开局或加入房间。</p>
         <p v-if="subscribedUpdatesPending" class="dependency-warning">正在从服务器加载对局所需地块…</p>
         <p v-if="modUpdateMessage" class="mod-update-message" role="status">{{ modUpdateMessage }}</p>
-        <p v-if="!me?.participating" class="spectator-note">你当前在观战位。切换到可用玩家位（随机模式为“参战”）后才能准备。</p>
-        <div v-if="me?.participating" class="member-actions">
+        <p v-if="me && !canControl" class="spectator-note" role="status">本端观战，当前席位由同账号的主端操作。</p>
+        <p v-else-if="me && !me.participating" class="spectator-note">你当前在观战位。切换到可用玩家位（随机模式为“参战”）后才能准备。</p>
+        <div v-if="canControl && me?.participating" class="member-actions">
           <button
             type="button"
             class="ready-button member-prepare-button"

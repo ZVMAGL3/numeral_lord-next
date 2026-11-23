@@ -279,8 +279,13 @@ function openDependency(id: string): void {
   else selectCategory("terrain");
 }
 
+function isCurrentAuthor(authorName: string | undefined): boolean {
+  return authorName?.normalize("NFKC").trim().toLowerCase()
+    === props.currentAuthorName.normalize("NFKC").trim().toLowerCase();
+}
+
 function editTerrain(entry: TerrainModEntry): void {
-  if (!entry.definition || !entry.modId || entry.authorName !== props.currentAuthorName.trim()) return;
+  if (!entry.definition || !entry.modId || !isCurrentAuthor(entry.authorName)) return;
   editingTerrainEntry.value = entry;
   category.value = "terrain";
   viewMode.value = "publish";
@@ -416,7 +421,7 @@ function subscribeSelectedTerrain(): void {
           <div class="detail-actions">
             <button class="primary-button" type="button" :disabled="selectedTerrainIsSubscribed || !selectedTerrain.definition || working" @click="subscribeSelectedTerrain">{{ !selectedTerrain.definition ? '当前定义暂不可用' : selectedTerrainIsSubscribed ? '已订阅' : '订阅（用于地图编辑）' }}</button>
             <button v-if="selectedTerrainIsSubscribed" class="unsubscribe-button" type="button" :disabled="working" @click="emit('unsubscribe-terrain-mod', selectedTerrainModId)">取消订阅</button>
-            <button v-if="publishingEnabled && selectedTerrain.definition && selectedTerrain.authorName === currentAuthorName.trim()" class="outline-button" type="button" :disabled="working" @click="editTerrain(selectedTerrain)">更新 Mod</button>
+            <button v-if="publishingEnabled && selectedTerrain.definition && isCurrentAuthor(selectedTerrain.authorName)" class="outline-button" type="button" :disabled="working" @click="editTerrain(selectedTerrain)">更新 Mod</button>
           </div>
           <p v-if="downloadMessage" class="copy-message" role="status">{{ downloadMessage }}</p>
         </article>

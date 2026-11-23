@@ -1,13 +1,14 @@
 import { TEST_MAP_CODE } from "../../../packages/core-content/test-fixtures/maps.js";
 import type { TerrainModDefinition } from "@numeral-lord/content-schema";
 import { decayTerrainMod } from "@numeral-lord/decay-terrain-mod";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { Client } from "colyseus";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { SqliteWorkshopStore, WorkshopInputError, WorkshopStore } from "./workshop.js";
+import { SqliteWorkshopStore, WorkshopInputError, WorkshopRoom, WorkshopStore } from "./workshop.js";
 import { persistTerrainVisualAssets } from "./workshop-assets.js";
 
 let dataDirectory: string;
@@ -508,17 +509,17 @@ describe("workshop persistence and data-only Mod objects", () => {
   it("keeps one current Mod row, only lets its author update it, and requires a newer version", async () => {
     const original = await store.publishTerrainMod({
       name: "衰蚀地", description: "旧版", definition: withBaseLayer(decayTerrainMod as unknown as TerrainModDefinition)
-    }, "作者");
+    }, "ZVMAGL3");
     const nextDefinition = withBaseLayer({ ...decayTerrainMod, version: "0.4.0" } as unknown as TerrainModDefinition);
     await expect(store.updateTerrainMod({
       updateId: original.id, name: "腐蚀地", description: "新版", definition: nextDefinition
     }, "冒名者")).rejects.toThrow("只能更新由当前作者发布的 Mod");
     await expect(store.updateTerrainMod({
       updateId: original.id, name: "腐蚀地", description: "旧版本", definition: withBaseLayer(decayTerrainMod as unknown as TerrainModDefinition)
-    }, "作者")).rejects.toThrow("更新版本必须高于当前版本");
+    }, "ZVMAGL3")).rejects.toThrow("更新版本必须高于当前版本");
     const updated = await store.updateTerrainMod({
       updateId: original.id, name: "腐蚀地", description: "新版", definition: nextDefinition
-    }, "作者");
+    }, "ｚｖｍａｇｌ３");
     expect(updated).toEqual({ kind: "terrain-mod", id: expect.not.stringMatching(original.id) });
     const catalog = await store.list();
     expect(catalog.terrainMods).toMatchObject([
@@ -530,7 +531,7 @@ describe("workshop persistence and data-only Mod objects", () => {
     expect(await store.get({ kind: "terrain-mod", id: original.id })).toBeUndefined();
     await expect(store.updateTerrainMod({
       updateId: original.id, name: "再次更新", description: "过期页面", definition: withBaseLayer({ ...decayTerrainMod, version: "0.5.0" } as unknown as TerrainModDefinition)
-    }, "作者")).rejects.toThrow("要更新的 Mod 已不存在");
+    }, "ZVMAGL3")).rejects.toThrow("要更新的 Mod 已不存在");
   });
 
   it("publishes a JSON map without installing its required terrain Mod", async () => {
@@ -584,14 +585,15 @@ describe("workshop persistence and data-only Mod objects", () => {
     let sqlite = new SqliteWorkshopStore(databasePath, dataDirectory);
     try {
       const firstDevice = await sqlite.resolveUserIdentity("ZVMAGL3");
-      const secondDevice = await sqlite.resolveUserIdentity("  zvmagl3  ");
+      const secondDevice = await sqlite.resolveUserIdentity("  ｚｖｍａｇｌ３  ");
       const simultaneousLookups = await Promise.all([
         sqlite.resolveUserIdentity("ZVMAGL3"),
         sqlite.resolveUserIdentity(" zvmagl3 ")
       ]);
       const differentName = await sqlite.resolveUserIdentity("ZVMAGL4");
-      expect(secondDevice.userId).toBe(firstDevice.userId);
-      expect(simultaneousLookups.map(({ userId }) => userId)).toEqual([firstDevice.userId, firstDevice.userId]);
+      expect(firstDevice.displayName).toBe("ZVMAGL3");
+      expect(secondDevice).toEqual(firstDevice);
+      expect(simultaneousLookups).toEqual([firstDevice, firstDevice]);
       expect(differentName.userId).not.toBe(firstDevice.userId);
 
       await sqlite.publishTerrainMod({ name: "油田", description: "资源地块", definition: exampleModDefinition }, "作者");
@@ -604,9 +606,68 @@ describe("workshop persistence and data-only Mod objects", () => {
       expect(await sqlite.setUserSubscription(firstDevice.userId, "mod-oil-field", false)).toEqual(["mod-restored-legacy"]);
       sqlite.close();
       sqlite = new SqliteWorkshopStore(databasePath, dataDirectory);
-      expect((await sqlite.resolveUserIdentity("ZVMAGL3")).userId).toBe(firstDevice.userId);
+      expect(await sqlite.resolveUserIdentity("zvmagl3")).toEqual(firstDevice);
       expect(await sqlite.listUserSubscriptions(firstDevice.userId)).toEqual(["mod-restored-legacy"]);
     } finally {
+      sqlite.close();
+    }
+  });
+
+  it("publishes subscription changes in order to all connected sessions of the same account", async () => {
+    class TestWorkshopRoom extends WorkshopRoom {
+      readonly handlers = new Map<string | number, (client: Client, payload: unknown) => Promise<void>>();
+
+      override async setMetadata(): Promise<void> {}
+
+      override onMessage(type: string | number, handler: unknown): void {
+        this.handlers.set(type, handler as (client: Client, payload: unknown) => Promise<void>);
+      }
+    }
+
+    const sqlite = new SqliteWorkshopStore(join(dataDirectory, "live-subscriptions.sqlite"), dataDirectory);
+    const desktopRoom = new TestWorkshopRoom(sqlite);
+    const mobileRoom = new TestWorkshopRoom(sqlite);
+    const desktop = { sessionId: "desktop", send: vi.fn() };
+    const mobile = { sessionId: "mobile", send: vi.fn() };
+    const visitor = { sessionId: "visitor", send: vi.fn() };
+    const desktopClient = desktop as unknown as Client;
+    const mobileClient = mobile as unknown as Client;
+    const visitorClient = visitor as unknown as Client;
+    try {
+      await Promise.all([desktopRoom.onCreate(), mobileRoom.onCreate()]);
+      await sqlite.publishTerrainMod({ name: "油田", description: "资源地块", definition: exampleModDefinition }, "作者");
+      await desktopRoom.onJoin(desktopClient, { name: "ZVMAGL3" });
+      await mobileRoom.onJoin(mobileClient, { name: "zvmagl3" });
+      await mobileRoom.onJoin(visitorClient, { name: "ZVMAGL4" });
+      const { userId } = await sqlite.resolveUserIdentity("ZVMAGL3");
+      const subscribe = desktopRoom.handlers.get("workshop-subscribe")!;
+      await subscribe(desktopClient, { modId: "mod-oil-field", subscribed: true });
+      const initial = { userId, subscribedModIds: ["mod-oil-field"] };
+      expect(desktop.send).toHaveBeenCalledExactlyOnceWith("workshop-subscriptions", initial);
+      expect(mobile.send).toHaveBeenCalledExactlyOnceWith("workshop-subscriptions", initial);
+      expect(visitor.send).not.toHaveBeenCalled();
+
+      desktop.send.mockClear();
+      mobile.send.mockClear();
+      await Promise.all([
+        desktopRoom.handlers.get("workshop-migrate-subscriptions")!(desktopClient, { modIds: ["mod-restored-legacy"] }),
+        mobileRoom.handlers.get("workshop-subscribe")!(mobileClient, { modId: "mod-oil-field", subscribed: false })
+      ]);
+      const migrated = { userId, subscribedModIds: ["mod-oil-field", "mod-restored-legacy"] };
+      const final = { userId, subscribedModIds: ["mod-restored-legacy"] };
+      expect(desktop.send.mock.calls).toEqual([["workshop-migration-complete", migrated], ["workshop-subscriptions", final]]);
+      expect(mobile.send.mock.calls).toEqual([["workshop-subscriptions", migrated], ["workshop-subscriptions", final]]);
+      expect(visitor.send).not.toHaveBeenCalled();
+
+      mobileRoom.onLeave(mobileClient);
+      mobile.send.mockClear();
+      await subscribe(desktopClient, { modId: "mod-restored-legacy", subscribed: false });
+      expect(desktop.send).toHaveBeenLastCalledWith("workshop-subscriptions", { userId, subscribedModIds: [] });
+      expect(mobile.send).not.toHaveBeenCalled();
+    } finally {
+      desktopRoom.onLeave(desktopClient);
+      mobileRoom.onLeave(mobileClient);
+      mobileRoom.onLeave(visitorClient);
       sqlite.close();
     }
   });

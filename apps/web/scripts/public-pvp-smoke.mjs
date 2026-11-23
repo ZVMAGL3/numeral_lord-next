@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { Client } from "@colyseus/sdk";
 
 const endpoint = process.env.PVP_SMOKE_ENDPOINT ?? "ws://39.107.250.161/numeral-lord-stage";
@@ -16,34 +17,84 @@ const mapCode = JSON.stringify({
   teams: [1, 2],
   matchConditionIds: ["core/last-team-standing"]
 });
-let host;
-let guest;
+const accountName = `SmokeA-${unique.slice(-8)}`;
+const alternateName = `  ${accountName.toLowerCase()}  `;
+const desktop = { name: accountName, reconnectKey: `desktop-${unique}` };
+const phone = { name: alternateName, reconnectKey: `phone-${unique}` };
+const rooms = new Set();
 
 function nextMessage(room, type, predicate = () => true, timeoutMs = 12_000) {
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error(`Timed out waiting for ${type}`)), timeoutMs);
-    room.onMessage(type, (payload) => {
+    const timeout = setTimeout(() => {
+      unsubscribe();
+      reject(new Error(`Timed out waiting for ${type} in room ${room.roomId}`));
+    }, timeoutMs);
+    const unsubscribe = room.onMessage(type, (payload) => {
       if (!predicate(payload)) return;
       clearTimeout(timeout);
+      unsubscribe();
       resolve(payload);
     });
   });
 }
 
+function track(room) {
+  rooms.add(room);
+  room.onMessage("*", () => {});
+  room.onLeave(() => { rooms.delete(room); });
+  return room;
+}
+
+function synchronize(room) {
+  const sync = Promise.all([nextMessage(room, "room-role"), nextMessage(room, "room-state")]);
+  room.send("room-sync", {});
+  return sync;
+}
+
+function phaseIntent(commandId) {
+  return {
+    parentCommandId: null,
+    command: { type: "end-action-phase", commandId, expectedSequence: 1 }
+  };
+}
+
 try {
-  const client = new Client(endpoint);
-  host = await client.create("pvp", {
-    name: "公网冒烟测试 A", accountId: `smoke-a-${unique}`, mapCode
-  });
-  const hostStarted = nextMessage(host, "match-start");
-  guest = await client.joinById(host.roomId, { name: "公网冒烟测试 B", accountId: `smoke-b-${unique}` });
-  const guestStarted = nextMessage(guest, "match-start");
-  const guestSnapshot = nextMessage(guest, "host-snapshot", (payload) => payload?.state?.sequence === 1);
+  const host = track(await new Client(endpoint).create("pvp", { ...desktop, mapCode }));
+  const [hostRole] = await synchronize(host);
+  assert.equal(hostRole.canControl, true);
+  assert.equal(hostRole.playerId, "player-1");
+
+  const observer = track(await new Client(endpoint).joinById(host.roomId, phone));
+  const [observerRole, observerState] = await synchronize(observer);
+  assert.equal(observerRole.sessionId, observer.sessionId);
+  assert.equal(observerRole.accountId, hostRole.accountId);
+  assert.equal(observerRole.canControl, false);
+  assert.equal(observerRole.playerId, undefined);
+  assert.deepEqual(observerState.members.map(({ accountId, seat }) => [accountId, seat]), [[hostRole.accountId, 1]]);
+  assert.equal(observerState.members[0].displayName, accountName);
+  console.log(`PUBLIC_PVP_ONE_ACCOUNT_ONE_SEAT_OK room=${host.roomId}`);
+
+  const otherRoom = track(await new Client(endpoint).create("pvp", { ...phone, mapCode }));
+  const [otherRoomRole] = await synchronize(otherRoom);
+  assert.equal(otherRoomRole.accountId, hostRole.accountId);
+  assert.equal(otherRoomRole.canControl, true);
+  await otherRoom.leave();
+  console.log(`PUBLIC_PVP_INDEPENDENT_ROOM_CONTROL_OK room=${host.roomId}`);
+
+  const guest = track(await new Client(endpoint).joinById(host.roomId, {
+    name: `SmokeB-${unique.slice(-8)}`, reconnectKey: `guest-${unique}`
+  }));
+  const [guestRole, guestState] = await synchronize(guest);
+  assert.notEqual(guestRole.accountId, hostRole.accountId);
+  assert.equal(guestRole.canControl, true);
+  assert.equal(guestRole.playerId, "player-2");
+  assert.equal(guestState.members.length, 2);
+
+  const started = Promise.all([host, observer, guest].map((room) => nextMessage(room, "match-start")));
   host.send("lobby-ready", { ready: true });
   guest.send("lobby-ready", { ready: true });
-  const [hostMatch, guestMatch] = await Promise.all([hostStarted, guestStarted]);
-  if (hostMatch.assignments.length !== 2 || guestMatch.assignments.length !== 2) {
-    throw new Error("Both clients did not receive two-player match assignments");
+  for (const match of await started) {
+    assert.equal(match.assignments.length, 2, "Each client should receive exactly two player assignments");
   }
   console.log(`PUBLIC_PVP_START_OK room=${host.roomId} no local Mod install/version handshake`);
 
@@ -53,20 +104,58 @@ try {
     hostSentAtEpochMs: Date.now()
   };
   const payloadBytes = Buffer.byteLength(JSON.stringify(snapshot));
-  if (payloadBytes <= 4 * 1024) throw new Error("Smoke payload is not larger than old 4 KiB limit");
+  assert.ok(payloadBytes > 4 * 1024, "Smoke payload must exceed the old 4 KiB limit");
+  const snapshots = Promise.all([guest, observer].map((room) =>
+    nextMessage(room, "host-snapshot", (payload) => payload?.state?.sequence === 1)));
   host.send("host-snapshot", snapshot);
-  await guestSnapshot;
+  await snapshots;
   console.log(`PUBLIC_PVP_SNAPSHOT_OK room=${host.roomId} bytes=${payloadBytes}`);
 
+  const readOnlyCommand = `${unique}-read-only`;
+  const rejected = nextMessage(observer, "intent-rejected", (payload) => payload?.commandId === readOnlyCommand);
+  observer.send("player-intent", phaseIntent(readOnlyCommand));
+  await rejected;
+
+  const [board, handoff] = await Promise.all([
+    nextMessage(observer, "host-snapshot", (payload) => payload?.handoff === true && payload?.state?.sequence === 1),
+    nextMessage(observer, "room-control-handoff"),
+    host.leave()
+  ]);
+  assert.equal(handoff.sequence, board.state.sequence);
+  const waitingCommand = `${unique}-waiting-for-sync`;
+  const waitingRejected = nextMessage(observer, "intent-rejected", (payload) => payload?.commandId === waitingCommand);
+  observer.send("player-intent", phaseIntent(waitingCommand));
+  await waitingRejected;
+  const controlGranted = Promise.all([
+    nextMessage(observer, "room-role", (payload) => payload?.canControl === true),
+    nextMessage(observer, "room-host", (payload) => payload?.sessionId === observer.sessionId)
+  ]);
+  observer.send("room-control-ready", { handoffId: handoff.handoffId, sequence: handoff.sequence });
+  const [promotedRole] = await controlGranted;
+  assert.equal(promotedRole.accountId, hostRole.accountId);
+  assert.equal(promotedRole.playerId, "player-1");
+
+  const promotedCommand = `${unique}-controller`;
+  const relayed = nextMessage(guest, "player-intent", (payload) => payload?.command?.commandId === promotedCommand);
+  observer.send("player-intent", phaseIntent(promotedCommand));
+  assert.equal((await relayed).command.actorId, "player-1");
+
+  const originalReturns = track(await new Client(endpoint).joinById(host.roomId, desktop));
+  const rejoinSnapshot = nextMessage(originalReturns, "host-snapshot", (payload) => payload?.state?.sequence === 1);
+  const [[returnedRole, returnedState]] = await Promise.all([synchronize(originalReturns), rejoinSnapshot]);
+  assert.equal(returnedRole.accountId, hostRole.accountId);
+  assert.equal(returnedRole.canControl, false);
+  assert.equal(returnedRole.playerId, undefined);
+  assert.equal(returnedState.members.length, 2);
+  console.log(`PUBLIC_PVP_CONTROL_HANDOFF_OK room=${host.roomId}`);
+
   if (checkReturnToLobby) {
-    const hostLobby = nextMessage(host, "room-state", (payload) => payload?.phase === "lobby");
-    const guestLobby = nextMessage(guest, "room-state", (payload) => payload?.phase === "lobby");
-    host.send("match-return-to-lobby", {});
-    const [hostState, guestState] = await Promise.all([hostLobby, guestLobby]);
-    if (hostState.members.length !== 2 || guestState.members.length !== 2
-      || hostState.members.some((member) => member.ready)
-      || guestState.members.some((member) => member.ready)) {
-      throw new Error("Return-to-lobby did not preserve both members and clear readiness");
+    const states = Promise.all([observer, guest, originalReturns].map((room) =>
+      nextMessage(room, "room-state", (payload) => payload?.phase === "lobby")));
+    observer.send("match-return-to-lobby", {});
+    for (const state of await states) {
+      assert.equal(state.members.length, 2, "Returning to the lobby should preserve both members");
+      assert.ok(state.members.every((member) => !member.ready), "Returning to the lobby should clear readiness");
     }
     console.log(`PUBLIC_PVP_RETURN_TO_LOBBY_OK room=${host.roomId}`);
   }
@@ -74,5 +163,5 @@ try {
   console.error(error);
   process.exitCode = 1;
 } finally {
-  await Promise.allSettled([host?.leave(), guest?.leave()]);
+  await Promise.allSettled([...rooms].map((room) => room.leave()));
 }

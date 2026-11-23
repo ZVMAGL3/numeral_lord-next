@@ -356,17 +356,20 @@ export class PostgresWorkshopStore {
   }
 
   async resolveUserIdentity(value: unknown): Promise<WorkshopUserIdentity> {
-    await this.load();
     const displayName = normalizeAccountName(value);
+    await this.load();
     const usernameKey = accountNameKey(displayName);
-    const result = await this.pool.query<WorkshopUserRow>(
+    const findUser = "SELECT user_id, display_name FROM nl_workshop_users WHERE username_key = $1";
+    const existing = (await this.pool.query<WorkshopUserRow>(findUser, [usernameKey])).rows[0];
+    if (existing) return { userId: existing.user_id, displayName: existing.display_name };
+    const inserted = await this.pool.query<WorkshopUserRow>(
       `INSERT INTO nl_workshop_users (user_id, username_key, display_name)
        VALUES ($1, $2, $3)
-       ON CONFLICT (username_key) DO UPDATE SET display_name = EXCLUDED.display_name
+       ON CONFLICT (username_key) DO NOTHING
        RETURNING user_id, display_name`,
       [randomUUID(), usernameKey, displayName]
     );
-    const row = result.rows[0];
+    const row = inserted.rows[0] ?? (await this.pool.query<WorkshopUserRow>(findUser, [usernameKey])).rows[0];
     if (!row) throw new Error("Failed to resolve workshop user identity.");
     return { userId: row.user_id, displayName: row.display_name };
   }
@@ -902,14 +905,20 @@ export class SqliteWorkshopStore {
   }
 
   async resolveUserIdentity(value: unknown): Promise<WorkshopUserIdentity> {
-    await this.load();
     const displayName = normalizeAccountName(value);
-    const row = this.database!.prepare(
+    await this.load();
+    const database = this.database!;
+    const usernameKey = accountNameKey(displayName);
+    const findUser = database.prepare("SELECT user_id, display_name FROM nl_workshop_users WHERE username_key = ?");
+    const existing = findUser.get(usernameKey) as WorkshopUserRow | undefined;
+    if (existing) return { userId: existing.user_id, displayName: existing.display_name };
+    const inserted = database.prepare(
       `INSERT INTO nl_workshop_users (user_id, username_key, display_name)
        VALUES (?, ?, ?)
-       ON CONFLICT(username_key) DO UPDATE SET display_name = excluded.display_name
+       ON CONFLICT(username_key) DO NOTHING
        RETURNING user_id, display_name`
-    ).get(randomUUID(), accountNameKey(displayName), displayName) as WorkshopUserRow | undefined;
+    ).get(randomUUID(), usernameKey, displayName);
+    const row = (inserted ?? findUser.get(usernameKey)) as WorkshopUserRow | undefined;
     if (!row) throw new Error("Failed to resolve workshop user identity.");
     return { userId: row.user_id, displayName: row.display_name };
   }
@@ -1363,23 +1372,27 @@ export class SqliteWorkshopStore {
  * as text for preview. `authorName` is self-declared, not authenticated.
  */
 export class WorkshopRoom extends Room {
-  private readonly authorNames = new Map<string, string>();
-  private readonly userIds = new Map<string, string>();
+  private static readonly clientsByUserId = new Map<string, Set<Client>>();
+  private static readonly subscriptionRequests = new Map<string, Promise<void>>();
+  private readonly identities = new Map<string, WorkshopUserIdentity>();
   private readonly publicationRates = new Map<string, PublicationRate>();
-  private readonly store = sharedWorkshopStore;
+
+  constructor(private readonly store = sharedWorkshopStore) {
+    super();
+  }
 
   override async onCreate(): Promise<void> {
     await this.store.load();
     await this.setMetadata({ kind: "workshop" });
     this.maxClients = 256;
     this.autoDispose = false;
-    this.onMessage("workshop-account", (client) => { void this.sendAccount(client); });
+    this.onMessage("workshop-account", (client) => this.sendAccount(client));
     this.onMessage("workshop-sync-personal-maps", (client, payload: unknown) => { void this.syncPersonalMaps(client, payload); });
     this.onMessage("workshop-list", (client) => { void this.sendList(client); });
     this.onMessage("workshop-get", (client, payload: unknown) => { void this.sendDetail(client, payload); });
     this.onMessage("workshop-preview", (client, payload: unknown) => { void this.sendTerrainModPreview(client, payload); });
-    this.onMessage("workshop-subscribe", (client, payload: unknown) => { void this.updateSubscription(client, payload); });
-    this.onMessage("workshop-migrate-subscriptions", (client, payload: unknown) => { void this.migrateSubscriptions(client, payload); });
+    this.onMessage("workshop-subscribe", (client, payload: unknown) => this.updateSubscription(client, payload));
+    this.onMessage("workshop-migrate-subscriptions", (client, payload: unknown) => this.migrateSubscriptions(client, payload));
     this.onMessage("publish-map", (client, payload: unknown) => { void this.publish(client, "map", payload); });
     this.onMessage("publish-terrain-mod", (client, payload: unknown) => { void this.publish(client, "terrain-mod", payload); });
   }
@@ -1387,42 +1400,49 @@ export class WorkshopRoom extends Room {
   override async onJoin(client: Client, options: Record<string, unknown> = {}): Promise<void> {
     try {
       const identity = await this.store.resolveUserIdentity(options.name);
-      this.authorNames.set(client.sessionId, identity.displayName);
-      this.userIds.set(client.sessionId, identity.userId);
+      this.identities.set(client.sessionId, identity);
+      const clients = WorkshopRoom.clientsByUserId.get(identity.userId) ?? new Set<Client>();
+      clients.add(client);
+      WorkshopRoom.clientsByUserId.set(identity.userId, clients);
     } catch (error) {
       this.sendError(client, error instanceof WorkshopInputError ? error.message : "无法读取工坊用户身份。");
     }
   }
 
   override onLeave(client: Client): void {
-    this.authorNames.delete(client.sessionId);
-    this.userIds.delete(client.sessionId);
+    const identity = this.identities.get(client.sessionId);
+    if (identity) {
+      this.identities.delete(client.sessionId);
+      const clients = WorkshopRoom.clientsByUserId.get(identity.userId);
+      if (clients?.delete(client) && clients.size === 0) WorkshopRoom.clientsByUserId.delete(identity.userId);
+    }
     this.publicationRates.delete(client.sessionId);
   }
 
   private async updateSubscription(client: Client, payload: unknown): Promise<void> {
-    const userId = this.userIds.get(client.sessionId);
+    const userId = this.identities.get(client.sessionId)?.userId;
     if (!userId) return this.sendError(client, "工坊用户身份尚未就绪，请重新连接。");
     if (!isRecord(payload) || !isTerrainModId(payload.modId) || typeof payload.subscribed !== "boolean") {
       return this.sendError(client, "地块 Mod 订阅请求无效。");
     }
+    const { modId, subscribed } = payload;
     try {
-      const subscribedModIds = await this.store.setUserSubscription(userId, payload.modId, payload.subscribed);
-      client.send("workshop-subscriptions", { userId, subscribedModIds });
+      await this.withSubscriptions(userId, async () => {
+        const subscribedModIds = await this.store.setUserSubscription(userId, modId, subscribed);
+        this.broadcastSubscriptions(userId, subscribedModIds);
+      });
     } catch (error) {
       this.sendError(client, error instanceof WorkshopInputError ? error.message : "保存地块 Mod 订阅失败。");
     }
   }
 
   private async sendAccount(client: Client): Promise<void> {
-    const userId = this.userIds.get(client.sessionId);
-    const displayName = this.authorNames.get(client.sessionId);
-    if (!userId || !displayName) return this.sendError(client, "工坊用户身份尚未就绪，请稍后重试。");
+    const identity = this.identities.get(client.sessionId);
+    if (!identity) return this.sendError(client, "工坊用户身份尚未就绪，请稍后重试。");
     try {
-      client.send("workshop-account", {
-        userId,
-        displayName,
-        subscribedModIds: await this.store.listUserSubscriptions(userId)
+      await this.withSubscriptions(identity.userId, async () => {
+        const subscribedModIds = await this.store.listUserSubscriptions(identity.userId);
+        client.send("workshop-account", { ...identity, subscribedModIds });
       });
     } catch (error) {
       this.sendError(client, error instanceof WorkshopInputError ? error.message : "无法读取工坊用户身份。");
@@ -1430,7 +1450,7 @@ export class WorkshopRoom extends Room {
   }
 
   private async syncPersonalMaps(client: Client, payload: unknown): Promise<void> {
-    const userId = this.userIds.get(client.sessionId);
+    const userId = this.identities.get(client.sessionId)?.userId;
     if (!userId) return this.sendError(client, "工坊用户身份尚未就绪，请重新连接。");
     try {
       client.send("workshop-personal-maps", await this.store.syncPersonalMaps(userId, payload));
@@ -1440,17 +1460,39 @@ export class WorkshopRoom extends Room {
   }
 
   private async migrateSubscriptions(client: Client, payload: unknown): Promise<void> {
-    const userId = this.userIds.get(client.sessionId);
+    const userId = this.identities.get(client.sessionId)?.userId;
     if (!userId) return this.sendError(client, "工坊用户身份尚未就绪，请重新连接。");
     if (!isRecord(payload) || !Array.isArray(payload.modIds) || payload.modIds.length > MAX_TERRAIN_MODS
       || !payload.modIds.every((id) => typeof id === "string")) {
       return this.sendError(client, "旧订阅迁移数据无效；本地记录尚未删除。");
     }
+    const modIds = payload.modIds as string[];
     try {
-      const subscribedModIds = await this.store.setUserSubscriptions(userId, payload.modIds as string[]);
-      client.send("workshop-migration-complete", { userId, subscribedModIds });
+      await this.withSubscriptions(userId, async () => {
+        const subscribedModIds = await this.store.setUserSubscriptions(userId, modIds);
+        client.send("workshop-migration-complete", { userId, subscribedModIds });
+        this.broadcastSubscriptions(userId, subscribedModIds, client);
+      });
     } catch {
       this.sendError(client, "订阅同步失败；本地旧记录尚未删除，请稍后重试。");
+    }
+  }
+
+  /** Keep snapshots and writes in arrival order across Workshop rooms for this account. */
+  private async withSubscriptions(userId: string, operation: () => Promise<void>): Promise<void> {
+    const pending = WorkshopRoom.subscriptionRequests.get(userId);
+    const next = (pending ?? Promise.resolve()).then(operation, operation);
+    WorkshopRoom.subscriptionRequests.set(userId, next);
+    try {
+      await next;
+    } finally {
+      if (WorkshopRoom.subscriptionRequests.get(userId) === next) WorkshopRoom.subscriptionRequests.delete(userId);
+    }
+  }
+
+  private broadcastSubscriptions(userId: string, subscribedModIds: readonly string[], except?: Client): void {
+    for (const client of WorkshopRoom.clientsByUserId.get(userId) ?? []) {
+      if (client !== except) client.send("workshop-subscriptions", { userId, subscribedModIds });
     }
   }
 
@@ -1503,7 +1545,7 @@ export class WorkshopRoom extends Room {
       return;
     }
     try {
-      const authorName = this.authorNames.get(client.sessionId) ?? "匿名玩家";
+      const authorName = this.identities.get(client.sessionId)?.displayName ?? "匿名玩家";
       const published = kind === "map"
         ? await this.store.publishMap(payload, authorName)
         : await serializeWorkshopAssetMaintenance(async () => {
@@ -1528,6 +1570,11 @@ export class WorkshopRoom extends Room {
 const sharedWorkshopStore = process.env.DATABASE_URL || process.env.PGHOST
   ? new PostgresWorkshopStore()
   : new SqliteWorkshopStore();
+
+/** Resolve the account shared by the workshop and PvP from the player-entered name. */
+export function resolvePlayerIdentity(value: unknown): Promise<WorkshopUserIdentity> {
+  return sharedWorkshopStore.resolveUserIdentity(value);
+}
 
 let workshopAssetMaintenanceQueue: Promise<unknown> = Promise.resolve();
 let workshopAssetCleanupTimer: NodeJS.Timeout | undefined;
@@ -1837,7 +1884,9 @@ function createUpdatedTerrainMod(
     .reduce<WorkshopTerrainModEntry | undefined>((highest, entry) =>
       !highest || compareSemanticVersions(entry.version, highest.version) > 0 ? entry : highest, undefined);
   if (!latest || latest.id !== current.id) throw new WorkshopInputError("当前发布版本已变化，请刷新工坊后重试。");
-  if (latest.authorName !== authorName) throw new WorkshopInputError("只能更新由当前作者发布的 Mod。");
+  if (accountNameKey(latest.authorName) !== accountNameKey(authorName)) {
+    throw new WorkshopInputError("只能更新由当前作者发布的 Mod。");
+  }
   if (payload.definition.id !== current.modId) throw new WorkshopInputError("更新不能更改 Mod ID。");
   if (compareSemanticVersions(payload.definition.version, latest.version) <= 0) {
     throw new WorkshopInputError("更新版本必须高于当前版本。");
@@ -1916,7 +1965,7 @@ function normalizeAuthorName(value: unknown): string {
 }
 
 function normalizeAccountName(value: unknown): string {
-  if (typeof value !== "string") throw new WorkshopInputError("请输入玩家名称后再连接创意工坊。");
+  if (typeof value !== "string") throw new WorkshopInputError("请输入玩家名称。");
   const displayName = value.normalize("NFKC").trim();
   if (!displayName || [...displayName].length > 40) {
     throw new WorkshopInputError("玩家名称不能为空，且不能超过 40 个字符。");
@@ -1925,7 +1974,7 @@ function normalizeAccountName(value: unknown): string {
 }
 
 function accountNameKey(displayName: string): string {
-  return displayName.toLowerCase();
+  return displayName.normalize("NFKC").trim().toLowerCase();
 }
 
 function isTerrainModId(value: unknown): value is string {

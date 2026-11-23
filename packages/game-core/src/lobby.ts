@@ -19,6 +19,7 @@ export interface LobbySettings {
 }
 
 export interface LobbyMember {
+  /** Main connection for this member, or empty while that connection is offline. */
   readonly sessionId: string;
   readonly accountId: string;
   readonly displayName: string;
@@ -49,12 +50,14 @@ export interface LobbyRoomState {
 }
 
 export interface LobbyRolePayload extends LobbyMember {
-  /** Maps a room member onto the player id already declared by the map. */
+  /** This connection may act for the member and, if applicable, manage the room. */
+  readonly canControl: boolean;
+  /** Only a controlling connection receives its local playable side. */
   readonly playerId?: string;
 }
 
 export interface MatchPlayerAssignment {
-  readonly sessionId: string;
+  readonly accountId: string;
   readonly seat: number;
   readonly playerId: string;
   /** Name shown on the game board; optional for older relay messages. */

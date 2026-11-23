@@ -75,7 +75,9 @@ onBeforeUnmount(() => page.registerGameBoard(null));
     v-else-if="page.showLobby"
     :room="page.lobbyState"
     :room-id="page.relayRoomId"
-    :self-session-id="page.relaySessionId"
+    :self-account-id="page.relayAccountId"
+    :can-control="page.relayCanControl"
+    :am-host="page.relayIsHost"
     :preview-state="page.lobbyPreviewState"
     :preview-powered-unit-ids="page.lobbyPreviewPoweredUnitIds"
     :preview-terrain-catalog="page.activeTerrainCatalog"
@@ -155,7 +157,7 @@ onBeforeUnmount(() => page.registerGameBoard(null));
           <template v-else>选择单位行动，剩余 <span class="phase-action-points">{{ page.actionableUnitIds.length }}</span> 块</template>
         </strong>
         <span v-if="page.isSpectator || page.isRepairing || page.isMatchFinished || page.canActCurrentPlayer">
-          <template v-if="page.isSpectator">对局实时同步</template>
+          <template v-if="page.isSpectator">{{ page.isReadOnlyPeer ? '由同账号的主端操作' : '对局实时同步' }}</template>
           <template v-else-if="page.isRepairing">请稍候</template>
           <template v-else-if="page.isMatchFinished">{{ page.matchResultMessage }}</template>
           <template v-else>点击己方单位选择移动或攻击　·　<span class="phase-action-end-hint">点击这里结束行动</span></template>
@@ -170,14 +172,14 @@ onBeforeUnmount(() => page.registerGameBoard(null));
           <template v-else>{{ page.matchResultTitle }}</template>
         </strong>
         <span v-if="page.isSpectator || page.isRepairing || page.canActCurrentPlayer || page.isMatchFinished">
-          <template v-if="page.isSpectator">对局实时同步</template>
+          <template v-if="page.isSpectator">{{ page.isReadOnlyPeer ? '由同账号的主端操作' : '对局实时同步' }}</template>
           <template v-else-if="page.isRepairing">请稍候</template>
           <template v-else-if="page.canActCurrentPlayer"><span class="phase-action-end-hint">点击这里结束成长</span></template>
           <template v-else>{{ page.matchResultMessage }}</template>
         </span>
       </button>
       <div v-else class="selected-info">
-        <template v-if="page.isSpectator"><strong>观战中</strong><span>对局实时同步</span></template>
+        <template v-if="page.isSpectator"><strong>观战中</strong><span>{{ page.isReadOnlyPeer ? '由同账号的主端操作' : '对局实时同步' }}</span></template>
         <template v-else-if="page.isRepairing"><strong>正在同步棋盘…</strong><span>请稍候</span></template>
         <template v-else><strong>{{ page.isMatchFinished ? page.matchResultTitle : '对局已结束' }}</strong><span>{{ page.isMatchFinished ? page.matchResultMessage : '等待下一场对局' }}</span></template>
       </div>

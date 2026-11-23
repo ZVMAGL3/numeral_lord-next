@@ -12,10 +12,10 @@ const {
   hoveredTeamColor, currentPlayer, teamColors, relayStatus, relayRoomId, relayIsHost,
   isSpectator, relayPlayerId, stepClockLabel, matchClockLabel, configuredMaps, battleLobbyStatus,
   workshopStatus, publicBattleRooms, lobbyState, privateReservePlayer, privateReserveIncome,
-  gameOptionsOpen, gameActionsOpen, game, requestHome, openNotationDialog, resetMatch, zoomBoard
+  gameOptionsOpen, gameActionsOpen, game, requestHome, requestBattleHall, openNotationDialog, resetMatch, zoomBoard
 } = runtime.shell;
 const {
-  leaveDialogOpen, leaveToHome, notationDialogOpen, notationText, latestContinuation,
+  leaveDialogOpen, leaveDestination, leaveRoom, notationDialogOpen, notationText, latestContinuation,
   notationCopyMessage, copyNotation, connectionLogDialogOpen, connectionLogText,
   connectionLogCopyMessage, copyConnectionLog
 } = runtime.dialogs;
@@ -26,7 +26,7 @@ const {
     <header class="topbar" :class="{ 'game-topbar': showGame, 'battle-hall-topbar': showRoomEntry, 'lobby-topbar': showLobby }" :style="showGame ? { '--team-color': hoveredTeamColor ?? (currentPlayer ? teamColors.get(currentPlayer.teamId) : undefined) } : undefined">
       <div class="brand-block">
         <button v-if="showGame" class="game-options-trigger game-pause-trigger" type="button" aria-label="对局菜单（不会暂停其他玩家）" title="对局菜单" aria-haspopup="menu" :aria-expanded="gameOptionsOpen" @click.stop="gameOptionsOpen = !gameOptionsOpen; gameActionsOpen = false"><span class="pause-glyph" aria-hidden="true"><i></i><i></i></span></button>
-        <button v-else-if="!showHome && !showMaps && !showWorkshop" class="topbar-back" @click="requestHome"><span aria-hidden="true">←</span> 返回主页</button>
+        <button v-else-if="!showHome && !showMaps && !showWorkshop" class="topbar-back" @click="showLobby ? requestBattleHall() : requestHome()"><span aria-hidden="true">←</span> {{ showLobby ? '返回大厅' : '返回主页' }}</button>
         <template v-if="!showGame && !showRoomEntry"><p class="eyebrow">NUMERAL LORD · EARLY ACCESS</p><h1>Numeral Lord</h1></template>
           <div v-if="showGame && gameOptionsOpen" class="game-options-menu" role="menu" @click.stop>
           <div class="game-options-status" :class="{ connected: relayStatus === '已连接' }"><span class="turn-dot" />PvP {{ relayStatus }}<small v-if="relayRoomId">房间 {{ relayRoomId }}<template v-if="relayIsHost"> · 房主</template><template v-else-if="isSpectator"> · 观战</template><template v-else-if="relayPlayerId"> · {{ relayPlayerId }}</template></small></div>
@@ -34,7 +34,7 @@ const {
           <button type="button" role="menuitem" @click="connectionLogCopyMessage = ''; connectionLogDialogOpen = true; gameOptionsOpen = false">连接日志</button>
           <button type="button" role="menuitem" @click="openNotationDialog(); gameOptionsOpen = false">查看 / 复制本地棋谱</button>
           <button v-if="relayStatus !== '已连接' || relayIsHost" type="button" role="menuitem" @click="resetMatch(); gameOptionsOpen = false">{{ relayRoomId ? '返回准备房间' : '重置演示对局' }}</button>
-          <button type="button" role="menuitem" class="game-menu-leave" @click="requestHome(); gameOptionsOpen = false">离开对局</button>
+          <button type="button" role="menuitem" class="game-menu-leave" @click="requestBattleHall(); gameOptionsOpen = false">返回战斗大厅</button>
         </div>
       </div>
       <div v-if="showGame" class="match-scoreboard" aria-label="对局状态">
@@ -70,7 +70,7 @@ const {
             <button type="button" role="menuitem" @click="zoomBoard('in'); gameActionsOpen = false">放大棋盘</button>
             <button type="button" role="menuitem" @click="zoomBoard('out'); gameActionsOpen = false">缩小棋盘</button>
             <button type="button" role="menuitem" @click="zoomBoard('reset'); gameActionsOpen = false">重置视图</button>
-            <button type="button" role="menuitem" class="game-menu-leave" @click="requestHome(); gameActionsOpen = false">离开对局</button>
+            <button type="button" role="menuitem" class="game-menu-leave" @click="requestBattleHall(); gameActionsOpen = false">返回战斗大厅</button>
           </div>
         </div>
       </div>
@@ -83,9 +83,10 @@ const {
     <div v-if="leaveDialogOpen" class="notation-backdrop" @click.self="leaveDialogOpen = false">
       <section class="leave-dialog" role="dialog" aria-modal="true" aria-labelledby="leave-title">
         <p class="entry-kicker">LEAVE ROOM</p>
-        <h2 id="leave-title">返回主页？</h2>
-        <p>离开后当前席位会释放。{{ relayIsHost ? '房主身份将移交给其他在线成员。' : '你可以稍后通过房间号重新加入；已开局时会进入观战。' }}</p>
-        <div class="leave-actions"><button class="ghost" @click="leaveDialogOpen = false">留在房间</button><button class="secondary" @click="leaveToHome">离开房间</button></div>
+        <h2 id="leave-title">{{ leaveDestination === "/rooms" ? "返回战斗大厅？" : "返回主页？" }}</h2>
+        <p v-if="lobbyState.phase === 'playing'">房间仍在运行时，可以用相同名字和房间号回来继续。同账号的其他在线设备可接手操作。</p>
+        <p v-else>同账号的其他设备可以继续留在房间。全部离开一段时间后，准备房间的席位会释放。</p>
+        <div class="leave-actions"><button class="ghost" @click="leaveDialogOpen = false">留在房间</button><button class="secondary" @click="leaveRoom">离开房间</button></div>
       </section>
     </div>
 

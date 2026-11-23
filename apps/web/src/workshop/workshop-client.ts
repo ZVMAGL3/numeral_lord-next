@@ -156,9 +156,8 @@ export class WorkshopClient {
             || !Array.isArray(payload.subscribedModIds)
             || !payload.subscribedModIds.every((id) => typeof id === "string")) return;
           const result = payload as unknown as Pick<WorkshopAccountPayload, "userId" | "subscribedModIds">;
-          void deleteLegacyModDatabase().then(() => {
-            if (this.isCurrent(room, generation)) this.events.subscriptions(result);
-          }).catch((error) => {
+          this.events.subscriptions(result);
+          void deleteLegacyModDatabase().catch((error) => {
             if (this.isCurrent(room, generation)) this.events.error(error instanceof Error
               ? `${error.message} 服务端已保存订阅，旧库清理将在下次连接重试。`
               : "服务端已保存订阅，但清理旧本地记录失败；下次连接会重试。");

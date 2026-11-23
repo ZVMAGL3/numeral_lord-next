@@ -9,6 +9,11 @@ interface Voice {
 
 const cues = {
   countdown: [{ waveform: "sine", startHz: 880, endHz: 880, duration: 0.08, volume: 0.10 }],
+  "select-unit": [{ waveform: "sine", startHz: 1120, endHz: 910, duration: 0.036, volume: 0.065 }],
+  "attack-blocked": [
+    { waveform: "triangle", startHz: 195, endHz: 77, duration: 0.105, volume: 0.14 },
+    { waveform: "noise", startHz: 1800, endHz: 600, duration: 0.055, volume: 0.14 }
+  ],
   "power-loss": [
     { waveform: "square", startHz: 560, endHz: 240, duration: 0.115, volume: 0.075, delay: 0.025 },
     { waveform: "square", startHz: 235, endHz: 120, duration: 0.10, volume: 0.05, delay: 0.13 }
@@ -57,6 +62,7 @@ function createNoiseBuffer(audio: AudioContext): AudioBuffer {
 export function createMatchSounds() {
   let context: AudioContext | undefined;
   let noiseBuffer: AudioBuffer | undefined;
+  let resuming: Promise<void> | undefined;
   let disposed = false;
 
   // Browsers require a user gesture to start audio. Retry on later gestures if needed.
@@ -66,13 +72,20 @@ export function createMatchSounds() {
     if (!Audio) return;
     try {
       context ??= new Audio();
-      if (context.state !== "running") void context.resume().catch(() => {});
+      if (context.state !== "running" && !resuming) {
+        resuming = context.resume().catch(() => {}).finally(() => { resuming = undefined; });
+      }
     } catch {
       // Audio may be unavailable on this device.
     }
   }
 
   function play(sound: keyof typeof cues) {
+    if (sound === "select-unit" && context?.state !== "running" && resuming) {
+      // The unlocking gesture can also be the first unit selection.
+      void resuming.then(() => playCue(cues[sound]));
+      return;
+    }
     playCue(cues[sound]);
   }
 
@@ -81,10 +94,11 @@ export function createMatchSounds() {
   }
 
   function playCue(voices: readonly Voice[]) {
-    if (context?.state !== "running") return;
+    const audio = context;
+    if (audio?.state !== "running") return;
     try {
-      const now = context.currentTime;
-      for (const voice of voices) playVoice(context, voice, now);
+      const now = audio.currentTime;
+      for (const voice of voices) playVoice(audio, voice, now);
     } catch {
       // Audio failures must not interrupt command processing.
     }

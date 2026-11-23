@@ -1964,7 +1964,8 @@ export function useAppRuntime(): AppRuntime {
       notice.value = "该单位当前没有合法行动格；请在加点回合为通电兵投入点数。";
       return;
     }
-    boardInteraction.select(unit.id);
+    if (!boardInteraction.select(unit.id)) return;
+    matchSounds.play("select-unit");
     notice.value = poweredUnitIds.value.includes(unit.id)
       ? "通电兵已选中：移动时会在原格留下 1 点。"
       : "游兵已选中：移动后点数减 1；攻击按当前点数结算，不扣这 1 点。";
@@ -2188,8 +2189,16 @@ export function useAppRuntime(): AppRuntime {
     matchStore.setGame(result.state);
     const targetId = command.type === "move-unit" ? command.destinationId
       : command.type === "attack-unit" ? command.targetId : null;
-    const terrainId = targetId === null ? undefined : before.cells[targetId]?.terrainId;
-    if (terrainId) matchSounds.playTerrain(terrainId);
+    const target = targetId === null ? undefined : before.cells[targetId];
+    if (target) {
+      const occupantId = result.state.cells[target.id]?.unitId;
+      const occupant = occupantId ? result.state.units[occupantId] : undefined;
+      if (command.type === "attack-unit" && occupant && occupant.id === target.unitId) {
+        matchSounds.play("attack-blocked");
+      } else if (command.type === "move-unit" || occupant?.ownerId === command.actorId) {
+        matchSounds.playTerrain(target.terrainId);
+      }
+    }
     if (result.events.some(({ type }) => type === "unit-depowered" || type === "unit-destroyed")) {
       matchSounds.play("power-loss");
     }

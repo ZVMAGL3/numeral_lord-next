@@ -10,7 +10,8 @@ const home = proxyRefs(runtime.home);
 const {
   showHome, showMaps, showWorkshop, showRoomEntry, showLobby, showGame, showGameLoading,
   hoveredTeamColor, currentPlayer, teamColors, relayStatus, relayRoomId, relayIsHost,
-  isSpectator, relayPlayerId, stepClockLabel, matchClockLabel, configuredMaps, battleLobbyStatus,
+  isSpectator, relayPlayerId, matchClockLabel, stepClockLabel, stepClockUrgent, overtimeClockLabel,
+  overtimeClockUrgent, configuredMaps, battleLobbyStatus,
   workshopStatus, publicBattleRooms, lobbyState, privateReservePlayer, privateReserveIncome,
   gameOptionsOpen, gameActionsOpen, game, requestHome, requestBattleHall, openNotationDialog, resetMatch, zoomBoard
 } = runtime.shell;
@@ -30,16 +31,24 @@ const {
         <template v-if="!showGame && !showRoomEntry"><p class="eyebrow">NUMERAL LORD · EARLY ACCESS</p><h1>Numeral Lord</h1></template>
           <div v-if="showGame && gameOptionsOpen" class="game-options-menu" role="menu" @click.stop>
           <div class="game-options-status" :class="{ connected: relayStatus === '已连接' }"><span class="turn-dot" />PvP {{ relayStatus }}<small v-if="relayRoomId">房间 {{ relayRoomId }}<template v-if="relayIsHost"> · 房主</template><template v-else-if="isSpectator"> · 观战</template><template v-else-if="relayPlayerId"> · {{ relayPlayerId }}</template></small></div>
-          <small class="game-menu-clocks">步 {{ stepClockLabel }} · 局 {{ matchClockLabel }}</small>
           <button type="button" role="menuitem" @click="connectionLogCopyMessage = ''; connectionLogDialogOpen = true; gameOptionsOpen = false">连接日志</button>
           <button type="button" role="menuitem" @click="openNotationDialog(); gameOptionsOpen = false">查看 / 复制本地棋谱</button>
           <button v-if="relayStatus !== '已连接' || relayIsHost" type="button" role="menuitem" @click="resetMatch(); gameOptionsOpen = false">{{ relayRoomId ? '返回准备房间' : '重置演示对局' }}</button>
           <button type="button" role="menuitem" class="game-menu-leave" @click="requestBattleHall(); gameOptionsOpen = false">返回战斗大厅</button>
         </div>
       </div>
-      <div v-if="showGame" class="match-scoreboard" aria-label="对局状态">
+      <div v-if="showGame" class="match-scoreboard" role="group" aria-label="对局状态">
         <div class="scoreboard-round"><span>回合</span><strong>{{ game.turn.round }}</strong></div>
         <div class="scoreboard-current"><span>点数</span><strong v-if="privateReservePlayer">{{ privateReservePlayer.reinforcementPoints }}<small v-if="privateReserveIncome > 0">(+{{ privateReserveIncome }})</small></strong><strong v-else>—</strong></div>
+        <div class="scoreboard-clock">
+          <span id="match-clock-title">局时</span><strong role="timer" aria-labelledby="match-clock-title">{{ matchClockLabel }}</strong>
+        </div>
+        <div class="scoreboard-clock" :class="{ 'scoreboard-clock-urgent': stepClockUrgent }">
+          <span id="step-clock-title">步时</span><strong role="timer" aria-labelledby="step-clock-title">{{ stepClockLabel }}</strong>
+        </div>
+        <div v-if="overtimeClockLabel !== null" class="scoreboard-clock" :class="{ 'scoreboard-clock-urgent': overtimeClockUrgent }">
+          <span id="overtime-clock-title">加时</span><strong role="timer" aria-labelledby="overtime-clock-title">{{ overtimeClockLabel }}</strong>
+        </div>
       </div>
       <div v-if="showRoomEntry" class="battle-hall-online" :class="{ disconnected: battleLobbyStatus === 'error' }"><span class="battle-online-dot" /><strong>{{ battleLobbyStatus === 'error' ? '离线' : '在线' }}</strong></div>
       <div v-if="!showRoomEntry" class="topbar-meta">

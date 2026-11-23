@@ -104,6 +104,20 @@ export function remainingMatchSeconds(clock: MatchClockSnapshot | null, settings
   return Math.max(0, Math.ceil((balance - elapsed) / 1_000));
 }
 
+export function remainingClockTimes(
+  clock: MatchClockSnapshot | null,
+  phase: GameState["turn"]["phase"],
+  settings: LobbySettings,
+  now: number
+) {
+  const observedAt = Math.max(now, clock?.activeSinceEpochMs ?? now);
+  const matchSeconds = remainingMatchSeconds(clock, settings, observedAt);
+  const turnSeconds = remainingTurnSeconds(clock, phase, observedAt);
+  const stepSeconds = matchSeconds === null ? turnSeconds : Math.min(matchSeconds, turnSeconds ?? matchSeconds);
+  // Overtime has a separate allowance while the player's bank stays at zero.
+  return { matchSeconds, stepSeconds, overtimeSeconds: clock?.overtimeTurn ? turnSeconds : null };
+}
+
 /** Cumulative bank expiration ends this turn; step expiration ends one phase. */
 export function clockExpiration(
   clock: MatchClockSnapshot | null,

@@ -356,7 +356,7 @@ code { color: #9adffc; }
 .game-shell .game-topbar::before{z-index:0;inset:0 -12px -42px;pointer-events:none;background:linear-gradient(180deg,#000 0%,rgba(0,0,0,.78) 38%,rgba(0,0,0,.34) 72%,rgba(0,0,0,0) 100%);border:0}
 .game-shell .game-topbar::after{opacity:0}
 .game-shell .game-topbar .brand-block{position:relative;justify-self:start}
-.game-shell .match-scoreboard{gap:clamp(22px,5vw,74px);padding:0;text-align:center}
+.game-shell .match-scoreboard{gap:clamp(18px,3vw,42px);padding:0;text-align:center}
 .game-shell .match-scoreboard>div{min-width:46px;gap:0}
 .game-shell .match-scoreboard span{color:rgba(220,230,240,.55);font-size:11px;font-weight:700;letter-spacing:.06em}
 .game-shell .match-scoreboard strong{color:#f5f7fb;font-size:25px;line-height:1.04}
@@ -365,6 +365,10 @@ code { color: #9adffc; }
 .game-shell .match-scoreboard .scoreboard-current::before{display:none}
 .game-shell .match-scoreboard .scoreboard-current strong{color:var(--player-color,#f17bd4)}
 .game-shell .match-scoreboard .scoreboard-current strong small{margin-left:1px;color:#f08b98;line-height:1;vertical-align:baseline}
+.game-shell .match-scoreboard .scoreboard-clock{min-width:76px;white-space:nowrap}
+.game-shell .scoreboard-clock span{color:#b8c6d6}
+.game-shell .scoreboard-clock strong{font-variant-numeric:tabular-nums}
+.game-shell .scoreboard-clock-urgent strong{color:#ffab75}
 .game-shell .topbar-meta{width:auto;justify-self:end;align-items:center}
 .game-shell .game-board-tools{position:relative;display:flex;align-items:center}
 .game-shell .game-zoom-button,.game-shell .game-pause-trigger{display:grid;width:34px;height:34px;place-items:center;margin:0;padding:0;border:1px solid rgba(227,237,248,.18);clip-path:polygon(50% 0,94% 22%,94% 78%,50% 100%,6% 78%,6% 22%);border-radius:0;color:#eaf1f8;background:rgba(4,7,12,.8);font-size:20px;font-weight:500;line-height:1}
@@ -374,7 +378,6 @@ code { color: #9adffc; }
 .game-shell .game-pause-trigger .pause-glyph i{display:block;width:3px;height:15px;border-radius:1px;background:currentColor}
 .game-shell .game-options-menu{top:calc(100% + 8px);right:auto;left:0;background:rgba(5,9,15,.78);backdrop-filter:blur(8px);box-shadow:0 8px 26px rgba(0,0,0,.16)}
 .game-shell .game-board-menu{right:0;left:auto;min-width:180px}
-.game-shell .game-menu-clocks{padding:5px 9px;color:rgba(210,224,238,.48);font-size:9px}
 .game-shell .play-layout{overflow:hidden}
 .game-shell .player-panel{top:50%;left:8px;display:grid;width:min(174px,18vw);max-height:calc(100% - 96px);gap:3px;overflow:auto;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;backdrop-filter:none;transform:translateY(-50%)}
 .game-shell .player-card{display:grid;grid-template-columns:29px minmax(0,1fr) auto;align-items:center;gap:7px;min-height:37px;margin:0;padding:4px 7px;border:1px solid transparent;border-radius:5px;background:rgba(2,7,14,.25);transition:background .14s,border-color .14s,box-shadow .14s}
@@ -400,11 +403,14 @@ code { color: #9adffc; }
   .game-shell .game-topbar{grid-template-columns:36px minmax(120px,1fr) 36px;min-height:50px;padding:0 5px}
   .game-shell .game-topbar::before{inset:0 -6px -34px}
   .game-shell .game-pause-trigger,.game-shell .game-zoom-button{width:31px;height:31px;font-size:18px}
-  .game-shell .match-scoreboard{gap:clamp(10px,4vw,22px)}
+  .game-shell .match-scoreboard{gap:clamp(6px,2vw,14px)}
   .game-shell .match-scoreboard>div{min-width:28px}
   .game-shell .match-scoreboard span{font-size:8px}
   .game-shell .match-scoreboard strong{font-size:17px}
   .game-shell .match-scoreboard .scoreboard-current{min-width:48px}
+  .game-shell .match-scoreboard .scoreboard-clock{min-width:44px}
+  .game-shell .scoreboard-clock span{font-size:10px}
+  .game-shell .scoreboard-clock strong{font-size:clamp(15px,4.2vw,19px)}
   .game-shell .player-panel{top:50%;right:auto;left:3px;width:min(126px,34vw);grid-template-columns:minmax(0,1fr);max-height:52vh;gap:2px;padding:0;transform:translateY(-50%)}
   .game-shell .player-card{flex:none;grid-template-columns:22px minmax(0,1fr) auto;gap:4px;min-height:30px;padding:3px 4px}
   .game-shell .player-color-hex{width:19.05px;height:22px}

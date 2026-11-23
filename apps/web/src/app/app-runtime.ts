@@ -65,11 +65,11 @@ import {
   advanceMatchClocks,
   clockExpiration,
   rebaseMatchClock,
-  remainingMatchSeconds,
-  remainingTurnSeconds,
+  remainingClockTimes,
   startMatchClocks,
   type MatchClockSnapshot
 } from "../rooms/match-clock";
+import { createMatchSounds } from "../rooms/match-sounds";
 
 export interface AppRuntime {
   readonly shell: Record<string, any>;
@@ -344,6 +344,7 @@ export function useAppRuntime(): AppRuntime {
   const leaveDestination = ref<"/" | "/rooms">("/");
   const clockNow = ref(Date.now());
   const matchClock = ref<MatchClockSnapshot | null>(null);
+  const matchSounds = createMatchSounds();
   let clockTimer: ReturnType<typeof setInterval> | undefined;
   let expiredStepSequence: number | null = null;
   let lastSnapshotSyncAt = 0;
@@ -544,14 +545,22 @@ export function useAppRuntime(): AppRuntime {
   const isReadOnlyPeer = computed(() => relayRole.value?.canControl === false && relayRole.value.participating);
   const canActCurrentPlayer = computed(() => !relayRoom || (lobbyState.value.phase === "playing"
     && relayPlayerId.value === currentPlayer.value?.id) && !isRepairing.value);
-  const stepSecondsRemaining = computed(() => remainingTurnSeconds(matchClock.value, game.value.turn.phase, clockNow.value));
-  const matchSecondsRemaining = computed(() => remainingMatchSeconds(matchClock.value, lobbyState.value.settings, clockNow.value));
-  const stepClockLabel = computed(() => isMatchFinished.value
-    ? "已停止"
-    : formatClock(stepSecondsRemaining.value, stepSecondsRemaining.value === null));
-  const matchClockLabel = computed(() => isMatchFinished.value
-    ? "已停止"
-    : formatClock(matchSecondsRemaining.value, lobbyState.value.settings.matchTimeMinutes === 0));
+  const clockTimes = computed(() => remainingClockTimes(matchClock.value, game.value.turn.phase, lobbyState.value.settings, clockNow.value));
+  const stepClockLabel = computed(() => isMatchFinished.value ? "已停止" : formatClock(clockTimes.value.stepSeconds));
+  const matchClockLabel = computed(() => isMatchFinished.value ? "已停止" : formatClock(clockTimes.value.matchSeconds));
+  const overtimeClockLabel = computed(() => clockTimes.value.overtimeSeconds === null ? null : formatClock(clockTimes.value.overtimeSeconds));
+  const stepClockUrgent = computed(() => isCountdownSecond(clockTimes.value.stepSeconds));
+  const overtimeClockUrgent = computed(() => isCountdownSecond(clockTimes.value.overtimeSeconds));
+  watch(() => {
+    if (!showGame.value || isMatchFinished.value || isRepairing.value) return null;
+    const { round, currentPlayerId } = game.value.turn;
+    return { round, currentPlayerId, seconds: clockTimes.value.overtimeSeconds ?? clockTimes.value.stepSeconds };
+  }, (current, previous) => {
+    if (!current || !isCountdownSecond(current.seconds)) return;
+    if (previous?.round === current.round && previous.currentPlayerId === current.currentPlayerId
+      && previous.seconds !== null && current.seconds >= previous.seconds) return;
+    matchSounds.play("countdown");
+  });
   const notationTuples = computed(() => notation.value.map((entry) => entry.tuple));
   const notationText = computed(() => JSON.stringify(notationTuples.value));
   const latestContinuation = computed(() => [...notation.value].reverse().find((entry) => entry.continuation)?.continuation);
@@ -572,11 +581,15 @@ export function useAppRuntime(): AppRuntime {
     return `${protocol}://${window.location.host}/numeral-lord`;
   }
 
-  function formatClock(seconds: number | null, unlimited: boolean): string {
-    if (unlimited || seconds === null) return "不限时";
+  function formatClock(seconds: number | null): string {
+    if (seconds === null) return "不限时";
     const minutes = Math.floor(seconds / 60).toString().padStart(2, "0");
     const remainder = (seconds % 60).toString().padStart(2, "0");
     return `${minutes}:${remainder}`;
+  }
+
+  function isCountdownSecond(seconds: number | null): seconds is number {
+    return seconds !== null && seconds > 0 && seconds < 10;
   }
 
   const hostSnapshotCache = createDeferredSnapshotCache(() => {
@@ -637,7 +650,7 @@ export function useAppRuntime(): AppRuntime {
       return result;
     }
     const stateCommitStartedAt = performance.now();
-    if (!applyResult(result, quiet)) {
+    if (!applyResult(command, result, quiet)) {
       pendingBoardCommandMeasurement = {
         commandType: command.type,
         commandRejected: 1,
@@ -1092,7 +1105,7 @@ export function useAppRuntime(): AppRuntime {
           if (cellId) recordReinforcement(cellId, 1);
         } else if (payload.command.type === "end-action-phase") recordSpecial("action");
         else if (payload.command.type === "end-reinforcement-phase") recordSpecial("reinforcement");
-        applyResult(result, true);
+        applyResult(payload.command, result, true);
         if (relayIsMatchAuthority.value) hostSnapshotCache.schedule();
       });
       onCurrentRoomMessage("host-snapshot", (payload: {
@@ -2158,7 +2171,7 @@ export function useAppRuntime(): AppRuntime {
     reinforcementHold = undefined;
   }
 
-  function applyResult(result: CommandResult, quiet = false, resolvedCommandId?: string): boolean {
+  function applyResult(command: GameCommand, result: CommandResult, quiet = false): boolean {
     if (!result.accepted) {
       if (!quiet) notice.value = result.error.message;
       return false;
@@ -2173,6 +2186,12 @@ export function useAppRuntime(): AppRuntime {
       now
     );
     matchStore.setGame(result.state);
+    if (command.type === "attack-unit") {
+      const defenderId = before.cells[command.targetId]?.unitId;
+      matchSounds.play(defenderId && !result.state.units[defenderId] ? "capture" : "action");
+    } else if (command.type === "move-unit") {
+      matchSounds.play("action");
+    }
     expiredStepSequence = null;
     if (!quiet) notice.value = result.events.at(-1)?.message ?? "操作完成。";
     return true;
@@ -2243,6 +2262,8 @@ export function useAppRuntime(): AppRuntime {
     window.addEventListener("online", logBrowserConnectionState);
     window.addEventListener("offline", logBrowserConnectionState);
     document.addEventListener("visibilitychange", logBrowserConnectionState);
+    window.addEventListener("pointerup", matchSounds.unlock, true);
+    window.addEventListener("keydown", matchSounds.unlock, true);
     window.addEventListener("error", logBrowserError);
     window.addEventListener("unhandledrejection", logUnhandledRejection);
     clockTimer = setInterval(tickClocks, 250);
@@ -2258,6 +2279,9 @@ export function useAppRuntime(): AppRuntime {
     window.removeEventListener("online", logBrowserConnectionState);
     window.removeEventListener("offline", logBrowserConnectionState);
     document.removeEventListener("visibilitychange", logBrowserConnectionState);
+    window.removeEventListener("pointerup", matchSounds.unlock, true);
+    window.removeEventListener("keydown", matchSounds.unlock, true);
+    matchSounds.dispose();
     window.removeEventListener("error", logBrowserError);
     window.removeEventListener("unhandledrejection", logUnhandledRejection);
     if (clockTimer) clearInterval(clockTimer);
@@ -2270,7 +2294,8 @@ export function useAppRuntime(): AppRuntime {
       shell: {
         showHome, showMaps, showWorkshop, showRoomEntry, showLobby, showGame, showGameLoading,
         hoveredTeamColor, currentPlayer, teamColors, relayStatus, relayRoomId, relayIsHost, isSpectator, battleLobbyStatus,
-        relayPlayerId, stepClockLabel, matchClockLabel, configuredMaps, workshopStatus, publicBattleRooms,
+        relayPlayerId, stepClockLabel, matchClockLabel, stepClockUrgent, overtimeClockLabel, overtimeClockUrgent,
+        configuredMaps, workshopStatus, publicBattleRooms,
         lobbyState, privateReservePlayer, privateReserveIncome, gameOptionsOpen, gameActionsOpen, game,
         registerGameBoard, zoomBoard, requestHome, requestBattleHall, openNotationDialog, resetMatch
       },

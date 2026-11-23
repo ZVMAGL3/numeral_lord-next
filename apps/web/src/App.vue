@@ -39,7 +39,14 @@ const {
       </div>
       <div v-if="showGame" class="match-scoreboard" role="group" aria-label="对局状态">
         <div class="scoreboard-round"><span>回合</span><strong>{{ game.turn.round }}</strong></div>
-        <div class="scoreboard-current"><span>点数</span><strong v-if="privateReservePlayer">{{ privateReservePlayer.reinforcementPoints }}<small v-if="privateReserveIncome > 0">(+{{ privateReserveIncome }})</small></strong><strong v-else>—</strong></div>
+        <div class="scoreboard-current">
+          <span>点数</span>
+          <strong v-if="privateReservePlayer">
+            {{ privateReservePlayer.reinforcementPoints }}
+            <small v-if="privateReserveIncome > 0" title="当前预计收益">+{{ privateReserveIncome }}</small>
+          </strong>
+          <strong v-else>—</strong>
+        </div>
         <div class="scoreboard-clock">
           <span id="match-clock-title">局时</span><strong role="timer" aria-labelledby="match-clock-title">{{ matchClockLabel }}</strong>
         </div>

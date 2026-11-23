@@ -847,11 +847,7 @@ function drawInteractionOverlay(): void {
   for (const cellId of movementHintCellIds) {
     const layout = cellLayouts.get(cellId);
     if (!layout) continue;
-    const { x, y, radius } = layout;
-    const frame = new Graphics().poly(getTerrainHexCoordinates(x, y, radius * TERRAIN_ART_FOOTPRINT_SCALE))
-      .stroke({ color: 0x67e8f9, width: 3, alpha: 1 });
-    frame.eventMode = "none";
-    interactionLayers.legal.addChild(frame);
+    interactionLayers.legal.addChild(createTileFrame(layout, 0x67e8f9, 0.9));
   }
   // 可反击目标显示红色，不能反击的目标显示白色；这些提示只在本地预览，不发送给房间内其他玩家。
   for (const [cellIds, color] of [
@@ -872,16 +868,21 @@ function drawInteractionOverlay(): void {
   const unit = props.selectedUnitId ? props.state.units[props.selectedUnitId] : undefined;
   const layout = unit ? cellLayouts.get(unit.cellId) : undefined;
   if (layout) {
-    const { x, y, radius } = layout;
-    const frame = new Graphics().poly(getTerrainHexCoordinates(x, y, radius - 4))
-      .stroke({ color: 0xfef08a, width: 3, alpha: 0.95 });
-    frame.eventMode = "none";
-    interactionLayers.selection.addChild(frame);
+    interactionLayers.selection.addChild(createTileFrame(layout, 0xfef08a, 0.95));
   }
   emit("interactionDrawMeasured", {
     sequence: props.state.sequence,
     durationMs: performance.now() - drawStartedAt
   });
+}
+
+function createTileFrame({ x, y, radius }: { x: number; y: number; radius: number }, color: number, alpha: number): Graphics {
+  const footprint = radius * TERRAIN_ART_FOOTPRINT_SCALE;
+  // Keep the rounded outline within the tile so neighboring frames retain the board gap.
+  const frame = new Graphics().roundPoly(x, y, footprint, 6, footprint * 0.06)
+    .stroke({ color, alpha, width: radius * 0.075, alignment: 1 });
+  frame.eventMode = "none";
+  return frame;
 }
 
 function getCellIdAtPoint(event: { readonly global: Readonly<{ x: number; y: number }> }): CellId | undefined {

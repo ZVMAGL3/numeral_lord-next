@@ -2186,11 +2186,12 @@ export function useAppRuntime(): AppRuntime {
       now
     );
     matchStore.setGame(result.state);
-    if (command.type === "attack-unit") {
-      const defenderId = before.cells[command.targetId]?.unitId;
-      matchSounds.play(defenderId && !result.state.units[defenderId] ? "capture" : "action");
-    } else if (command.type === "move-unit") {
-      matchSounds.play("action");
+    const targetId = command.type === "move-unit" ? command.destinationId
+      : command.type === "attack-unit" ? command.targetId : null;
+    const terrainId = targetId === null ? undefined : before.cells[targetId]?.terrainId;
+    if (terrainId) matchSounds.playTerrain(terrainId);
+    if (result.events.some(({ type }) => type === "unit-depowered" || type === "unit-destroyed")) {
+      matchSounds.play("power-loss");
     }
     expiredStepSequence = null;
     if (!quiet) notice.value = result.events.at(-1)?.message ?? "操作完成。";

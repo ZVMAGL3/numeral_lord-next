@@ -13,7 +13,7 @@
 
 详细边界见 [架构基线](docs/architecture-baseline.md)，公网目录、服务与子路径构建说明见 [部署说明](docs/deployment.md)。
 
-跨设备迁移整个项目的范围见[备份与恢复说明](BACKUP_AND_RESTORE.md)；可直接交给新设备 AI 启动完整游戏项目的步骤见[项目启动清单](PROJECT_START_CHECKLIST.md)。昏晓 AI 训练是单独的可选工作流，见[AI 训练启动清单](AI_START_CHECKLIST.md)。
+跨设备迁移整个项目的范围见[备份与恢复说明](BACKUP_AND_RESTORE.md)；可直接交给新设备 AI 启动完整游戏项目的步骤见[项目启动清单](PROJECT_START_CHECKLIST.md)。历史训练流程见[昏晓 AI 训练启动清单](AI_START_CHECKLIST.md)。
 
 ## 本地运行
 
@@ -37,6 +37,16 @@ corepack pnpm dev:web
 创意工坊提供地块 Mod 与地图作品。地块 Mod 是经过校验的 JSON 规则与外观定义；图片由作者上传，服务端以内容哈希文件保存并在数据库中记录相对地址，不执行作者脚本。订阅内容安装到本机；地图码只声明依赖的 Mod ID，对局使用房主当前版本，并校验成员版本与内容指纹一致。缺少依赖时仍可收藏地图码，但不能在房间中开局。在线工坊目前尚无账户鉴权、审核和跨设备订阅同步。
 
 规则包不依赖页面：浏览器使用 `@numeral-lord/game-core`，Node 服务端或训练程序使用编译后的 `@numeral-lord/game-core/node`。房主客户端和 AI 模拟调用同一套状态与命令规则；当前 PvP 中继只传递成员状态、命令和房主快照，不在服务端重复执行棋盘规则。
+
+## 数字领主 AI
+
+在战斗大厅点击“挑战数字领主 AI”，可选择昏晓或已有的双人对抗地图，以及先手或后手。对局沿用数字领主引擎的合法动作和胜负条件。AI 在浏览器 Worker 中推演行动、成长与对手的应对，兼顾据点、供电、收益和进攻机会。
+
+```powershell
+corepack pnpm ai:benchmark --pairs 2 --nodes 350 --simulations 16
+```
+
+评测在同一开局交换双方席位。昏晓使用历史启发式 PUCT 搜索作对手，十字路口和海峡使用独立的单步战术对手。输出包含逐局胜负、双方席位和 AI 决策耗时。达到动作预算的对局记为截断。`--map hunxiao` 可单独评测昏晓，`--time-ms 180` 可加入网页采用的单步时间预算。
 
 ## 房间、地图位与观战
 

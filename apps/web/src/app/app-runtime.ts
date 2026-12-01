@@ -1,10 +1,11 @@
 import { createDeferredSnapshotCache } from "../rooms/deferred-snapshot-cache";
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { Client, type Room } from "@colyseus/sdk";
 import {
   applyCommand,
   calculateReinforcementIncome,
+  createCommandFromIntent,
   DEFAULT_LOBBY_SETTINGS,
   getActionableUnitIds,
   getLegalActionDestinationIds,
@@ -32,12 +33,13 @@ import {
   coreMatchConditionCatalog,
   coreUnitCatalog,
   createMatchFromMapCode,
-  serializeMapCode
+  serializeMapCode,
+  type MapCatalogs
 } from "@numeral-lord/core-content";
 import HexBoard from "../components/HexBoard.vue";
 import type { MapSubmission, MapWorkshopEntry, TerrainModEntry, TerrainModSubmission } from "../workshop/types";
 import type { WorkshopPersonalMapsPayload, WorkshopTerrainModPreview } from "@numeral-lord/content-schema";
-import { addMapToLibrary, createPersonalMapSyncRequest, loadMapLibrary, reconcilePersonalMapLibrary, removeMapFromLibrary, saveMapToLibrary } from "../maps/map-library";
+import { addMapToLibrary, createPersonalMapSyncRequest, loadMapLibrary, reconcilePersonalMapLibrary, removeMapFromLibrary, saveMapToLibrary, type ConfiguredMap } from "../maps/map-library";
 import { normalizeImportedMapCode } from "../maps/legacy-map-code";
 import {
   registerServerTerrainModDefinition,
@@ -70,6 +72,7 @@ import {
   type MatchClockSnapshot
 } from "../rooms/match-clock";
 import { createMatchSounds } from "../rooms/match-sounds";
+import { aiChallengeMap, canPlayAgainstAi, type AiTurnRequest, type AiTurnResponse } from "../rooms/ai-match";
 
 export interface AppRuntime {
   readonly shell: Record<string, any>;
@@ -324,6 +327,19 @@ export function useAppRuntime(): AppRuntime {
   const router = useRouter();
   // 页面类别来自路由元信息，只供跨页连接副作用判断，不负责选择页面组件。
   const activeRouteSection = computed(() => route.meta.page ?? "home");
+  const isAiPage = computed(() => activeRouteSection.value === "ai");
+  const aiMatch = shallowRef<{ humanId: PlayerId; catalogs: MapCatalogs } | null>(null);
+  const aiSetupError = ref("");
+  const aiTurnFailed = ref(false);
+  const aiMaps = computed(() => [aiChallengeMap, ...configuredMaps.value.filter((map) => canPlayAgainstAi(map.definition))]);
+  const aiToMove = computed(() => {
+    const state = matchStore.game;
+    return isAiPage.value && aiMatch.value && state && state.turn.phase !== "finished"
+      && state.turn.currentPlayerId !== aiMatch.value.humanId ? state : null;
+  });
+  let aiWorker: Worker | undefined;
+  let aiTurnTimeout: ReturnType<typeof setTimeout> | undefined;
+  const aiLobbySettings = { ...DEFAULT_LOBBY_SETTINGS, turnTimeSeconds: 0, matchTimeMinutes: 0 };
   const relayStatus = ref(invitedRoomId ? "连接中…" : "未连接");
   const relayRoomId = ref("");
   const roomIdInput = ref("");
@@ -360,6 +376,7 @@ export function useAppRuntime(): AppRuntime {
   });
   const lobbyError = ref("");
   const activeMapCatalogs = computed(() => {
+    if (isAiPage.value && aiMatch.value) return aiMatch.value.catalogs;
     void loadedTerrainCatalogRevision.value;
     return resolveMapCatalogs(lobbyState.value.mapCode) ?? runtimeMapCatalogs;
   });
@@ -424,7 +441,7 @@ export function useAppRuntime(): AppRuntime {
   const teamColors = computed(() => new Map([...new Set(players.value.map((player) => player.teamId))]
     .sort((left, right) => left.localeCompare(right))
     .map((teamId, index) => [teamId, TEAM_COLORS[index % TEAM_COLORS.length]!] as const)));
-  const viewerTeamId = computed(() => players.value.find((player) => player.id === relayPlayerId.value)?.teamId ?? currentPlayer.value?.teamId ?? null);
+  const viewerTeamId = computed(() => players.value.find((player) => player.id === (aiMatch.value?.humanId ?? relayPlayerId.value))?.teamId ?? currentPlayer.value?.teamId ?? null);
   const hoveredTeamColor = computed(() => hoveredTeamId.value ? teamColors.value.get(hoveredTeamId.value) : undefined);
   const currentPlayer = computed(() => game.value.players[game.value.turn.currentPlayerId]);
   const disconnectedPlayerIds = computed(() => getDisconnectedPlayerIds(players.value, lobbyState.value.members));
@@ -444,7 +461,7 @@ export function useAppRuntime(): AppRuntime {
     totals[unit.ownerId] = (totals[unit.ownerId] ?? 0) + unit.strength;
     return totals;
   }, {}));
-  const privateReservePlayerId = computed(() => relayRoom ? relayPlayerId.value : currentPlayer.value?.id ?? null);
+  const privateReservePlayerId = computed(() => aiMatch.value?.humanId ?? (relayRoom ? relayPlayerId.value : currentPlayer.value?.id ?? null));
   const isMatchFinished = computed(() => game.value.turn.phase === "finished");
   const privateReservePlayer = computed(() => {
     const id = privateReservePlayerId.value;
@@ -509,13 +526,13 @@ export function useAppRuntime(): AppRuntime {
   const showHome = computed(() => activeRouteSection.value === "home" && !relayRoom);
   const showMaps = computed(() => activeRouteSection.value === "maps" && !relayRoom);
   const showWorkshop = computed(() => activeRouteSection.value === "workshop");
-  const showLobby = computed(() => relayStatus.value === "已连接" && lobbyState.value.phase === "lobby");
+  const showLobby = computed(() => !isAiPage.value && relayStatus.value === "已连接" && lobbyState.value.phase === "lobby");
   const showRoomEntry = computed(() => activeRouteSection.value === "rooms"
     && (relayStatus.value === "未连接" || relayStatus.value === "连接失败" || relayStatus.value === "连接已断开"));
   watch(
     () => [activeRouteSection.value, subscribedTerrainModIds.value.join("\u0000"), getMapRequiredTerrainModIds().join("\u0000")] as const,
     ([currentPage]) => {
-      if (currentPage === "rooms" && !invitedRoomId) connectWorkshopForLobbyModUpdates(true);
+      if ((currentPage === "rooms" && !invitedRoomId) || currentPage === "ai") void connectWorkshopForLobbyModUpdates(true);
     }
   );
   watch(
@@ -536,16 +553,19 @@ export function useAppRuntime(): AppRuntime {
     { immediate: true }
   );
   const hasLiveSnapshot = ref(false);
-  const showGame = computed(() => relayStatus.value === "已连接" && lobbyState.value.phase === "playing" && hasLiveSnapshot.value);
-  const showGameLoading = computed(() => relayStatus.value === "已连接" && lobbyState.value.phase === "playing" && !hasLiveSnapshot.value);
+  const showGame = computed(() => isAiPage.value ? aiMatch.value !== null
+    : relayStatus.value === "已连接" && lobbyState.value.phase === "playing" && hasLiveSnapshot.value);
+  const showGameLoading = computed(() => !isAiPage.value && relayStatus.value === "已连接" && lobbyState.value.phase === "playing" && !hasLiveSnapshot.value);
   const missingLoadedModIds = computed(() => lobbyState.value.requiredTerrainModIds.filter(
     (id) => !resolveMapCatalogs(lobbyState.value.mapCode)?.mods?.[id]
   ));
-  const isSpectator = computed(() => lobbyState.value.phase === "playing" && relayPlayerId.value === null);
+  const isSpectator = computed(() => !isAiPage.value && lobbyState.value.phase === "playing" && relayPlayerId.value === null);
   const isReadOnlyPeer = computed(() => relayRole.value?.canControl === false && relayRole.value.participating);
-  const canActCurrentPlayer = computed(() => !relayRoom || (lobbyState.value.phase === "playing"
-    && relayPlayerId.value === currentPlayer.value?.id) && !isRepairing.value);
-  const clockTimes = computed(() => remainingClockTimes(matchClock.value, game.value.turn.phase, lobbyState.value.settings, clockNow.value));
+  const canActCurrentPlayer = computed(() => aiMatch.value
+    ? aiMatch.value.humanId === currentPlayer.value?.id
+    : !relayRoom || (lobbyState.value.phase === "playing" && relayPlayerId.value === currentPlayer.value?.id) && !isRepairing.value);
+  const matchClockSettings = computed(() => aiMatch.value ? aiLobbySettings : lobbyState.value.settings);
+  const clockTimes = computed(() => remainingClockTimes(matchClock.value, game.value.turn.phase, matchClockSettings.value, clockNow.value));
   const stepClockLabel = computed(() => isMatchFinished.value ? "已停止" : formatClock(clockTimes.value.stepSeconds));
   const matchClockLabel = computed(() => isMatchFinished.value ? "已停止" : formatClock(clockTimes.value.matchSeconds));
   const overtimeClockLabel = computed(() => clockTimes.value.overtimeSeconds === null ? null : formatClock(clockTimes.value.overtimeSeconds));
@@ -564,6 +584,103 @@ export function useAppRuntime(): AppRuntime {
   const notationTuples = computed(() => notation.value.map((entry) => entry.tuple));
   const notationText = computed(() => JSON.stringify(notationTuples.value));
   const latestContinuation = computed(() => [...notation.value].reverse().find((entry) => entry.continuation)?.continuation);
+
+  watch(aiToMove, (state) => {
+    if (state) requestAiTurn();
+  });
+  watch(isAiPage, (active) => {
+    if (!active) {
+      exitAiMatch();
+      aiSetupError.value = "";
+    }
+  });
+
+  function openAiSetup(): void {
+    void router.push({ path: "/ai", query: withoutRoomInvite(route.query) });
+  }
+
+  function startAiMatch(map: ConfiguredMap, seat: 1 | 2): void {
+    aiSetupError.value = "";
+    if (!isAiPage.value || relayRoom || !canPlayAgainstAi(map.definition)) return;
+    try {
+      const catalogs = resolveMapCatalogs(map.code);
+      if (!catalogs?.terrains) throw new Error("无法读取地图地形。");
+      const missing = map.definition.requiredTerrainModIds.filter((id) => !catalogs.mods?.[id]);
+      if (missing.length) {
+        void connectWorkshopForLobbyModUpdates(true);
+        throw new Error(`等待工坊加载地块后可开局：${missing.join("、")}`);
+      }
+      const humanId = `player-${seat}` as PlayerId;
+      const next = createMatchFromMapCode(map.code, {
+        ...catalogs,
+        playerDisplayNames: {
+          [humanId]: playerName.value.trim() || "玩家",
+          [`player-${seat === 1 ? 2 : 1}`]: "数字领主 AI"
+        },
+        friendlyFire: false
+      });
+      if (next.turn.phase === "finished") throw new Error("这张地图会在开局时直接判定胜负，请换一张地图。");
+      commandTimeline.reset(null);
+      isRepairing.value = false;
+      clearSelectionSilently();
+      notation.value = [];
+      matchClock.value = startMatchClocks(next, aiLobbySettings, Date.now());
+      matchStore.setGame(next);
+      aiMatch.value = { humanId, catalogs };
+    } catch (error) {
+      aiSetupError.value = error instanceof Error ? error.message : "地图无法开局，请选择其他地图。";
+    }
+  }
+
+  function stopAiWorker(): void {
+    clearTimeout(aiTurnTimeout);
+    aiTurnTimeout = undefined;
+    aiWorker?.terminate();
+    aiWorker = undefined;
+  }
+
+  function exitAiMatch(): void {
+    if (!aiMatch.value) return;
+    stopAiWorker();
+    aiMatch.value = null;
+    aiTurnFailed.value = false;
+    commandTimeline.reset(null);
+    matchClock.value = null;
+    notationDialogOpen.value = false;
+    clearReinforcementHold();
+    clearSelectionSilently();
+    clearPlayerCardHover();
+  }
+
+  function requestAiTurn(): void {
+    const state = aiToMove.value;
+    const terrains = aiMatch.value?.catalogs.terrains;
+    if (!state || !terrains || aiTurnTimeout !== undefined) return;
+    aiTurnFailed.value = false;
+    const fail = () => {
+      if (aiToMove.value !== state) return;
+      stopAiWorker();
+      aiTurnFailed.value = true;
+    };
+    try {
+      const worker = aiWorker ??= new Worker(new URL("../rooms/ai-turn.worker.ts", import.meta.url), { type: "module" });
+      worker.onerror = fail;
+      worker.onmessageerror = fail;
+      worker.onmessage = ({ data }: MessageEvent<AiTurnResponse>) => {
+        if (aiWorker !== worker || aiToMove.value !== state) return;
+        clearTimeout(aiTurnTimeout);
+        aiTurnTimeout = undefined;
+        if (!("intent" in data)) { fail(); return; }
+        const result = executeLocalCommand(createCommandFromIntent(state, data.intent, createCommandId()), true);
+        if (!result.accepted) fail();
+      };
+      const request: AiTurnRequest = { state, terrains };
+      aiTurnTimeout = setTimeout(fail, 8_000);
+      worker.postMessage(request);
+    } catch {
+      fail();
+    }
+  }
   function resolveRelayEndpoint(): string {
     // A query override keeps the static preview deployable without bundling a
     // secret or rebuilding the client for each server address: `?relay=ws...`.
@@ -663,12 +780,14 @@ export function useAppRuntime(): AppRuntime {
     const stateCommitMs = performance.now() - stateCommitStartedAt;
     const bookkeepingStartedAt = performance.now();
     commandTimeline.commit(envelope);
+    const fromAi = aiMatch.value !== null && command.actorId !== aiMatch.value.humanId;
     if (command.type === "move-unit" || command.type === "attack-unit") {
       const sourceCellId = before.units[command.unitId]?.cellId;
       const sourceCell = sourceCellId ? before.cells[sourceCellId] : undefined;
       const targetCellId = command.type === "move-unit" ? command.destinationId : command.targetId;
-      if (sourceCell) recordAction(sourceCellId!, targetCellId, result.outcome?.continuation?.cellId, selectedByUser.value);
-      continueActionAt(result.outcome?.continuation?.unitId ?? null);
+      if (sourceCell) recordAction(sourceCellId!, targetCellId, result.outcome?.continuation?.cellId, fromAi || selectedByUser.value);
+      if (fromAi) clearSelectionSilently();
+      else continueActionAt(result.outcome?.continuation?.unitId ?? null);
     } else if (command.type === "reinforce-unit") {
       const reinforcedCellId = before.units[command.unitId]?.cellId;
       if (reinforcedCellId) recordReinforcement(reinforcedCellId, 1);
@@ -724,6 +843,7 @@ export function useAppRuntime(): AppRuntime {
   }
 
   function canCurrentClientAct(): boolean {
+    if (aiMatch.value) return canActCurrentPlayer.value && !isMatchFinished.value;
     if (isRepairing.value) {
       notice.value = "正在校正对局状态，请稍候。";
       return false;
@@ -1413,7 +1533,7 @@ export function useAppRuntime(): AppRuntime {
   }
 
   async function connectWorkshopForLobbyModUpdates(refreshCatalog = false): Promise<void> {
-    if (activeRouteSection.value !== "rooms") return;
+    if (activeRouteSection.value !== "rooms" && !isAiPage.value) return;
     const client = ensureWorkshopClient();
     const name = playerName.value.trim().slice(0, 24) || randomPlayerName();
     setPlayerNameAndPersonalMaps(name);
@@ -1633,6 +1753,7 @@ export function useAppRuntime(): AppRuntime {
   }
 
   async function leaveRoom(): Promise<void> {
+    exitAiMatch();
     leaveDialogOpen.value = false;
     connectionAttempt += 1;
     cancelReconnect();
@@ -2081,6 +2202,10 @@ export function useAppRuntime(): AppRuntime {
   }
 
   function resetMatch(): void {
+    if (aiMatch.value) {
+      exitAiMatch();
+      return;
+    }
     if (relayRoom) {
       if (!requestReturnToLobby(relayRoom, relayIsHost.value)) {
         notice.value = "只有房主可以结束联网对局。";
@@ -2180,10 +2305,10 @@ export function useAppRuntime(): AppRuntime {
     const before = game.value;
     const now = Date.now();
     matchClock.value = advanceMatchClocks(
-      matchClock.value ?? startMatchClocks(before, lobbyState.value.settings, now),
+      matchClock.value ?? startMatchClocks(before, matchClockSettings.value, now),
       before,
       result.state,
-      lobbyState.value.settings,
+      matchClockSettings.value,
       now
     );
     matchStore.setGame(result.state);
@@ -2262,7 +2387,7 @@ export function useAppRuntime(): AppRuntime {
   }
 
   onMounted(() => {
-    if (showMaps.value || showWorkshop.value || activeRouteSection.value === "rooms") {
+    if (showMaps.value || showWorkshop.value || activeRouteSection.value === "rooms" || isAiPage.value) {
       const name = playerName.value.trim().slice(0, 24) || randomPlayerName();
       setPlayerNameAndPersonalMaps(name);
       if (showMaps.value || showWorkshop.value) void ensureWorkshopClient().connect({ name });
@@ -2277,12 +2402,13 @@ export function useAppRuntime(): AppRuntime {
     window.addEventListener("error", logBrowserError);
     window.addEventListener("unhandledrejection", logUnhandledRejection);
     clockTimer = setInterval(tickClocks, 250);
-    if (invitedRoomId) {
+    if (invitedRoomId && !isAiPage.value) {
       roomIdInput.value = invitedRoomId;
       void connectRelay("join", invitedRoomId);
     }
   });
   onBeforeUnmount(() => {
+    stopAiWorker();
     clearReinforcementHold();
     cancelReconnect();
     hostSnapshotCache.cancel();
@@ -2303,6 +2429,7 @@ export function useAppRuntime(): AppRuntime {
     return {
       shell: {
         showHome, showMaps, showWorkshop, showRoomEntry, showLobby, showGame, showGameLoading,
+        isAiPage,
         hoveredTeamColor, currentPlayer, teamColors, relayStatus, relayRoomId, relayIsHost, isSpectator, battleLobbyStatus,
         relayPlayerId, stepClockLabel, matchClockLabel, stepClockUrgent, overtimeClockLabel, overtimeClockUrgent,
         configuredMaps, workshopStatus, publicBattleRooms,
@@ -2331,6 +2458,7 @@ export function useAppRuntime(): AppRuntime {
         downloadTerrainAsset(url: string) { return ensureWorkshopClient().downloadTerrainAsset(url); }
       },
       rooms: {
+        isAiPage, aiMaps, aiSetupError, aiTurnFailed, openAiSetup, startAiMatch, requestAiTurn,
         showRoomEntry, battleLobbyStatus, publicBattleRooms, sortedPublicBattleRooms, refreshBattleLobby,
         battleLobbyError, relayStatus, battleLobbyWorking, joinPublicBattleRoom, quickMatch, createRoom,
         roomIdInput, joinRoom, playerName, configuredMaps, notice, showLobby, lobbyState, relayRoomId,

@@ -10,7 +10,9 @@ const args = process.argv.slice(2);
 const config = fileURLToPath(new URL("./tsconfig.json", import.meta.url));
 const targetArgs = args[0] === "--test"
   ? ["--test", ...readdirSync(here).filter((name) => name.endsWith(".test.ts")).map((name) => here + name)]
-  : [fileURLToPath(new URL("./cli.ts", import.meta.url)), ...args];
+  : args[0] === "--benchmark"
+    ? [fileURLToPath(new URL("./competitive-benchmark.ts", import.meta.url)), ...args.slice(1)]
+    : [fileURLToPath(new URL("./cli.ts", import.meta.url)), ...args];
 const child = spawn(process.execPath, [cli, "--tsconfig", config, ...targetArgs], {
   stdio: "inherit",
   env: { ...process.env, TSX_TSCONFIG_PATH: config }

@@ -3,7 +3,7 @@ import App from "../App.vue";
 
 declare module "vue-router" {
   interface RouteMeta {
-    page?: "home" | "maps" | "workshop" | "rooms";
+    page?: "home" | "maps" | "workshop" | "rooms" | "ai";
   }
 }
 
@@ -17,6 +17,7 @@ export const router = createRouter({
       children: [
         { path: "", name: "home", component: () => import("../routes/HomeRoute.vue"), meta: { page: "home" } },
         { path: "rooms", name: "rooms", component: () => import("../routes/RoomsRoute.vue"), meta: { page: "rooms" } },
+        { path: "ai", name: "ai", component: () => import("../routes/RoomsRoute.vue"), meta: { page: "ai" } },
         { path: "maps", name: "maps", component: () => import("../routes/MapsRoute.vue"), meta: { page: "maps" } },
         { path: "maps/edit/:mapId", name: "map-editor", component: () => import("../routes/MapsRoute.vue"), meta: { page: "maps" } },
         { path: "workshop", name: "workshop", component: () => import("../routes/WorkshopRoute.vue"), meta: { page: "workshop" } }

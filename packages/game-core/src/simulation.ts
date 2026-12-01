@@ -61,11 +61,11 @@ export function applyIntent(
   units: UnitCatalog,
   matchConditions: MatchConditionCatalog = {}
 ): CommandResult {
-  const command = toCommand(state, intent, commandId);
+  const command = createCommandFromIntent(state, intent, commandId);
   return applyCommand(state, command, terrains, units, matchConditions);
 }
 
-function toCommand(state: GameState, intent: GameIntent, commandId: string): GameCommand {
+export function createCommandFromIntent(state: GameState, intent: GameIntent, commandId: string): GameCommand {
   const base = {
     commandId,
     actorId: state.turn.currentPlayerId,

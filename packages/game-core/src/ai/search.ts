@@ -5,7 +5,7 @@ import {
 import { canCounterattack, getPoweredUnitIds } from "../engine.js";
 import { getHexNeighbours, toCellId } from "../hex.js";
 import { applyIntent, getLegalIntents, type GameIntent } from "../simulation.js";
-import type { GameState, PlayerId, TeamId } from "../state.js";
+import type { CellId, GameState, PlayerId, TeamId } from "../state.js";
 import { createAiEvaluator } from "./evaluation.js";
 
 export interface AiSearchOptions {
@@ -20,6 +20,7 @@ interface Search {
   readonly units: UnitCatalog;
   readonly conditions: MatchConditionCatalog;
   readonly evaluate: ReturnType<typeof createAiEvaluator>;
+  readonly neighbors: Map<CellId, readonly CellId[]>;
   readonly deadline: number;
   readonly nodeLimit: number;
   nodes: number;
@@ -69,13 +70,14 @@ export function chooseAiIntent(
     units,
     conditions: matchConditions,
     evaluate: createAiEvaluator(state, terrains, units),
+    neighbors: new Map(),
     deadline: started + timeLimit,
     nodeLimit: Math.max(1, Math.floor(nonnegative(options.maxNodes, 480))),
     nodes: 0
   };
-  const rootLimit = Math.ceil(search.nodeLimit * 0.45);
-  const ownLimit = Math.ceil(search.nodeLimit * 0.66);
-  const ownDeadline = started + timeLimit * 0.66;
+  const rootLimit = Math.ceil(search.nodeLimit * 0.36);
+  const ownLimit = Math.ceil(search.nodeLimit * 0.52);
+  const ownDeadline = started + timeLimit * 0.52;
   const bestByFirst = new Map<GameIntent, Line>();
   for (const intent of orderIntents(search, state, legal)) {
     if (search.nodes > 0 && !hasTime(search, rootLimit, ownDeadline)) break;
@@ -134,10 +136,10 @@ export function chooseAiIntent(
   }
 
   let selected = selectAfterReplies(replies) ?? best.first;
-  for (let depth = 1; depth <= 5 && hasTime(search, search.nodeLimit); depth += 1) {
+  for (let depth = 1; depth <= 7 && hasTime(search, search.nodeLimit); depth += 1) {
     const active = replies.filter((reply) => reply.frontier.length > 0);
     if (active.length === 0) break;
-    // Commit each reply depth only after the contenders share that horizon.
+    // Each probe gives all remaining plans an equally deep look at a reply.
     if (!expandReplies(search, active, current.teamId, depth)) {
       return selectAfterReplies(replies) ?? selected;
     }
@@ -188,10 +190,18 @@ function expansionIntents(search: Search, state: GameState, width: number): read
   return [...actions, state.turn.phase === "action" ? END_ACTION : END_REINFORCEMENT];
 }
 
+function neighborsOf(search: Search, state: GameState, id: CellId): readonly CellId[] {
+  const cached = search.neighbors.get(id);
+  if (cached) return cached;
+  const cell = state.cells[id];
+  const neighbors = cell ? getHexNeighbours(cell.coordinate, state.board).map(toCellId) : [];
+  search.neighbors.set(id, neighbors);
+  return neighbors;
+}
+
 function orderIntents(search: Search, state: GameState, legal: readonly GameIntent[]): GameIntent[] {
   const currentTeam = state.players[state.turn.currentPlayerId]?.teamId;
-  const powered = legal.some((intent) => intent.type === "attack-unit")
-    ? getPoweredUnitIds(state, search.terrains) : undefined;
+  const powered = state.turn.phase === "action" ? getPoweredUnitIds(state, search.terrains) : undefined;
   const isHostile = (owner: PlayerId) => {
     const player = state.players[owner];
     return player !== undefined && player.teamId !== currentTeam && player.seat > 0;
@@ -228,12 +238,28 @@ function orderIntents(search: Search, state: GameState, legal: readonly GameInte
       const cell = id ? state.cells[id] : undefined;
       if (cell && unit) {
         const terrain = search.terrains[cell.terrainId];
-        for (const coordinate of getHexNeighbours(cell.coordinate, state.board)) {
-          const neighbor = state.cells[toCellId(coordinate)];
+        let approach = 0;
+        let lockedOnArrival = false;
+        const definition = search.units[unit.definitionId];
+        const attack = definition && getUnitCapability(definition, "core/attack");
+        const decays = powered?.has(unit.id) && attack?.config?.movesIntoTarget !== false;
+        const forward = unit.strength - (decays ? 2 : 0);
+        for (const neighborId of neighborsOf(search, state, cell.id)) {
+          const neighbor = state.cells[neighborId];
           const occupant = neighbor?.unitId ? state.units[neighbor.unitId] : undefined;
-          if (occupant && isHostile(occupant.ownerId)) priority += 4;
+          if (!neighbor || !occupant || !isHostile(occupant.ownerId)) continue;
+          priority += 4;
+          const targetTerrain = search.terrains[neighbor.terrainId];
+          if (!targetTerrain) continue;
+          if (hasTerrainCapability(targetTerrain, "core/adjacent-hostile-exhaustion")) lockedOnArrival = true;
+          if (attack && forward >= occupant.strength) {
+            const source = hasTerrainCapability(targetTerrain, "core/power-source");
+            const connected = powered?.has(occupant.id) ?? false;
+            approach = Math.max(approach, (source ? 9 : connected ? 6 : 3) + Math.min(forward - occupant.strength, 5));
+          }
         }
         if (terrain && intent.type === "move-unit") {
+          if (!lockedOnArrival) priority += approach;
           if (hasTerrainCapability(terrain, "core/power-source")) priority += 10;
           const income = getMatchTerrainCapability(state, terrain, "core/income-source")?.config?.amount;
           if (typeof income === "number") priority += Math.min(income, 5);
@@ -290,20 +316,26 @@ function reachNextTurn(search: Search, start: GameState, position: GameState, te
     let handoff = advance(search, state, END_REINFORCEMENT);
     if (!handoff) return undefined;
     let bestScore = search.evaluate(handoff, team);
-    // Exercise one inexpensive reinforcement option before handing control to
-    // the opponent. This matters when a garrison can spend its remaining point
-    // to survive the first hostile attack.
-    for (const intent of expansionIntents(search, state, 5)) {
-      if (intent.type !== "reinforce-unit" || !hasTime(search, search.nodeLimit - 10)) continue;
-      const reinforced = advance(search, state, intent);
-      if (!reinforced) continue;
-      const committed = sameTurn(start, reinforced)
-        ? advance(search, reinforced, END_REINFORCEMENT) : reinforced;
-      if (!committed) continue;
-      const score = search.evaluate(committed, team);
-      if (score <= bestScore) continue;
-      handoff = committed;
-      bestScore = score;
+    // Include consecutive reinforcement when forecasting a defense. Keep
+    // most of the remaining nodes available for the actual hostile reply.
+    for (let allocation = 0; allocation < 2 && sameTurn(start, state); allocation += 1) {
+      let nextAllocation: GameState | undefined;
+      for (const intent of expansionIntents(search, state, 4)) {
+        if (!hasTime(search, search.nodeLimit - 48)) break;
+        if (intent.type !== "reinforce-unit") continue;
+        const reinforced = advance(search, state, intent);
+        if (!reinforced) continue;
+        const committed = sameTurn(start, reinforced)
+          ? advance(search, reinforced, END_REINFORCEMENT) : reinforced;
+        if (!committed) continue;
+        const score = search.evaluate(committed, team);
+        if (score <= bestScore) continue;
+        handoff = committed;
+        bestScore = score;
+        nextAllocation = reinforced;
+      }
+      if (!nextAllocation) break;
+      state = nextAllocation;
     }
     return handoff;
   }
@@ -324,7 +356,7 @@ function selectAfterReplies(replies: Reply[]): GameIntent | undefined {
 }
 
 function expandReplies(search: Search, replies: Reply[], ownTeam: TeamId, depth: number): boolean {
-  const branchSize = depth === 1 ? 16 : 8;
+  const branchSize = depth === 1 ? 14 : 7;
   const completed = new Map<Reply, number>();
   for (const reply of replies) {
     const lines: Line[] = [];
@@ -348,7 +380,7 @@ function expandReplies(search: Search, replies: Reply[], ownTeam: TeamId, depth:
       }
       if (reply.forcedDamage !== undefined) break;
     }
-    reply.frontier = reply.forcedDamage === undefined ? bestLines(lines, 3).map((line) => line.state) : [];
+    reply.frontier = reply.forcedDamage === undefined ? bestLines(lines, 2).map((line) => line.state) : [];
     completed.set(reply, damage);
   }
   for (const [reply, damage] of completed) reply.damage = damage;

@@ -7,6 +7,7 @@ import { toCellId } from "../hex.js";
 import { applyIntent, getLegalIntents, type GameIntent } from "../simulation.js";
 import type { GameState } from "../state.js";
 import { chooseAiIntent, type AiSearchOptions } from "./search.js";
+import { createAiEvaluator } from "./evaluation.js";
 
 function fixture(rows: string[], soldiers: MapDefinition["soldiers"]): GameState {
   return createMatchFromMapDefinition({
@@ -80,5 +81,31 @@ describe("competitive AI search", () => {
     const intent = choose(state, { maxNodes: 1, maxTimeMs: 0 });
     expect(getLegalIntents(state, coreTerrainCatalog, coreUnitCatalog)).toContainEqual(intent);
     expect(choose(step(state, choose(state)!))).toBeUndefined();
+  });
+
+  it("values defending a supply connection that an enemy can reach and attack this turn", () => {
+    const initial = fixture([".......", ".S.....", "......S", "......."], [
+      [8, 1, 1], [9, 1, 1], [10, 1, 1], [11, 1, 1], [20, 2, 1], [24, 2, 3]
+    ]);
+    const team = initial.players[initial.turn.currentPlayerId]!.teamId;
+    const reinforce = (cellId: ReturnType<typeof toCellId>) => {
+      const intent: GameIntent = { type: "reinforce-unit", unitId: initial.cells[cellId]!.unitId! };
+      const growth = step(initial, { type: "end-action-phase" });
+      return step(step(step(growth, intent), intent), { type: "end-reinforcement-phase" });
+    };
+    const connection = toCellId({ column: 2, row: 1 });
+    const home = toCellId({ column: 1, row: 1 });
+    const exposed = reinforce(home);
+    const defended = reinforce(connection);
+    const enemyCanCapture = getLegalIntents(exposed, coreTerrainCatalog, coreUnitCatalog).some((move) => {
+      if (move.type !== "move-unit") return false;
+      const approached = step(exposed, move);
+      return getLegalIntents(approached, coreTerrainCatalog, coreUnitCatalog).some((attack) =>
+        attack.type === "attack-unit" && attack.targetId === connection
+          && step(approached, attack).cells[connection]?.unitId !== initial.cells[connection]!.unitId);
+    });
+    expect(enemyCanCapture).toBe(true);
+    const evaluate = createAiEvaluator(initial, coreTerrainCatalog, coreUnitCatalog);
+    expect(evaluate(defended, team)).toBeGreaterThan(evaluate(exposed, team));
   });
 });

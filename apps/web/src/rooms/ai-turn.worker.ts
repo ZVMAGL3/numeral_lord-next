@@ -6,7 +6,7 @@ self.onmessage = ({ data }: MessageEvent<AiTurnRequest>) => {
   let response: AiTurnResponse = { error: true };
   try {
     const { state, terrains } = data;
-    const intent = chooseAiIntent(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, { maxTimeMs: 180 });
+    const intent = chooseAiIntent(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, { maxNodes: 800, maxTimeMs: 320 });
     if (intent) response = { intent };
   } catch (error) {
     console.error("AI search failed", error);

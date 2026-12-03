@@ -2306,12 +2306,12 @@ export function useAppRuntime(): AppRuntime {
     }, 320);
   }
 
-  function onCellPressEnd(cellId: CellId): void {
+  function onCellPressEnd(cellId: CellId, cancelled: boolean): void {
     const hold = reinforcementHold;
     if (!hold || hold.cellId !== cellId) return;
     const wasLongPress = hold.isLongPress;
     clearReinforcementHold();
-    if (!wasLongPress) allocatePointsAt(cellId, 1);
+    if (!cancelled && !wasLongPress) allocatePointsAt(cellId, 1);
   }
 
   function isReinforcementTarget(cellId: CellId): boolean {

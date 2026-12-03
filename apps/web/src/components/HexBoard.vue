@@ -2,7 +2,7 @@
 import { Application, Assets, BitmapFont, BitmapText, Container, Graphics, Rectangle, Sprite, Texture, type FederatedPointerEvent } from "pixi.js";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { CellId, GameState, PlayerId, TerrainCatalog, TerrainVisualSpec, UnitId } from "@numeral-lord/game-core";
-import { getBoardWheelZoomFactor, MAX_BOARD_ZOOM, MIN_BOARD_ZOOM, zoomBoardCameraAtPoint } from "../board/board-camera.js";
+import { getBoardDragThreshold, getBoardWheelZoomFactor, hasBoardDragDistance, MAX_BOARD_ZOOM, MIN_BOARD_ZOOM, zoomBoardCameraAtPoint, type BoardPoint } from "../board/board-camera.js";
 import { findBoardCellAtPoint, type BoardHitTestGeometry } from "../board/board-hit-test.js";
 import { getMovementHintCellIds } from "../board/board-interaction.js";
 import { boardLayoutChanged, GAME_BOARD_HEX_RADIUS, getBoardHexRadius, type BoardLayoutSnapshot } from "../board/board-layout.js";
@@ -63,7 +63,7 @@ const emit = defineEmits<{
   }];
   interactionDrawMeasured: [measurement: { sequence: number; durationMs: number }];
   cellPressStart: [cellId: CellId];
-  cellPressEnd: [cellId: CellId];
+  cellPressEnd: [cellId: CellId, cancelled: boolean];
   cellPointerEnter: [cellId: CellId];
   cellPointerLeave: [];
 }>();
@@ -116,14 +116,20 @@ let lastDrawnBoard: GameState["board"] | undefined;
 let lastDrawnPoweredUnitIds: readonly UnitId[] | undefined;
 let lastEditorPointerCellId: CellId | undefined;
 const emptyCellIds: readonly CellId[] = [];
-const pointers = new Map<number, { x: number; y: number }>();
-const pressedCellIds = new Map<number, CellId>();
+interface BoardPress {
+  readonly start: BoardPoint;
+  readonly panAtStart: BoardPoint;
+  readonly cellId: CellId | undefined;
+  readonly hitTestMs: number;
+  readonly dragThreshold: number;
+  point: BoardPoint;
+  mode: "tap" | "pan" | "pinch";
+}
+const pointers = new Map<number, BoardPress>();
 let cameraZoom = 1;
 let cameraPan = { x: 0, y: 0 };
 let previewRenderFrame: number | undefined;
-let dragOrigin: { x: number; y: number; panX: number; panY: number } | undefined;
 let pinchOrigin: { distance: number; zoom: number; x: number; y: number; panX: number; panY: number } | undefined;
-let cameraMovedAt = 0;
 const cellLayouts = new Map<CellId, { x: number; y: number; radius: number }>();
 let cellHitTestGeometry: BoardHitTestGeometry | undefined;
 const powered = computed(() => new Set(props.poweredUnitIds));
@@ -176,18 +182,21 @@ let loadedTerrainTextureRevision = 0;
 
 function zoomIn(): void {
   if (!app || props.preview || props.editable) return;
+  cancelBoardGestures();
   cameraZoom = Math.min(MAX_BOARD_ZOOM, cameraZoom * 1.2);
   applyCamera();
 }
 
 function zoomOut(): void {
   if (!app || props.preview || props.editable) return;
+  cancelBoardGestures();
   cameraZoom = Math.max(MIN_BOARD_ZOOM, cameraZoom / 1.2);
   applyCamera();
 }
 
 function resetZoom(): void {
   if (!app || props.preview || props.editable) return;
+  cancelBoardGestures();
   cameraZoom = 1;
   cameraPan = { x: 0, y: 0 };
   applyCamera();
@@ -272,24 +281,21 @@ onMounted(async () => {
     unitHoverLayer, actionPulseLayer);
   instance.stage.addChild(cameraLayer);
   if (props.preview && props.editable) {
-    instance.stage.on("pointertap", onBoardBackgroundTap);
+    instance.stage.on("pointertap", onEditorBoardTap);
     instance.stage.on("pointerdown", onEditorBoardCellPressStart);
     instance.stage.on("pointermove", onEditorBoardPointerMove);
     instance.stage.on("pointerup", onEditorBoardPointerUp);
     instance.stage.on("pointerupoutside", onEditorBoardPointerUp);
     instance.stage.on("pointercancel", onEditorBoardPointerUp);
   } else if (!props.preview) {
-    instance.stage.on("pointertap", onBoardBackgroundTap);
     instance.stage.on("pointerdown", onCameraPointerDown);
-    instance.stage.on("pointerdown", onBoardCellPressStart);
     instance.stage.on("pointermove", onCameraPointerMove);
     instance.stage.on("pointerup", onCameraPointerUp);
-    instance.stage.on("pointerup", onBoardCellPressEnd);
-    instance.stage.on("pointerupoutside", onCameraPointerUp);
-    instance.stage.on("pointerupoutside", onBoardCellPressEnd);
-    instance.stage.on("pointercancel", onCameraPointerUp);
-    instance.stage.on("pointercancel", onBoardCellPressEnd);
+    instance.stage.on("pointerupoutside", onCameraPointerCancel);
     instance.stage.on("pointerout", onBoardPointerOut);
+    window.addEventListener("pointercancel", onCameraPointerCancel, true);
+    window.addEventListener("blur", cancelBoardGestures);
+    instance.canvas.addEventListener("touchcancel", cancelBoardGestures);
   }
   Object.assign(instance.canvas.style, { position: "absolute", inset: "0", zIndex: "0" });
   host.appendChild(instance.canvas);
@@ -345,24 +351,21 @@ onBeforeUnmount(() => {
   if (pulseTick) instance.ticker.remove(pulseTick);
   pulseTick = undefined;
   window.removeEventListener("keydown", onBoardZoomShortcut, true);
-  instance.stage.off("pointertap", onBoardBackgroundTap);
+  window.removeEventListener("pointercancel", onCameraPointerCancel, true);
+  window.removeEventListener("blur", cancelBoardGestures);
+  instance.canvas.removeEventListener("touchcancel", cancelBoardGestures);
+  instance.stage.off("pointertap", onEditorBoardTap);
   instance.stage.off("pointerdown", onCameraPointerDown);
-  instance.stage.off("pointerdown", onBoardCellPressStart);
   instance.stage.off("pointermove", onCameraPointerMove);
   instance.stage.off("pointerup", onCameraPointerUp);
-  instance.stage.off("pointerup", onBoardCellPressEnd);
-  instance.stage.off("pointerupoutside", onCameraPointerUp);
-  instance.stage.off("pointerupoutside", onBoardCellPressEnd);
-  instance.stage.off("pointercancel", onCameraPointerUp);
-  instance.stage.off("pointercancel", onBoardCellPressEnd);
+  instance.stage.off("pointerupoutside", onCameraPointerCancel);
   instance.stage.off("pointerout", onBoardPointerOut);
   instance.stage.off("pointerdown", onEditorBoardCellPressStart);
   instance.stage.off("pointermove", onEditorBoardPointerMove);
   instance.stage.off("pointerup", onEditorBoardPointerUp);
   instance.stage.off("pointerupoutside", onEditorBoardPointerUp);
   instance.stage.off("pointercancel", onEditorBoardPointerUp);
-  pointers.clear();
-  pressedCellIds.clear();
+  cancelBoardGestures();
   actionPulses.clear();
   renderedUnitCells.clear();
   renderedTerrainCells.clear();
@@ -893,18 +896,9 @@ function getCellIdAtPoint(event: { readonly global: Readonly<{ x: number; y: num
 }
 
 /** 直接把屏幕坐标换算为棋盘格，不让 Pixi 逐个测试所有六边形图形。 */
-function onBoardBackgroundTap(event: FederatedPointerEvent): void {
-  if (props.editable) {
-    const cellId = getCellIdAtPoint(event);
-    if (cellId) emit("cellClick", cellId);
-    else if (event.target === app?.stage) emit("backgroundClick");
-    return;
-  }
-  if (performance.now() - cameraMovedAt < 250) return;
-  const hitTestStartedAt = performance.now();
+function onEditorBoardTap(event: FederatedPointerEvent): void {
   const cellId = getCellIdAtPoint(event);
-  const hitTestMs = performance.now() - hitTestStartedAt;
-  if (cellId) emit("cellClick", cellId, hitTestMs);
+  if (cellId) emit("cellClick", cellId);
   else if (event.target === app?.stage) emit("backgroundClick");
 }
 
@@ -931,21 +925,6 @@ function onEditorBoardPointerUp(): void {
   lastEditorPointerCellId = undefined;
 }
 
-function onBoardCellPressStart(event: FederatedPointerEvent): void {
-  if (props.preview || props.editable) return;
-  const cellId = getCellIdAtPoint(event);
-  if (!cellId) return;
-  pressedCellIds.set(event.pointerId, cellId);
-  emit("cellPressStart", cellId);
-}
-
-function onBoardCellPressEnd(event: FederatedPointerEvent): void {
-  const cellId = pressedCellIds.get(event.pointerId);
-  if (!cellId) return;
-  pressedCellIds.delete(event.pointerId);
-  emit("cellPressEnd", cellId);
-}
-
 function onBoardWheel(event: WheelEvent): void {
   if (props.preview || props.editable) return;
   const host = canvasHost.value;
@@ -958,9 +937,9 @@ function onBoardWheel(event: WheelEvent): void {
     getBoardWheelZoomFactor(event.deltaY)
   );
   if (nextCamera.zoom === cameraZoom) return;
+  cancelBoardGestures();
   cameraZoom = nextCamera.zoom;
   cameraPan = { ...nextCamera.pan };
-  cameraMovedAt = performance.now();
   applyCamera(bounds.width, bounds.height);
 }
 
@@ -976,7 +955,7 @@ function onBoardZoomShortcut(event: KeyboardEvent): void {
     cameraPan = { x: 0, y: 0 };
   } else return;
   event.preventDefault();
-  cameraMovedAt = performance.now();
+  cancelBoardGestures();
   applyCamera();
 }
 
@@ -1072,70 +1051,118 @@ function updateUnitStrengthLabel(
   renderedUnitLabels.set(cell.id, { key, text });
 }
 
-function onCameraPointerDown(event: { pointerId: number; global: { x: number; y: number } }): void {
-  pointers.set(event.pointerId, { x: event.global.x, y: event.global.y });
-  if (pointers.size === 1) dragOrigin = { x: event.global.x, y: event.global.y, panX: cameraPan.x, panY: cameraPan.y };
-  else if (pointers.size === 2) {
-    const [a, b] = [...pointers.values()];
-    if (a && b) pinchOrigin = { distance: Math.hypot(a.x - b.x, a.y - b.y), zoom: cameraZoom,
-      x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, panX: cameraPan.x, panY: cameraPan.y };
-    dragOrigin = undefined;
+function onCameraPointerDown(event: FederatedPointerEvent): void {
+  if (event.button !== 0 || pointers.has(event.pointerId)) return;
+  const point = { x: event.global.x, y: event.global.y };
+  const hitTestStartedAt = performance.now();
+  const cellId = getCellIdAtPoint(event);
+  const hitTestMs = performance.now() - hitTestStartedAt;
+  const overAction = cellId !== undefined && (
+    Boolean(props.state.cells[cellId]?.unitId) || props.legalActionCellIds.includes(cellId)
+  );
+  pointers.set(event.pointerId, {
+    start: point, point, panAtStart: cameraPan, cellId, hitTestMs,
+    dragThreshold: getBoardDragThreshold(event.pointerType, overAction),
+    mode: pointers.size === 0 ? "tap" : "pinch"
+  });
+  if (pointers.size === 1) {
+    if (cellId) emit("cellPressStart", cellId);
+  } else if (pointers.size === 2) {
+    for (const pointer of pointers.values()) {
+      cancelBoardTap(pointer);
+      pointer.mode = "pinch";
+    }
+    rebasePinchOrigin();
   }
 }
 
-function onCameraPointerMove(event: { pointerId: number; pointerType?: string; global: { x: number; y: number } }): void {
-  if (!pointers.has(event.pointerId)) {
-    if (!props.preview && !props.editable && canvasHost.value) {
-      canvasHost.value.style.cursor = event.pointerType === "mouse" && getCellIdAtPoint(event) ? "pointer" : "grab";
-    }
+function onCameraPointerMove(event: FederatedPointerEvent): void {
+  const pointer = pointers.get(event.pointerId);
+  if (!pointer) {
+    if (pointers.size === 0) updateBoardCursor(event);
     return;
   }
-  pointers.set(event.pointerId, { x: event.global.x, y: event.global.y });
-  const values = [...pointers.values()];
-  if (values.length >= 2 && pinchOrigin) {
-    const a = values[0]!, b = values[1]!;
-    const distance = Math.hypot(a.x - b.x, a.y - b.y);
-    const centerX = (a.x + b.x) / 2, centerY = (a.y + b.y) / 2;
-    const bounds = canvasHost.value?.getBoundingClientRect();
-    const nextCamera = bounds && pinchOrigin.distance > 0
-      ? zoomBoardCameraAtPoint(
-        { zoom: pinchOrigin.zoom, pan: { x: pinchOrigin.panX, y: pinchOrigin.panY } },
-        { width: bounds.width, height: bounds.height },
-        { x: pinchOrigin.x, y: pinchOrigin.y },
-        distance / pinchOrigin.distance
-      )
-      : { zoom: cameraZoom, pan: cameraPan };
-    cameraZoom = nextCamera.zoom;
-    cameraPan = {
-      x: nextCamera.pan.x + centerX - pinchOrigin.x,
-      y: nextCamera.pan.y + centerY - pinchOrigin.y
-    };
-    cameraMovedAt = performance.now();
-    applyCamera();
-  } else if (values.length === 1 && dragOrigin) {
-    const pointer = values[0]!;
-    const dx = pointer.x - dragOrigin.x, dy = pointer.y - dragOrigin.y;
-    if (Math.abs(dx) + Math.abs(dy) > 4) {
-      cameraMovedAt = performance.now();
-      if (canvasHost.value) canvasHost.value.style.cursor = "grabbing";
-    }
-    cameraPan = { x: dragOrigin.panX + dx, y: dragOrigin.panY + dy };
-    applyCamera();
+  pointer.point = { x: event.global.x, y: event.global.y };
+  if (pointer.mode === "pinch") {
+    moveCameraPinch();
+    return;
   }
+  if (pointer.mode === "tap") {
+    if (!hasBoardDragDistance(pointer.start, pointer.point, pointer.dragThreshold)) return;
+    cancelBoardTap(pointer);
+    pointer.mode = "pan";
+    if (canvasHost.value) canvasHost.value.style.cursor = "grabbing";
+  }
+  cameraPan = {
+    x: pointer.panAtStart.x + pointer.point.x - pointer.start.x,
+    y: pointer.panAtStart.y + pointer.point.y - pointer.start.y
+  };
+  applyCamera();
 }
 
-function onCameraPointerUp(event: { pointerId: number; pointerType?: string; global?: { x: number; y: number } }): void {
-  pointers.delete(event.pointerId);
-  if (pointers.size < 2) pinchOrigin = undefined;
-  if (pointers.size === 1) {
-    const entry = [...pointers.entries()][0];
-    const point = entry?.[1];
-    if (point) dragOrigin = { x: point.x, y: point.y, panX: cameraPan.x, panY: cameraPan.y };
-  } else if (!pointers.size) {
-    dragOrigin = undefined;
-    if (!props.preview && !props.editable && canvasHost.value && event.global) {
-      canvasHost.value.style.cursor = event.pointerType === "mouse" && getCellIdAtPoint({ global: event.global }) ? "pointer" : "grab";
-    }
+function rebasePinchOrigin(): void {
+  const [first, second] = pointers.values();
+  const a = first?.point, b = second?.point;
+  pinchOrigin = a && b ? {
+    distance: Math.hypot(a.x - b.x, a.y - b.y), zoom: cameraZoom,
+    x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, panX: cameraPan.x, panY: cameraPan.y
+  } : undefined;
+}
+
+function moveCameraPinch(): void {
+  const origin = pinchOrigin;
+  const [first, second] = pointers.values();
+  const a = first?.point, b = second?.point;
+  const bounds = canvasHost.value?.getBoundingClientRect();
+  if (!origin || !a || !b || !bounds || origin.distance === 0) return;
+  const nextCamera = zoomBoardCameraAtPoint(
+    { zoom: origin.zoom, pan: { x: origin.panX, y: origin.panY } },
+    bounds, { x: origin.x, y: origin.y }, Math.hypot(a.x - b.x, a.y - b.y) / origin.distance
+  );
+  cameraZoom = nextCamera.zoom;
+  cameraPan = { x: nextCamera.pan.x + (a.x + b.x) / 2 - origin.x, y: nextCamera.pan.y + (a.y + b.y) / 2 - origin.y };
+  applyCamera(bounds.width, bounds.height);
+}
+
+function onCameraPointerUp(event: FederatedPointerEvent): void {
+  if (event.button !== 0) return;
+  finishBoardPress(event.pointerId, event.global);
+  if (pointers.size === 0) updateBoardCursor(event);
+}
+
+function onCameraPointerCancel(event: { pointerId: number }): void {
+  finishBoardPress(event.pointerId);
+  if (pointers.size === 0 && canvasHost.value) canvasHost.value.style.cursor = "grab";
+}
+
+function finishBoardPress(pointerId: number, releasePoint?: BoardPoint): void {
+  const pointer = pointers.get(pointerId);
+  if (!pointer) return;
+  pointers.delete(pointerId);
+  if (pointer.mode === "pinch") rebasePinchOrigin();
+  if (pointer.mode !== "tap") return;
+  const cancelled = !releasePoint || hasBoardDragDistance(pointer.start, releasePoint, pointer.dragThreshold);
+  if (pointer.cellId) emit("cellPressEnd", pointer.cellId, cancelled);
+  if (cancelled) return;
+  // Keep small slips on the tile originally pressed, even at low zoom or near an edge.
+  if (pointer.cellId) emit("cellClick", pointer.cellId, pointer.hitTestMs);
+  else emit("backgroundClick");
+}
+
+function cancelBoardTap(pointer: BoardPress): void {
+  if (pointer.mode === "tap" && pointer.cellId) emit("cellPressEnd", pointer.cellId, true);
+}
+
+function cancelBoardGestures(): void {
+  for (const pointer of pointers.values()) cancelBoardTap(pointer);
+  if (pointers.size > 0 && canvasHost.value) canvasHost.value.style.cursor = "grab";
+  pointers.clear();
+  pinchOrigin = undefined;
+}
+
+function updateBoardCursor(event: FederatedPointerEvent): void {
+  if (canvasHost.value) {
+    canvasHost.value.style.cursor = event.pointerType === "mouse" && getCellIdAtPoint(event) ? "pointer" : "grab";
   }
 }
 

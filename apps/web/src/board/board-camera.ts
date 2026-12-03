@@ -16,6 +16,18 @@ export interface BoardPoint {
 export const MIN_BOARD_ZOOM = 0.2;
 export const MAX_BOARD_ZOOM = 6;
 
+/** Use viewport pixels so the tap tolerance stays stable at any zoom. */
+export function getBoardDragThreshold(pointerType: string, overAction: boolean): number {
+  if (pointerType === "touch") return overAction ? 16 : 10;
+  return overAction ? 10 : 6;
+}
+
+export function hasBoardDragDistance(start: BoardPoint, point: BoardPoint, threshold: number): boolean {
+  const dx = point.x - start.x;
+  const dy = point.y - start.y;
+  return dx * dx + dy * dy >= threshold * threshold;
+}
+
 /** Keep the established per-wheel-event increment; only the available zoom range is changing. */
 export function getBoardWheelZoomFactor(deltaY: number): number {
   if (deltaY === 0) return 1;

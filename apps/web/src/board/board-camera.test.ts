@@ -1,5 +1,21 @@
 import { describe, expect, it } from "vitest";
-import { getBoardWheelZoomFactor, MAX_BOARD_ZOOM, MIN_BOARD_ZOOM, zoomBoardCameraAtPoint } from "./board-camera.js";
+import { getBoardDragThreshold, getBoardWheelZoomFactor, hasBoardDragDistance, MAX_BOARD_ZOOM, MIN_BOARD_ZOOM, zoomBoardCameraAtPoint } from "./board-camera.js";
+
+describe("board camera drag tolerance", () => {
+  const start = { x: 100, y: 100 };
+
+  it("keeps diagonal slips on a unit or legal target as taps", () => {
+    expect(hasBoardDragDistance(start, { x: 106, y: 106 }, getBoardDragThreshold("mouse", true))).toBe(false);
+    expect(hasBoardDragDistance(start, { x: 111, y: 111 }, getBoardDragThreshold("touch", true))).toBe(false);
+  });
+
+  it("lets deliberate drags start on any tile, with a shorter threshold away from actions", () => {
+    expect(hasBoardDragDistance(start, { x: 110, y: 100 }, getBoardDragThreshold("mouse", true))).toBe(true);
+    expect(hasBoardDragDistance(start, { x: 116, y: 100 }, getBoardDragThreshold("touch", true))).toBe(true);
+    expect(hasBoardDragDistance(start, { x: 106, y: 100 }, getBoardDragThreshold("mouse", false))).toBe(true);
+    expect(hasBoardDragDistance(start, { x: 110, y: 100 }, getBoardDragThreshold("touch", false))).toBe(true);
+  });
+});
 
 describe("board camera zoom", () => {
   it("uses a fine 5% wheel step", () => {

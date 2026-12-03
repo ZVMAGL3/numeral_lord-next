@@ -3,6 +3,7 @@ import { provide, proxyRefs } from "vue";
 import { useAppRuntime } from "./app/app-runtime";
 import { appRuntimeKey } from "./app/app-runtime-key";
 import FullscreenControl from "./components/FullscreenControl.vue";
+import MatchHistory from "./components/MatchHistory.vue";
 
 const runtime = useAppRuntime();
 provide(appRuntimeKey, runtime);
@@ -14,12 +15,14 @@ const {
   isSpectator, relayPlayerId, matchClockLabel, stepClockLabel, stepClockUrgent, overtimeClockLabel,
   overtimeClockUrgent, configuredMaps, battleLobbyStatus,
   workshopStatus, publicBattleRooms, lobbyState, privateReservePlayer, privateReserveIncome,
-  gameOptionsOpen, gameActionsOpen, game, requestHome, requestBattleHall, openNotationDialog, resetMatch, zoomBoard
+  gameOptionsOpen, gameActionsOpen, game, requestHome, requestBattleHall, openNotationDialog, resetMatch, zoomBoard,
+  openMatchHistory
 } = runtime.shell;
 const {
   leaveDialogOpen, leaveDestination, leaveRoom, notationDialogOpen, notationText, latestContinuation,
   notationCopyMessage, copyNotation, connectionLogDialogOpen, connectionLogText,
-  connectionLogCopyMessage, copyConnectionLog
+  connectionLogCopyMessage, copyConnectionLog,
+  matchHistoryOpen, matchHistoryRecords, matchHistoryStatus, matchHistoryWriteFailed, closeMatchHistory, loadMatchHistoryRecord
 } = runtime.dialogs;
 </script>
 
@@ -35,6 +38,7 @@ const {
           <div v-else class="game-options-status" :class="{ connected: relayStatus === '已连接' }"><span class="turn-dot" />PvP {{ relayStatus }}<small v-if="relayRoomId">房间 {{ relayRoomId }}<template v-if="relayIsHost"> · 房主</template><template v-else-if="isSpectator"> · 观战</template><template v-else-if="relayPlayerId"> · {{ relayPlayerId }}</template></small></div>
           <button v-if="!isAiPage" type="button" role="menuitem" @click="connectionLogCopyMessage = ''; connectionLogDialogOpen = true; gameOptionsOpen = false">连接日志</button>
           <button type="button" role="menuitem" @click="openNotationDialog(); gameOptionsOpen = false">查看 / 复制本地棋谱</button>
+          <button type="button" role="menuitem" @click="openMatchHistory(); gameOptionsOpen = false">历史对局</button>
           <button v-if="isAiPage || relayStatus !== '已连接' || relayIsHost" type="button" role="menuitem" @click="resetMatch(); gameOptionsOpen = false">{{ isAiPage ? '返回人机设置' : relayRoomId ? '返回准备房间' : '重置演示对局' }}</button>
           <button type="button" role="menuitem" class="game-menu-leave" @click="requestBattleHall(); gameOptionsOpen = false">返回战斗大厅</button>
         </div>
@@ -60,10 +64,15 @@ const {
         </div>
       </div>
       <div v-if="showRoomEntry" class="battle-hall-online" :class="{ disconnected: battleLobbyStatus === 'error' }"><span class="battle-online-dot" /><strong>{{ battleLobbyStatus === 'error' ? '离线' : '在线' }}</strong></div>
+      <button v-if="showRoomEntry" class="match-history-trigger battle-history-trigger" type="button" @click="openMatchHistory">历史对局</button>
       <div v-if="!showRoomEntry" class="topbar-meta">
-        <label v-if="showHome" class="topbar-home-name">
-          <span>玩家名字</span>
+        <div v-if="showHome" class="topbar-home-name">
+          <div class="topbar-player-label">
+            <label for="home-player-name">玩家名字</label>
+            <button class="match-history-trigger" type="button" @click="openMatchHistory">历史对局</button>
+          </div>
           <input
+            id="home-player-name"
             :value="home.playerName"
             type="text"
             maxlength="24"
@@ -73,7 +82,7 @@ const {
             @input="home.updatePlayerName(($event.target as HTMLInputElement).value)"
             @keydown.enter.prevent="home.startFromHome"
           />
-        </label>
+        </div>
         <div v-else-if="showMaps" class="turn-pill"><span class="turn-dot" />地图配置 · {{ configuredMaps.length }} 张可用</div>
         <div v-else-if="showWorkshop" class="turn-pill"><span class="turn-dot" />创意工坊 · {{ workshopStatus === 'connected' ? '已连接' : workshopStatus === 'connecting' ? '连接中' : '离线预览' }}</div>
         <div v-else-if="showRoomEntry" class="turn-pill"><span class="turn-dot" />战斗大厅 · {{ publicBattleRooms.length }} 个公开房间</div>
@@ -82,6 +91,7 @@ const {
         <div v-else-if="showGameLoading" class="turn-pill"><span class="turn-dot" />正在同步对局棋盘…</div>
         <div v-if="!isAiPage && !showHome && !showMaps && !showWorkshop && !showGame" class="network-pill" :class="{ connected: relayStatus === '已连接' }">PvP {{ relayStatus }}<span v-if="relayRoomId"> · 房间 {{ relayRoomId }}</span><span v-if="relayIsHost"> · 房主</span><span v-else-if="isSpectator"> · 观战</span><span v-else-if="relayPlayerId"> · {{ relayPlayerId }}</span></div>
         <button v-if="!isAiPage && !showHome && !showMaps && !showWorkshop && !showGame" class="connection-log-trigger" type="button" @click="connectionLogCopyMessage = ''; connectionLogDialogOpen = true">连接日志</button>
+        <button v-if="(isAiPage && !showGame) || showLobby" class="match-history-trigger" type="button" @click="openMatchHistory">历史对局</button>
         <div v-if="showGame" class="game-board-tools" @click.stop>
           <button class="game-zoom-button" type="button" aria-label="棋盘功能" title="棋盘功能" aria-haspopup="menu" :aria-expanded="gameActionsOpen" @click="gameActionsOpen = !gameActionsOpen; gameOptionsOpen = false"><span class="zoom-glyph" aria-hidden="true">＋</span></button>
           <div v-if="gameActionsOpen" class="game-options-menu game-board-menu" role="menu" aria-label="棋盘功能">
@@ -95,6 +105,8 @@ const {
     </header>
 
     <RouterView />
+    <MatchHistory :open="matchHistoryOpen" :records="matchHistoryRecords" :status="matchHistoryStatus"
+      :write-failed="matchHistoryWriteFailed" :load-record="loadMatchHistoryRecord" @close="closeMatchHistory" />
     <FullscreenControl />
     <footer v-if="!isAiPage">Numeral Lord · 多人战棋测试版</footer>
 

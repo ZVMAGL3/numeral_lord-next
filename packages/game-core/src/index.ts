@@ -4,6 +4,7 @@ export * from "./content.js";
 export * from "./engine.js";
 export * from "./hex.js";
 export * from "./lobby.js";
+export * from "./match-history.js";
 export * from "./mod-rules.js";
 export * from "./notation.js";
 export * from "./player-colors.js";

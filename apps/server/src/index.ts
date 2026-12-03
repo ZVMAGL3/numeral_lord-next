@@ -7,15 +7,21 @@ import {
 } from "@numeral-lord/game-core/node";
 import { coreTerrainCatalog, parseMapCode, serializeMapCode, validateModSettings } from "@numeral-lord/core-content";
 import type {
+  CellId,
+  GameCommand,
   GameIntent,
   GameState,
   LobbyMember,
   LobbyModSettings,
   LobbyRoomState,
   LobbySettings,
+  MatchHistoryChunk,
+  MatchHistoryCommand,
   MatchStartPayload,
   MatchConditionCatalog,
+  PlayerId,
   TerrainCatalog,
+  UnitId,
   UnitCatalog
 } from "@numeral-lord/game-core/node";
 import { CloseCode, Room, Server, WebSocketTransport, type Client } from "colyseus";
@@ -100,6 +106,7 @@ interface RoomCreateOptions {
 /** Relay metadata used by the browser to keep player ownership deterministic. */
 export class PvpRelayRoom extends Room {
   private static readonly ROOM_SYNC_COOLDOWN_MS = 750;
+  private static readonly MATCH_HISTORY_CHUNK_SIZE = 64;
 
   private hostAccountId: string | undefined;
   private authoritativeHostSessionId: string | undefined;
@@ -125,6 +132,9 @@ export class PvpRelayRoom extends Room {
   private latestHostSnapshot: CachedHostSnapshot | undefined;
   /** Re-sendable initial state seed if the first host disappears before its first snapshot. */
   private matchStartPayload: MatchStartPayload | undefined;
+  private readonly matchHistory: MatchHistoryCommand[] = [];
+  private matchHistoryRevision = 0;
+  private matchHistoryReplaceFrom: number | undefined;
 
   private get hostSessionId(): string | undefined {
     return this.hostAccountId ? this.members.get(this.hostAccountId)?.controllerSessionId ?? undefined : undefined;
@@ -211,6 +221,12 @@ export class PvpRelayRoom extends Room {
         hostSessionId: this.hostSessionId
       });
       this.broadcast("player-intent", { parentCommandId, command, playerId }, { except: client });
+    });
+    this.onMessage("match-history-append", (client, payload: unknown) => {
+      this.appendMatchHistory(client, payload);
+    });
+    this.onMessage("match-history-request", (client, payload: unknown) => {
+      this.sendMatchHistory(client, payload);
     });
     this.onMessage("host-snapshot", (client, payload: Record<string, unknown> = {}) => {
       if (this.phase !== "playing" || client.sessionId !== this.hostSessionId) return;
@@ -378,6 +394,80 @@ export class PvpRelayRoom extends Room {
         this.requestHostSnapshot(client.sessionId);
       }
     });
+  }
+
+  private appendMatchHistory(client: Client, input: unknown): void {
+    const match = this.matchStartPayload;
+    if (!match || this.phase !== "playing" || client.sessionId !== this.authoritativeHostSessionId
+      || client.sessionId !== this.hostSessionId
+      || !isRecord(input) || input.startedAtEpochMs !== match.startedAtEpochMs
+      || !isRecord(input.command)
+      || (input.parentCommandId !== null && (typeof input.parentCommandId !== "string" || input.parentCommandId.length > 128))) return;
+    const rawCommand = input.command;
+    const actorId = match.assignments.find(({ playerId }) => playerId === rawCommand.actorId)?.playerId;
+    if (!actorId) return;
+    const command = sanitizeRelayedCommand(rawCommand, actorId as PlayerId);
+    if (!command || command.expectedSequence < 1) return;
+
+    let index = this.matchHistoryIndex(command.expectedSequence);
+    if (this.matchHistory[index]?.commandId === command.commandId) return;
+    let replaceFrom = index < this.matchHistory.length ? command.expectedSequence : undefined;
+    const previous = this.matchHistory[index - 1];
+    if (previous && previous.expectedSequence === command.expectedSequence - 1
+      && previous.commandId !== input.parentCommandId) {
+      // A handed-off host can have a different predecessor. Its missing
+      // authoritative branch cannot be reconstructed from the old prefix.
+      index = 0;
+      replaceFrom = 1;
+    }
+    if (replaceFrom !== undefined) {
+      this.matchHistory.length = index;
+      this.matchHistoryRevision += 1;
+      this.matchHistoryReplaceFrom = Math.min(this.matchHistoryReplaceFrom ?? replaceFrom, replaceFrom);
+    }
+
+    const sourceCellId = typeof input.sourceCellId === "string" && input.sourceCellId.length <= 80
+      ? input.sourceCellId as CellId : undefined;
+    const accepted: MatchHistoryCommand = { ...command, ...(sourceCellId ? { sourceCellId } : {}) };
+    this.matchHistory.push(accepted);
+    const chunk: MatchHistoryChunk = {
+      startedAtEpochMs: match.startedAtEpochMs,
+      revision: this.matchHistoryRevision,
+      commands: [accepted],
+      ...(replaceFrom === undefined ? {} : { replaceFrom })
+    };
+    this.broadcast("match-history-chunk", chunk);
+  }
+
+  private sendMatchHistory(client: Client, input: unknown): void {
+    const match = this.matchStartPayload;
+    if (!match || this.phase !== "playing" || !this.connections.has(client.sessionId) || !isRecord(input)
+      || input.startedAtEpochMs !== match.startedAtEpochMs
+      || typeof input.fromSequence !== "number" || !Number.isSafeInteger(input.fromSequence) || input.fromSequence < 1) return;
+    const replaceFrom = (input.revision ?? 0) === this.matchHistoryRevision ? undefined : this.matchHistoryReplaceFrom;
+    const fromSequence = Math.min(input.fromSequence, replaceFrom ?? input.fromSequence);
+    const index = this.matchHistoryIndex(fromSequence);
+    const next = index + PvpRelayRoom.MATCH_HISTORY_CHUNK_SIZE;
+    const nextFrom = this.matchHistory[next]?.expectedSequence;
+    const chunk: MatchHistoryChunk = {
+      startedAtEpochMs: match.startedAtEpochMs,
+      revision: this.matchHistoryRevision,
+      commands: this.matchHistory.slice(index, next),
+      ...(replaceFrom === undefined ? {} : { replaceFrom }),
+      ...(nextFrom === undefined ? {} : { nextFrom })
+    };
+    client.send("match-history-chunk", chunk);
+  }
+
+  private matchHistoryIndex(sequence: number): number {
+    let low = 0;
+    let high = this.matchHistory.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (this.matchHistory[middle]!.expectedSequence < sequence) low = middle + 1;
+      else high = middle;
+    }
+    return low;
   }
 
   private validateSnapshot(payload: Record<string, unknown>, receivedAtEpochMs: number): CachedHostSnapshot | undefined {
@@ -969,6 +1059,9 @@ export class PvpRelayRoom extends Room {
     this.matchStartedAtEpochMs = null;
     this.latestHostSnapshot = undefined;
     this.matchStartPayload = undefined;
+    this.matchHistory.length = 0;
+    this.matchHistoryRevision = 0;
+    this.matchHistoryReplaceFrom = undefined;
     this.controlHandoffs.clear();
     this.freshSnapshotReceivers.clear();
     this.lastRoomSyncAtBySession.clear();
@@ -1188,8 +1281,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   void startServer();
 }
 
-function playerIdForSeat(seat: number): string {
-  return `player-${seat}`;
+function playerIdForSeat(seat: number): PlayerId {
+  return `player-${seat}` as PlayerId;
 }
 
 function matchesImageContentType(bytes: Buffer, contentType: string): boolean {
@@ -1207,7 +1300,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function sanitizeRelayedCommand(input: unknown, actorId: string): Record<string, unknown> | undefined {
+function sanitizeRelayedCommand(input: unknown, actorId: PlayerId): GameCommand | undefined {
   if (!isRecord(input)
     || typeof input.commandId !== "string" || input.commandId.length < 1 || input.commandId.length > 128
     || !Number.isSafeInteger(input.expectedSequence) || (input.expectedSequence as number) < 0) return undefined;
@@ -1216,16 +1309,16 @@ function sanitizeRelayedCommand(input: unknown, actorId: string): Record<string,
     case "move-unit":
       return typeof input.unitId === "string" && input.unitId.length > 0 && input.unitId.length <= 80
         && typeof input.destinationId === "string" && input.destinationId.length > 0 && input.destinationId.length <= 80
-        ? { ...base, type: input.type, unitId: input.unitId, destinationId: input.destinationId }
+        ? { ...base, type: input.type, unitId: input.unitId as UnitId, destinationId: input.destinationId as CellId }
         : undefined;
     case "attack-unit":
       return typeof input.unitId === "string" && input.unitId.length > 0 && input.unitId.length <= 80
         && typeof input.targetId === "string" && input.targetId.length > 0 && input.targetId.length <= 80
-        ? { ...base, type: input.type, unitId: input.unitId, targetId: input.targetId }
+        ? { ...base, type: input.type, unitId: input.unitId as UnitId, targetId: input.targetId as CellId }
         : undefined;
     case "reinforce-unit":
       return typeof input.unitId === "string" && input.unitId.length > 0 && input.unitId.length <= 80
-        ? { ...base, type: input.type, unitId: input.unitId }
+        ? { ...base, type: input.type, unitId: input.unitId as UnitId }
         : undefined;
     case "end-action-phase":
     case "end-reinforcement-phase":

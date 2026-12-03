@@ -1,5 +1,5 @@
 import { createDeferredSnapshotCache } from "../rooms/deferred-snapshot-cache";
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, toRaw, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { Client, type Room } from "@colyseus/sdk";
 import {
@@ -21,6 +21,10 @@ import {
   type LobbyRolePayload,
   type LobbyRoomState,
   type LobbyModSettings,
+  type MatchHistoryAppendMessage,
+  type MatchHistoryChunk,
+  type MatchHistoryCommand,
+  type MatchHistoryRequestMessage,
   type MatchStartPayload,
   type CommandResult,
   type NotationEntry,
@@ -73,6 +77,7 @@ import {
 } from "../rooms/match-clock";
 import { createMatchSounds } from "../rooms/match-sounds";
 import { aiChallengeMap, canPlayAgainstAi, type AiTurnRequest, type AiTurnResponse } from "../rooms/ai-match";
+import { readMatchHistory, readMatchHistoryRecord, saveMatchHistoryRecord, type MatchHistoryRecord, type MatchHistorySummary } from "../rooms/match-history";
 
 export interface AppRuntime {
   readonly shell: Record<string, any>;
@@ -100,6 +105,20 @@ export function useAppRuntime(): AppRuntime {
   const connectionLogCopyMessage = ref("");
   const gameOptionsOpen = ref(false);
   const gameActionsOpen = ref(false);
+  const matchHistoryOpen = ref(false);
+  const matchHistoryRecords = shallowRef<readonly MatchHistorySummary[]>([]);
+  const matchHistoryStatus = ref<"loading" | "ready" | "error">("loading");
+  const matchHistoryWriteFailed = ref(false);
+  let matchHistoryOwner = "";
+  let matchHistoryRequest = 0;
+  interface Recording {
+    readonly owner: string;
+    record: MatchHistoryRecord;
+    revision: number;
+  }
+  let recording: Recording | undefined;
+  const pendingHistoryWrites = new Set<Recording>();
+  let historyWrite = Promise.resolve();
   const connectionLogText = computed(() => connectionLog.value.join("\n"));
   interface BoardPaintMeasurement {
     readonly sequence: number;
@@ -585,6 +604,170 @@ export function useAppRuntime(): AppRuntime {
   const notationText = computed(() => JSON.stringify(notationTuples.value));
   const latestContinuation = computed(() => [...notation.value].reverse().find((entry) => entry.continuation)?.continuation);
 
+  function flushHistoryWrites(): Promise<void> {
+    if (!pendingHistoryWrites.size) return historyWrite;
+    const writes = [...pendingHistoryWrites].map(({ owner, record }) => saveMatchHistoryRecord(owner, record));
+    pendingHistoryWrites.clear();
+    historyWrite = Promise.all([historyWrite, ...writes]).then((saved) => {
+      if (saved.includes(false)) matchHistoryWriteFailed.value = true;
+    });
+    return historyWrite;
+  }
+
+  function saveRecording(active: Recording): void {
+    if (!pendingHistoryWrites.size) queueMicrotask(() => { void flushHistoryWrites(); });
+    pendingHistoryWrites.add(active);
+  }
+
+  async function openMatchHistory(): Promise<void> {
+    const request = ++matchHistoryRequest;
+    matchHistoryOwner = playerName.value;
+    matchHistoryOpen.value = true;
+    matchHistoryStatus.value = "loading";
+    matchHistoryRecords.value = [];
+    try {
+      await flushHistoryWrites();
+      if (request !== matchHistoryRequest) return;
+      const records = await readMatchHistory(matchHistoryOwner);
+      if (request !== matchHistoryRequest) return;
+      matchHistoryRecords.value = records;
+      matchHistoryStatus.value = "ready";
+    } catch {
+      if (request === matchHistoryRequest) matchHistoryStatus.value = "error";
+    }
+  }
+
+  function closeMatchHistory(): void {
+    matchHistoryRequest++;
+    matchHistoryOpen.value = false;
+  }
+
+  async function loadMatchHistoryRecord(id: string): Promise<MatchHistoryRecord | null> {
+    return await readMatchHistoryRecord(matchHistoryOwner, id) ?? null;
+  }
+
+  function startRecording(state: GameState, source: Pick<MatchHistoryRecord,
+    "id" | "mode" | "mapCode" | "mapName" | "playerId" | "startedAt" | "initialSequence" | "roomModSettings">
+  ): Recording {
+    const active: Recording = {
+      owner: playerName.value,
+      revision: 0,
+      record: {
+        ...source,
+        version: 1,
+        sequence: state.sequence,
+        round: state.turn.round,
+        phase: state.turn.phase,
+        winners: state.result?.winningTeamIds.slice() ?? [],
+        players: Object.values(state.players).map(({ id, displayName, teamId }) => ({ id, displayName, teamId })),
+        friendlyFire: state.settings.friendlyFire,
+        commands: [],
+        complete: state.sequence === source.initialSequence
+      }
+    };
+    recording = active;
+    return active;
+  }
+
+  function ensurePvpRecording(state: GameState): Recording | undefined {
+    const lobby = toRaw(lobbyState.value);
+    const startedAt = lobby.startedAtEpochMs;
+    if (!relayRoomId.value || startedAt === undefined || lobby.phase !== "playing") return undefined;
+    const id = `pvp-${relayRoomId.value}-${startedAt}`;
+    if (recording?.record.id === id) return recording;
+    const seat = lobby.members.find((member) => member.accountId === relayAccountId.value && member.participating)?.seat;
+    return startRecording(state, {
+      id, mode: "pvp",
+      mapCode: lobby.mapCode,
+      mapName: lobby.mapName,
+      playerId: seat ? `player-${seat}` as PlayerId : null,
+      startedAt,
+      // A newly initialized map starts from sequence 1, even if this client joined later.
+      initialSequence: 1,
+      roomModSettings: lobby.roomModSettings
+    });
+  }
+
+  function updateRecording(active: Recording, state: GameState, commands = active.record.commands): void {
+    const initialSequence = active.record.initialSequence;
+    const recorded = commands.filter((command) => command.expectedSequence < state.sequence);
+    active.record = {
+      ...active.record,
+      sequence: state.sequence,
+      round: state.turn.round,
+      phase: state.turn.phase,
+      winners: state.result?.winningTeamIds.slice() ?? [],
+      commands: recorded,
+      complete: recorded.length === state.sequence - initialSequence
+        && recorded.every((command, index) => command.expectedSequence === initialSequence + index)
+    };
+    saveRecording(active);
+  }
+
+  function makeHistoryCommand(before: GameState, command: GameCommand): MatchHistoryCommand {
+    const sourceCellId = "unitId" in command ? before.units[command.unitId]?.cellId : undefined;
+    return sourceCellId ? { ...command, sourceCellId } : command;
+  }
+
+  function recordAcceptedCommand(envelope: CommandEnvelope, before: GameState, after: GameState): void {
+    if (recording?.record.mode === "ai" && aiMatch.value) {
+      updateRecording(recording, after, [...recording.record.commands, makeHistoryCommand(before, envelope.command)]);
+      return;
+    }
+    if (!relayIsMatchAuthority.value || !relayRoom) return;
+    const active = ensurePvpRecording(after);
+    if (!active) return;
+    const command = makeHistoryCommand(before, envelope.command);
+    const commands = active.record.commands.filter((saved) => saved.expectedSequence < command.expectedSequence);
+    updateRecording(active, after, [...commands, command]);
+    const message: MatchHistoryAppendMessage = { ...envelope, startedAtEpochMs: active.record.startedAt,
+      ...(command.sourceCellId ? { sourceCellId: command.sourceCellId } : {}) };
+    try { relayRoom.send("match-history-append", message); }
+    catch { /* The accepted command is already in the browser's recording. */ }
+  }
+
+  function requestPvpHistory(active: Recording, fromSequence?: number): void {
+    let firstMissing = active.record.initialSequence;
+    for (const command of active.record.commands) {
+      if (command.expectedSequence !== firstMissing) break;
+      firstMissing++;
+    }
+    const message: MatchHistoryRequestMessage = {
+      startedAtEpochMs: active.record.startedAt,
+      fromSequence: fromSequence ?? firstMissing,
+      revision: active.revision
+    };
+    try { relayRoom?.send("match-history-request", message); }
+    catch { /* The next snapshot can request the missing entries again. */ }
+  }
+
+  function syncPvpRecording(state: GameState): void {
+    const active = ensurePvpRecording(state);
+    if (!active) return;
+    updateRecording(active, state);
+    requestPvpHistory(active);
+  }
+
+  function receivePvpHistory(chunk: MatchHistoryChunk): void {
+    const state = matchStore.game;
+    const active = hasLiveSnapshot.value && state ? ensurePvpRecording(state) : undefined;
+    if (!active || !state || chunk.startedAtEpochMs !== active.record.startedAt || chunk.revision < active.revision) return;
+    active.revision = chunk.revision;
+    active.record = {
+      ...active.record,
+      historyRevision: chunk.revision,
+      ...(chunk.replaceFrom !== undefined
+        ? { historyReplaceFrom: Math.min(active.record.historyReplaceFrom ?? chunk.replaceFrom, chunk.replaceFrom) }
+        : {})
+    };
+    const commands = new Map(active.record.commands
+      .filter(({ expectedSequence }) => chunk.replaceFrom === undefined || expectedSequence < chunk.replaceFrom)
+      .map((command) => [command.expectedSequence, command]));
+    for (const command of chunk.commands) commands.set(command.expectedSequence, command);
+    updateRecording(active, state, [...commands.values()].sort((left, right) => left.expectedSequence - right.expectedSequence));
+    if (chunk.nextFrom !== undefined) requestPvpHistory(active, chunk.nextFrom);
+  }
+
   watch(aiToMove, (state) => {
     if (state) requestAiTurn();
   });
@@ -627,6 +810,10 @@ export function useAppRuntime(): AppRuntime {
       matchClock.value = startMatchClocks(next, aiLobbySettings, Date.now());
       matchStore.setGame(next);
       aiMatch.value = { humanId, catalogs };
+      saveRecording(startRecording(next, {
+        id: `ai-${createCommandId()}`, mode: "ai", mapCode: map.code, mapName: map.definition.name,
+        playerId: humanId, startedAt: Date.now(), initialSequence: next.sequence, roomModSettings: {}
+      }));
     } catch (error) {
       aiSetupError.value = error instanceof Error ? error.message : "地图无法开局，请选择其他地图。";
     }
@@ -643,6 +830,7 @@ export function useAppRuntime(): AppRuntime {
     if (!aiMatch.value) return;
     stopAiWorker();
     aiMatch.value = null;
+    recording = undefined;
     aiTurnFailed.value = false;
     commandTimeline.reset(null);
     matchClock.value = null;
@@ -817,6 +1005,7 @@ export function useAppRuntime(): AppRuntime {
         requestCommandRepair("操作未能同步，正在恢复连接状态。");
       }
     }
+    recordAcceptedCommand(envelope, before, result.state);
     pendingBoardCommandMeasurement = {
       commandType: command.type,
       engineMs,
@@ -1113,6 +1302,7 @@ export function useAppRuntime(): AppRuntime {
         logConnection("room.state", { phase: payload.phase, members: payload.members.length, map: payload.mapName });
         lobbyError.value = "";
         if (payload.phase === "lobby") {
+          if (recording?.record.mode === "pvp") recording = undefined;
           hasLiveSnapshot.value = false;
           pendingControlHandoff = null;
           commandTimeline.reset(null);
@@ -1149,6 +1339,7 @@ export function useAppRuntime(): AppRuntime {
         logConnection("match.start", { assignments: payload.assignments.length, roomId: room.roomId });
         startLobbyMatch(payload);
       });
+      onCurrentRoomMessage("match-history-chunk", receivePvpHistory);
       onCurrentRoomMessage("snapshot-request", (payload?: { commandId?: string; errorMessage?: string }) => {
         logConnection("snapshot.requested", {
           host: relayIsMatchAuthority.value,
@@ -1226,6 +1417,7 @@ export function useAppRuntime(): AppRuntime {
         } else if (payload.command.type === "end-action-phase") recordSpecial("action");
         else if (payload.command.type === "end-reinforcement-phase") recordSpecial("reinforcement");
         applyResult(payload.command, result, true);
+        recordAcceptedCommand(envelope, before, result.state);
         if (relayIsMatchAuthority.value) hostSnapshotCache.schedule();
       });
       onCurrentRoomMessage("host-snapshot", (payload: {
@@ -1270,6 +1462,7 @@ export function useAppRuntime(): AppRuntime {
         commandTimeline.reset(payload.commandHeadId ?? null);
         isRepairing.value = false;
         hasLiveSnapshot.value = true;
+        syncPvpRecording(payload.state);
         lastSnapshotSyncAt = 0;
         const receivedAt = Date.now();
         matchClock.value = payload.clock
@@ -1754,6 +1947,7 @@ export function useAppRuntime(): AppRuntime {
 
   async function leaveRoom(): Promise<void> {
     exitAiMatch();
+    recording = undefined;
     leaveDialogOpen.value = false;
     connectionAttempt += 1;
     cancelReconnect();
@@ -1897,6 +2091,7 @@ export function useAppRuntime(): AppRuntime {
       return;
     }
     hasLiveSnapshot.value = true;
+    syncPvpRecording(game.value);
     matchClock.value = startMatchClocks(game.value, payload.settings, Date.now());
     expiredStepSequence = null;
     notation.value = [];
@@ -2434,12 +2629,13 @@ export function useAppRuntime(): AppRuntime {
         relayPlayerId, stepClockLabel, matchClockLabel, stepClockUrgent, overtimeClockLabel, overtimeClockUrgent,
         configuredMaps, workshopStatus, publicBattleRooms,
         lobbyState, privateReservePlayer, privateReserveIncome, gameOptionsOpen, gameActionsOpen, game,
-        registerGameBoard, zoomBoard, requestHome, requestBattleHall, openNotationDialog, resetMatch
+        registerGameBoard, zoomBoard, requestHome, requestBattleHall, openNotationDialog, resetMatch, openMatchHistory
       },
       dialogs: {
         leaveDialogOpen, leaveDestination, leaveRoom, notationDialogOpen, notationText, latestContinuation,
         notationCopyMessage, copyNotation, connectionLogDialogOpen, connectionLogText,
-        connectionLogCopyMessage, copyConnectionLog
+        connectionLogCopyMessage, copyConnectionLog,
+        matchHistoryOpen, matchHistoryRecords, matchHistoryStatus, matchHistoryWriteFailed, closeMatchHistory, loadMatchHistoryRecord
       },
       home: { playerName, updatePlayerName, startFromHome, openMapLibrary, openWorkshop },
       maps: {
@@ -2458,7 +2654,7 @@ export function useAppRuntime(): AppRuntime {
         downloadTerrainAsset(url: string) { return ensureWorkshopClient().downloadTerrainAsset(url); }
       },
       rooms: {
-        isAiPage, aiMaps, aiSetupError, aiTurnFailed, openAiSetup, startAiMatch, requestAiTurn,
+        isAiPage, aiMaps, aiSetupError, aiTurnFailed, openAiSetup, startAiMatch, requestAiTurn, openMatchHistory,
         showRoomEntry, battleLobbyStatus, publicBattleRooms, sortedPublicBattleRooms, refreshBattleLobby,
         battleLobbyError, relayStatus, battleLobbyWorking, joinPublicBattleRoom, quickMatch, createRoom,
         roomIdInput, joinRoom, playerName, configuredMaps, notice, showLobby, lobbyState, relayRoomId,

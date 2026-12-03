@@ -3,6 +3,7 @@ import { Client } from "@colyseus/sdk";
 
 const endpoint = process.env.PVP_SMOKE_ENDPOINT ?? "ws://39.107.250.161/numeral-lord-stage";
 const checkReturnToLobby = process.env.PVP_SMOKE_CHECK_RESET === "1";
+const checkMatchHistory = process.env.PVP_SMOKE_CHECK_HISTORY === "1";
 const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 const mapCode = JSON.stringify({
   version: 1,
@@ -93,7 +94,8 @@ try {
   const started = Promise.all([host, observer, guest].map((room) => nextMessage(room, "match-start")));
   host.send("lobby-ready", { ready: true });
   guest.send("lobby-ready", { ready: true });
-  for (const match of await started) {
+  const matches = await started;
+  for (const match of matches) {
     assert.equal(match.assignments.length, 2, "Each client should receive exactly two player assignments");
   }
   console.log(`PUBLIC_PVP_START_OK room=${host.roomId} no local Mod install/version handshake`);
@@ -138,7 +140,14 @@ try {
   const promotedCommand = `${unique}-controller`;
   const relayed = nextMessage(guest, "player-intent", (payload) => payload?.command?.commandId === promotedCommand);
   observer.send("player-intent", phaseIntent(promotedCommand));
-  assert.equal((await relayed).command.actorId, "player-1");
+  const accepted = await relayed;
+  assert.equal(accepted.command.actorId, "player-1");
+  const startedAtEpochMs = matches[0].startedAtEpochMs;
+  if (checkMatchHistory) {
+    const liveHistory = nextMessage(guest, "match-history-chunk", (payload) => payload.commands?.[0]?.commandId === promotedCommand);
+    observer.send("match-history-append", { startedAtEpochMs, parentCommandId: accepted.parentCommandId, command: accepted.command });
+    assert.equal((await liveHistory).commands[0].type, "end-action-phase");
+  }
 
   const originalReturns = track(await new Client(endpoint).joinById(host.roomId, desktop));
   const rejoinSnapshot = nextMessage(originalReturns, "host-snapshot", (payload) => payload?.state?.sequence === 1);
@@ -148,6 +157,13 @@ try {
   assert.equal(returnedRole.playerId, undefined);
   assert.equal(returnedState.members.length, 2);
   console.log(`PUBLIC_PVP_CONTROL_HANDOFF_OK room=${host.roomId}`);
+
+  if (checkMatchHistory) {
+    const replay = nextMessage(originalReturns, "match-history-chunk", (payload) => payload.startedAtEpochMs === startedAtEpochMs);
+    originalReturns.send("match-history-request", { startedAtEpochMs, fromSequence: 1 });
+    assert.equal((await replay).commands[0].commandId, promotedCommand);
+    console.log(`PUBLIC_PVP_MATCH_HISTORY_OK room=${host.roomId}`);
+  }
 
   if (checkReturnToLobby) {
     const states = Promise.all([observer, guest, originalReturns].map((room) =>

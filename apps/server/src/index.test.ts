@@ -1,6 +1,6 @@
 import { CloseCode, Deferred, getMessageBytes, Protocol, type Client, type MessageContext } from "colyseus";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { LobbyRolePayload, LobbyRoomState, MatchStartPayload } from "@numeral-lord/game-core/node";
+import type { LobbyRolePayload, LobbyRoomState, MatchHistoryChunk, MatchStartPayload } from "@numeral-lord/game-core/node";
 import { coreTerrainCatalog, createMatchFromMapCode, serializeMapCode } from "@numeral-lord/core-content";
 import { TEST_MAP_CODE, TEST_MAP_DEFINITION } from "../../../packages/core-content/test-fixtures/maps.js";
 import { oilFieldMod, oilFieldTerrainCatalog } from "@numeral-lord/oil-field-mod";
@@ -199,6 +199,76 @@ describe("PvpRelayRoom lobby contract", () => {
 
   it("requires the room creator to select a map instead of silently choosing a demo", () => {
     expect(() => new TestPvpRelayRoom().onCreate({} as never)).toThrow("创建房间必须明确提供地图码。");
+  });
+
+  it("relays accepted history from the authoritative host, including another player's timed turn", () => {
+    const room = createRoom(2);
+    const host = join(room, "host");
+    const peer = join(room, "peer");
+    room.receive("lobby-ready", host, { ready: true });
+    room.receive("lobby-ready", peer, { ready: true });
+    const { startedAtEpochMs } = lastBroadcast<MatchStartPayload>(room, "match-start");
+    const append = {
+      startedAtEpochMs,
+      parentCommandId: null,
+      command: { type: "move-unit", commandId: "first", expectedSequence: 1, actorId: "player-1", unitId: "unit", destinationId: "1,1" },
+      sourceCellId: "0,0"
+    };
+    room.receive("match-history-append", peer, append);
+    room.receive("match-history-append", host, { ...append, startedAtEpochMs: startedAtEpochMs - 1 });
+    room.receive("match-history-append", host, { ...append, command: { ...append.command, actorId: "player-3" } });
+    expect(room.broadcasts.some(({ type }) => type === "match-history-chunk")).toBe(false);
+
+    room.receive("match-history-append", host, append);
+    room.receive("match-history-append", host, append);
+    expect(room.broadcasts.filter(({ type }) => type === "match-history-chunk")).toHaveLength(1);
+    expect(lastSent<MatchHistoryChunk>(peer, "match-history-chunk")).toEqual({
+      startedAtEpochMs, revision: 0, commands: [{ ...append.command, sourceCellId: "0,0" }]
+    });
+
+    const timeout = { type: "end-action-phase", commandId: "timeout", expectedSequence: 2, actorId: "player-2" };
+    room.receive("match-history-append", host, { startedAtEpochMs, parentCommandId: "first", command: timeout });
+    const late = join(room, "late");
+    room.receive("match-history-request", late, { startedAtEpochMs, fromSequence: 1 });
+    expect(lastSent<MatchHistoryChunk>(late, "match-history-chunk")).toEqual({
+      startedAtEpochMs, revision: 0, commands: [{ ...append.command, sourceCellId: "0,0" }, timeout]
+    });
+
+    room.receive("match-return-to-lobby", host);
+    late.sent.length = 0;
+    room.receive("match-history-request", late, { startedAtEpochMs, fromSequence: 1 });
+    expect(late.sent).toHaveLength(0);
+  });
+
+  it("pages match history and reports authoritative replacements to returning peers", () => {
+    const room = createRoom(2);
+    const host = join(room, "host");
+    room.receive("lobby-ready", host, { ready: true });
+    const { startedAtEpochMs } = lastBroadcast<MatchStartPayload>(room, "match-start");
+    const append = (expectedSequence: number, commandId: string, parentCommandId: string | null) =>
+      room.receive("match-history-append", host, {
+        startedAtEpochMs, parentCommandId,
+        command: { type: "end-action-phase", commandId, expectedSequence, actorId: "player-1" }
+      });
+    for (let sequence = 1; sequence <= 66; sequence += 1) {
+      append(sequence, `command-${sequence}`, sequence === 1 ? null : `command-${sequence - 1}`);
+    }
+    const late = join(room, "late");
+    room.receive("match-history-request", late, { startedAtEpochMs, fromSequence: 1 });
+    const first = lastSent<MatchHistoryChunk>(late, "match-history-chunk");
+    expect(first.commands).toHaveLength(64);
+    expect(first.nextFrom).toBe(65);
+    room.receive("match-history-request", late, { startedAtEpochMs, fromSequence: first.nextFrom, revision: first.revision });
+    expect(lastSent<MatchHistoryChunk>(late, "match-history-chunk").commands.map(({ expectedSequence }) => expectedSequence))
+      .toEqual([65, 66]);
+
+    append(65, "corrected", "command-64");
+    expect(lastSent<MatchHistoryChunk>(late, "match-history-chunk")).toMatchObject({ revision: 1, replaceFrom: 65 });
+    room.receive("match-history-request", late, { startedAtEpochMs, fromSequence: 67, revision: 0 });
+    expect(lastSent<MatchHistoryChunk>(late, "match-history-chunk")).toEqual({
+      startedAtEpochMs, revision: 1, replaceFrom: 65,
+      commands: [{ type: "end-action-phase", commandId: "corrected", expectedSequence: 65, actorId: "player-1" }]
+    });
   });
 
   it("sorts participants first by fixed seat, then spectators by join order", () => {

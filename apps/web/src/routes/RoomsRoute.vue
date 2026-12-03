@@ -136,6 +136,7 @@ onBeforeUnmount(() => page.registerGameBoard(null));
         <div class="result-divider"><span /><i>本局结算</i><span /></div>
         <button v-if="page.isAiPage || page.relayStatus !== '已连接' || page.relayIsHost" class="primary result-return" @click="page.resetMatch">{{ page.isAiPage ? '返回人机设置' : page.relayRoomId ? '返回准备房间' : '重新开始演示对局' }} <span aria-hidden="true">→</span></button>
         <p v-else class="result-waiting">等待房主返回准备房间</p>
+        <button class="match-history-trigger result-history-trigger" type="button" @click="page.openMatchHistory">查看历史对局</button>
       </section>
     </div>
   </Teleport>

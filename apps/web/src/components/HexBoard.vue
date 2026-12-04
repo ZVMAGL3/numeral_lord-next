@@ -27,6 +27,8 @@ const props = withDefaults(defineProps<{
   poweredUnitIds: readonly UnitId[];
   /** 大厅地图预览使用的紧凑只读渲染。 */
   preview?: boolean;
+  /** Fit an interactive board to its frame before applying camera zoom. */
+  fitToViewport?: boolean;
   /** 地图编辑器复用实际渲染器，并接收格子点击。 */
   editable?: boolean;
   /** 编辑器只绘制这些发生变化的格子；其余场景仍走完整同步。 */
@@ -475,7 +477,7 @@ function draw(): void {
   const horizontalUnit = Math.sqrt(3);
   const padding = props.preview ? 14 : 44;
   // 对局保持固定世界格子尺寸；预览和编辑器先适配画布，再由各自的相机缩放。
-  const radius = getBoardHexRadius(width, height, columns, rows, padding, props.preview ?? false, GAME_BOARD_HEX_RADIUS);
+  const radius = getBoardHexRadius(width, height, columns, rows, padding, !!(props.preview || props.fitToViewport), GAME_BOARD_HEX_RADIUS);
   const boardWidth = horizontalUnit * radius * (columns + 0.5);
   const boardHeight = 2 * radius + 1.5 * radius * (rows - 1);
   const offsetX = (width - boardWidth) / 2 + horizontalUnit * radius / 2;

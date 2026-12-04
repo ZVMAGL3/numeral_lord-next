@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Room } from "@colyseus/sdk";
+import { resolveMapCatalogs, unloadServerTerrainMod } from "../content/installed-content.js";
+import { loadReplayMapMods } from "../rooms/replay-map-mods.js";
 import { WorkshopClient } from "./workshop-client.js";
 
 const { joinOrCreate } = vi.hoisted(() => ({ joinOrCreate: vi.fn() }));
@@ -9,6 +11,8 @@ vi.mock("@colyseus/sdk", () => ({
     joinOrCreate(...args: unknown[]): Promise<unknown> { return joinOrCreate(...args); }
   }
 }));
+
+vi.mock("../rooms/relay-endpoint", () => ({ resolveRelayEndpoint: () => "ws://workshop.test" }));
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -159,5 +163,33 @@ describe("WorkshopClient initial connection", () => {
       })]
     }));
     await client.leave();
+  });
+
+  it("loads the current terrain Mod needed by an imported replay and closes its connection", async () => {
+    const room = fakeRoom();
+    const modId = "mod-replay-test";
+    joinOrCreate.mockResolvedValueOnce(room);
+    const mapCode = JSON.stringify({
+      version: 1, id: "replay-test", name: "棋谱地块", columns: 4, terrain: "XXXX",
+      terrainLegend: { X: "mod/replay-test" }, requiredTerrainModIds: [modId],
+      players: 2, soldiers: [], teams: [1, 2], matchConditionIds: []
+    });
+    const entry = { id: "publication", modId, name: "棋谱地块", version: "2.0.0" };
+    const loading = loadReplayMapMods(mapCode, "棋手");
+    await vi.waitFor(() => expect(room.send).toHaveBeenCalledWith("workshop-list"));
+    expect(room.send).not.toHaveBeenCalledWith("workshop-account");
+    room.receiveMessage("workshop-list", { maps: [], terrainMods: [
+      { ...entry, id: "old-publication", version: "1.0.0" }, entry
+    ] });
+    expect(room.send).toHaveBeenCalledWith("workshop-get", { kind: "terrain-mod", id: "publication" });
+    room.receiveMessage("workshop-detail", {
+      kind: "terrain-mod",
+      entry: { ...entry, definition: { id: modId, version: "2.0.0", capabilities: [],
+        terrain: { capabilities: [{ id: "core/occupiable" }] } } }
+    });
+    await loading;
+    expect(resolveMapCatalogs(mapCode)?.mods?.[modId]?.version).toBe("2.0.0");
+    expect(room.leave).toHaveBeenCalledTimes(1);
+    unloadServerTerrainMod(modId);
   });
 });

@@ -64,6 +64,7 @@ import { getControlledPlayerId } from "../rooms/room-role";
 import { getLobbyPreviewPlayerColors } from "../rooms/lobby-preview";
 import { selectQuickMatchRoom, updateBattleRoomListings, type BattleRoomListing } from "../rooms/battle-lobby";
 import { withoutRoomInvite } from "../rooms/room-route";
+import { resolveRelayEndpoint } from "../rooms/relay-endpoint";
 import { createCommandTimeline, type CommandEnvelope } from "../rooms/command-sync";
 import { useMatchStore } from "../stores/match";
 import { toNetworkGameState, toNetworkPayload } from "../rooms/network-payload";
@@ -647,7 +648,7 @@ export function useAppRuntime(): AppRuntime {
   }
 
   function startRecording(state: GameState, source: Pick<MatchHistoryRecord,
-    "id" | "mode" | "mapCode" | "mapName" | "playerId" | "startedAt" | "initialSequence" | "roomModSettings">
+    "id" | "mode" | "mapCode" | "mapName" | "playerId" | "startedAt" | "initialSequence" | "roomModSettings" | "activePlayerIds">
   ): Recording {
     const active: Recording = {
       owner: playerName.value,
@@ -681,9 +682,10 @@ export function useAppRuntime(): AppRuntime {
       mapCode: lobby.mapCode,
       mapName: lobby.mapName,
       playerId: seat ? `player-${seat}` as PlayerId : null,
+      activePlayerIds: lobby.members.flatMap((member) => member.participating && member.seat !== null ? [`player-${member.seat}` as PlayerId] : []),
       startedAt,
-      // A newly initialized map starts from sequence 1, even if this client joined later.
-      initialSequence: 1,
+      // The first command is applied to the map's initial sequence zero.
+      initialSequence: 0,
       roomModSettings: lobby.roomModSettings
     });
   }
@@ -869,23 +871,6 @@ export function useAppRuntime(): AppRuntime {
       fail();
     }
   }
-  function resolveRelayEndpoint(): string {
-    // A query override keeps the static preview deployable without bundling a
-    // secret or rebuilding the client for each server address: `?relay=ws...`.
-    const configured = new URLSearchParams(window.location.search).get("relay");
-    if (configured) return configured;
-    const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-    if (import.meta.env.DEV || window.location.port === "5173") {
-      const hostname = window.location.hostname;
-      const relayHost = ["localhost", "127.0.0.1", "[::1]"].includes(hostname) ? "127.0.0.1" : hostname;
-      return `${protocol}://${relayHost}:2567`;
-    }
-    if (window.location.pathname.startsWith("/numeral-lord-play-stage/")) {
-      return `${protocol}://${window.location.host}/numeral-lord-stage`;
-    }
-    return `${protocol}://${window.location.host}/numeral-lord`;
-  }
-
   function formatClock(seconds: number | null): string {
     if (seconds === null) return "不限时";
     const minutes = Math.floor(seconds / 60).toString().padStart(2, "0");

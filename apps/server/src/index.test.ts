@@ -211,7 +211,7 @@ describe("PvpRelayRoom lobby contract", () => {
     const append = {
       startedAtEpochMs,
       parentCommandId: null,
-      command: { type: "move-unit", commandId: "first", expectedSequence: 1, actorId: "player-1", unitId: "unit", destinationId: "1,1" },
+      command: { type: "move-unit", commandId: "first", expectedSequence: 0, actorId: "player-1", unitId: "unit", destinationId: "1,1" },
       sourceCellId: "0,0"
     };
     room.receive("match-history-append", peer, append);
@@ -226,17 +226,17 @@ describe("PvpRelayRoom lobby contract", () => {
       startedAtEpochMs, revision: 0, commands: [{ ...append.command, sourceCellId: "0,0" }]
     });
 
-    const timeout = { type: "end-action-phase", commandId: "timeout", expectedSequence: 2, actorId: "player-2" };
+    const timeout = { type: "end-action-phase", commandId: "timeout", expectedSequence: 1, actorId: "player-2" };
     room.receive("match-history-append", host, { startedAtEpochMs, parentCommandId: "first", command: timeout });
     const late = join(room, "late");
-    room.receive("match-history-request", late, { startedAtEpochMs, fromSequence: 1 });
+    room.receive("match-history-request", late, { startedAtEpochMs, fromSequence: 0 });
     expect(lastSent<MatchHistoryChunk>(late, "match-history-chunk")).toEqual({
       startedAtEpochMs, revision: 0, commands: [{ ...append.command, sourceCellId: "0,0" }, timeout]
     });
 
     room.receive("match-return-to-lobby", host);
     late.sent.length = 0;
-    room.receive("match-history-request", late, { startedAtEpochMs, fromSequence: 1 });
+    room.receive("match-history-request", late, { startedAtEpochMs, fromSequence: 0 });
     expect(late.sent).toHaveLength(0);
   });
 

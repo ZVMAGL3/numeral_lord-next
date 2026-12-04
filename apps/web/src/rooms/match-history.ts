@@ -10,6 +10,7 @@ export interface MatchHistoryRecord {
   readonly mapCode: string;
   readonly playerId: PlayerId | null;
   readonly players?: readonly { readonly id: PlayerId; readonly displayName: string; readonly teamId: TeamId }[];
+  readonly activePlayerIds?: readonly PlayerId[];
   readonly startedAt: number;
   readonly round: number;
   readonly initialSequence: number;

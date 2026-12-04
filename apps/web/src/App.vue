@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { provide, proxyRefs } from "vue";
+import { useRouter } from "vue-router";
 import { useAppRuntime } from "./app/app-runtime";
 import { appRuntimeKey } from "./app/app-runtime-key";
 import FullscreenControl from "./components/FullscreenControl.vue";
 import MatchHistory from "./components/MatchHistory.vue";
 
 const runtime = useAppRuntime();
+const router = useRouter();
 provide(appRuntimeKey, runtime);
 const home = proxyRefs(runtime.home);
 const {
@@ -24,6 +26,16 @@ const {
   connectionLogCopyMessage, copyConnectionLog,
   matchHistoryOpen, matchHistoryRecords, matchHistoryStatus, matchHistoryWriteFailed, closeMatchHistory, loadMatchHistoryRecord
 } = runtime.dialogs;
+
+function openReplayEditor(matchId?: string): void {
+  const editor = { name: "replays", query: matchId ? { match: matchId } : {} };
+  closeMatchHistory();
+  if (showGame.value || showLobby.value) {
+    window.open(router.resolve(editor).href, "_blank", "noopener");
+    return;
+  }
+  void router.push(editor);
+}
 </script>
 
 <template>
@@ -106,7 +118,7 @@ const {
 
     <RouterView />
     <MatchHistory :open="matchHistoryOpen" :records="matchHistoryRecords" :status="matchHistoryStatus"
-      :write-failed="matchHistoryWriteFailed" :load-record="loadMatchHistoryRecord" @close="closeMatchHistory" />
+      :write-failed="matchHistoryWriteFailed" :load-record="loadMatchHistoryRecord" @close="closeMatchHistory" @edit="openReplayEditor" />
     <FullscreenControl />
     <footer v-if="!isAiPage">Numeral Lord · 多人战棋测试版</footer>
 

@@ -94,7 +94,8 @@ export class WorkshopClient {
 
   constructor(
     private readonly relayEndpoint: string,
-    private readonly events: WorkshopClientEvents
+    private readonly events: WorkshopClientEvents,
+    private readonly options: { readonly syncAccount?: boolean } = {}
   ) {}
 
   get status(): WorkshopConnectionStatus { return this.currentStatus; }
@@ -123,7 +124,7 @@ export class WorkshopClient {
         this.room = room;
         this.identityName = normalizedName;
         room.onMessage("workshop-account", (payload: unknown) => {
-          if (!this.isCurrent(room, generation)) return;
+          if (this.options.syncAccount === false || !this.isCurrent(room, generation)) return;
           if (!isRecord(payload) || typeof payload.userId !== "string" || typeof payload.displayName !== "string"
             || !Array.isArray(payload.subscribedModIds)
             || !payload.subscribedModIds.every((id) => typeof id === "string")) {
@@ -231,7 +232,7 @@ export class WorkshopClient {
           this.events.error(`创意工坊连接错误（${code}）：${message}`);
         });
         this.setStatus("connected");
-        room.send("workshop-account");
+        if (this.options.syncAccount !== false) room.send("workshop-account");
         room.send("workshop-list");
         for (const request of this.pendingReadRequests.values()) room.send(request.type, request.payload);
         this.pendingReadRequests.clear();

@@ -10,6 +10,7 @@ declare module "vue-router" {
 export const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes: [
+    { path: "/replays", name: "replays", component: () => import("../routes/ReplayRoute.vue") },
     {
       path: "/",
       // 父级应用常驻，页面切换只替换子路由，避免联机状态被卸载。

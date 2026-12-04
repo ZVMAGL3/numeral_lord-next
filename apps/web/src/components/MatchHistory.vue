@@ -10,7 +10,7 @@ const props = defineProps<{
   writeFailed?: boolean;
   loadRecord: (id: string) => Promise<MatchHistoryRecord | null | undefined>;
 }>();
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{ close: []; edit: [matchId?: string] }>();
 
 const RECORDS_PER_PAGE = 12;
 const COMMANDS_PER_PAGE = 50;
@@ -152,7 +152,10 @@ function downloadRecord(): void {
   <dialog ref="dialog" class="match-history" :aria-labelledby="titleId" @close="closeHistory">
     <header class="history-header">
       <h2 :id="titleId">历史对局</h2>
-      <button ref="closeButton" class="ghost" type="button" autofocus @click="dialog?.close()">关闭</button>
+      <div class="history-header-actions">
+        <button class="ghost" type="button" @click="emit('edit')">棋谱编辑器</button>
+        <button ref="closeButton" class="ghost" type="button" autofocus @click="dialog?.close()">关闭</button>
+      </div>
     </header>
     <p v-if="writeFailed" class="history-message history-warning" role="status">浏览器未能保存部分对局。</p>
     <nav v-if="status === 'ready' && (!recordId || record) && pageCount > 1" class="history-pages" :aria-label="record ? '步骤分页' : '棋谱分页'">
@@ -183,7 +186,8 @@ function downloadRecord(): void {
           </li>
         </ol>
         <div class="history-actions">
-          <button class="primary" type="button" @click="copyRecord">复制棋谱</button>
+          <button class="primary" type="button" @click="emit('edit', record.id)">在编辑器打开</button>
+          <button class="ghost" type="button" @click="copyRecord">复制棋谱</button>
           <button class="ghost" type="button" @click="downloadRecord">下载 JSON</button>
           <button class="ghost" type="button" :aria-expanded="showJson" @click="showJson = !showJson">{{ showJson ? '收起 JSON' : '查看 JSON' }}</button>
         </div>
@@ -229,6 +233,7 @@ function downloadRecord(): void {
   gap: 8px;
 }
 .history-header h2, .history-summary h3 { margin: 0; }
+.history-header-actions { display: flex; gap: 6px; }
 .history-summary { align-items: start; margin: 12px 0 8px; }
 .history-info { min-width: 0; overflow-wrap: anywhere; }
 .history-info p { margin: 5px 0 0; color: #b8cae3; font-size: 12px; }

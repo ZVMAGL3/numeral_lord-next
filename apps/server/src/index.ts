@@ -407,7 +407,7 @@ export class PvpRelayRoom extends Room {
     const actorId = match.assignments.find(({ playerId }) => playerId === rawCommand.actorId)?.playerId;
     if (!actorId) return;
     const command = sanitizeRelayedCommand(rawCommand, actorId as PlayerId);
-    if (!command || command.expectedSequence < 1) return;
+    if (!command) return;
 
     let index = this.matchHistoryIndex(command.expectedSequence);
     if (this.matchHistory[index]?.commandId === command.commandId) return;
@@ -418,7 +418,7 @@ export class PvpRelayRoom extends Room {
       // A handed-off host can have a different predecessor. Its missing
       // authoritative branch cannot be reconstructed from the old prefix.
       index = 0;
-      replaceFrom = 1;
+      replaceFrom = 0;
     }
     if (replaceFrom !== undefined) {
       this.matchHistory.length = index;
@@ -443,7 +443,7 @@ export class PvpRelayRoom extends Room {
     const match = this.matchStartPayload;
     if (!match || this.phase !== "playing" || !this.connections.has(client.sessionId) || !isRecord(input)
       || input.startedAtEpochMs !== match.startedAtEpochMs
-      || typeof input.fromSequence !== "number" || !Number.isSafeInteger(input.fromSequence) || input.fromSequence < 1) return;
+      || typeof input.fromSequence !== "number" || !Number.isSafeInteger(input.fromSequence) || input.fromSequence < 0) return;
     const replaceFrom = (input.revision ?? 0) === this.matchHistoryRevision ? undefined : this.matchHistoryReplaceFrom;
     const fromSequence = Math.min(input.fromSequence, replaceFrom ?? input.fromSequence);
     const index = this.matchHistoryIndex(fromSequence);

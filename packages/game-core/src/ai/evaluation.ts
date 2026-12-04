@@ -9,6 +9,22 @@ import type { CellId, GameState, MapCell, PlayerId, TeamId, UnitId, UnitState } 
 
 export const TERMINAL_POSITION_SCORE = 1_000_000;
 
+export interface AiEvaluationWeights {
+  readonly economy: number;
+  readonly material: number;
+  readonly mobility: number;
+  readonly attack: number;
+  readonly supplyRisk: number;
+  readonly approachRisk: number;
+  readonly objectives: number;
+  readonly reserve: number;
+}
+
+export const DEFAULT_AI_EVALUATION_WEIGHTS: AiEvaluationWeights = Object.freeze({
+  economy: 1, material: 1, mobility: 1, attack: 1,
+  supplyRisk: 1, approachRisk: 1, objectives: 1, reserve: 1
+});
+
 interface Income {
   amount: number;
   requiresPower: boolean;
@@ -343,7 +359,11 @@ function projectApproachThreats(
 }
 
 /** Evaluate both established income and the ability to reach and hold the next front. */
-export function createAiEvaluator(root: GameState, terrains: TerrainCatalog, units: UnitCatalog) {
+export function createAiEvaluator(
+  root: GameState, terrains: TerrainCatalog, units: UnitCatalog,
+  overrides?: Partial<AiEvaluationWeights>
+) {
+  const weights = { ...DEFAULT_AI_EVALUATION_WEIGHTS, ...overrides };
   const cells = describeCells(root, terrains);
   const unitProfiles = describeUnits(units);
   const anchorsMatter = root.settings.matchConditionIds?.includes("core/lose-all-survival-anchors") ?? false;
@@ -365,7 +385,7 @@ export function createAiEvaluator(root: GameState, terrains: TerrainCatalog, uni
     const powerOwners = new Set<PlayerId>();
     const actor = state.turn.currentPlayerId;
     const actionPhase = state.turn.phase === "action";
-    const economy = 3.4 + 1.8 / (1 + state.turn.round / 12);
+    const economy = (3.4 + 1.8 / (1 + state.turn.round / 12)) * weights.economy;
 
     for (const unit of Object.values(state.units)) {
       const cell = cells.get(unit.cellId);
@@ -394,15 +414,15 @@ export function createAiEvaluator(root: GameState, terrains: TerrainCatalog, uni
       if (hasPower) powerOwners.add(unit.ownerId);
       const score = totals.get(team)!;
       score.pieces++;
-      score.value += unit.strength * (profile.move > 0 || profile.attackMax > 0 ? 1 : counterLimit > 0 ? 0.87 : 0.68)
+      score.value += unit.strength * (profile.move > 0 || profile.attackMax > 0 ? 1 : counterLimit > 0 ? 0.87 : 0.68) * weights.material
         + (hasPower ? 0.6 : 0.13) + income * economy
-        + (cell.source && cell.conductor ? 3.5 : 0)
-        + (cell.anchor && anchorsMatter ? 3.5 : 0);
+        + (cell.source && cell.conductor ? 3.5 : 0) * weights.objectives
+        + (cell.anchor && anchorsMatter ? 3.5 : 0) * weights.objectives;
     }
 
     for (const player of players) {
       const points = state.players[player.id]?.reinforcementPoints ?? 0;
-      totals.get(player.teamId)!.value += points * (powerOwners.has(player.id) ? 0.84 : 0.12);
+      totals.get(player.teamId)!.value += points * (powerOwners.has(player.id) ? 0.84 : 0.12) * weights.reserve;
     }
 
     const attacks = new Map<Piece, Map<PlayerId, AttackWave>>();
@@ -416,7 +436,7 @@ export function createAiEvaluator(root: GameState, terrains: TerrainCatalog, uni
           if (piece.powered && neighbor.conductor) expansion += 0.28 + (neighbor.income.amount > 0 ? 0.32 : 0);
           else expansion += 0.10;
         }
-        score.value += Math.min(1.5, expansion) * (0.42 + Math.min(6, piece.unit.strength) * 0.12);
+        score.value += Math.min(1.5, expansion) * (0.42 + Math.min(6, piece.unit.strength) * 0.12) * weights.mobility;
 
         for (const route of piece.cell.routes) {
           if (route.distance === 0) continue;
@@ -452,7 +472,7 @@ export function createAiEvaluator(root: GameState, terrains: TerrainCatalog, uni
     const cuts = exposed.length ? getSupplyCuts(pieces, economy) : undefined;
     const approachLosses = new Map<UnitId, { team: TeamId; value: number }>();
     for (const target of exposed) {
-      const cut = cuts?.get(target.cell.cell.id) ?? 0;
+      const cut = (cuts?.get(target.cell.cell.id) ?? 0) * weights.supplyRisk;
       const lastAnchor = target.cell.anchor && anchorsMatter && anchors.get(target.unit.ownerId) === 1;
       const stake = 1 + target.income * 1.1 + (target.cell.source ? 1.8 : 0)
         + Math.min(35, cut) * 0.48 + (lastAnchor ? 8 : 0);
@@ -472,12 +492,12 @@ export function createAiEvaluator(root: GameState, terrains: TerrainCatalog, uni
         const trade = defense ? Math.min(hold, directBreach ? wave.largest : wave.smallest) : 0;
         const danger = breach ? stake * 0.64 + Math.max(0, hold - trade) * 0.38
           : Math.min(0.9, (totalForce / hold) ** 2) * (stake * 0.29 + (defense ? 0 : totalForce * 0.24));
-        exposure = Math.max(exposure, danger * (immediate ? 1 : target.unit.ownerId === actor ? 0.63 : 0.76));
+        exposure = Math.max(exposure, danger * (immediate ? 1 : target.unit.ownerId === actor ? 0.63 : 0.76) * weights.attack);
       }
       totals.get(target.team!)!.value -= exposure;
       if (target.approachRisk) {
         const { attacker, weight } = target.approachRisk;
-        const extra = (stake + Math.min(20, cut) * 0.24) * weight - exposure;
+        const extra = (stake + Math.min(20, cut) * 0.24) * weight * weights.approachRisk - exposure;
         // One stack can threaten different supply tiles along alternative routes.
         // Charge the most damaging approach rather than every destination at once.
         if (extra > (approachLosses.get(attacker)?.value ?? 0)) {
@@ -488,7 +508,7 @@ export function createAiEvaluator(root: GameState, terrains: TerrainCatalog, uni
     for (const { team, value } of approachLosses.values()) totals.get(team)!.value -= value;
 
     for (const score of totals.values()) {
-      for (const value of score.routes.values()) score.value += value * 0.85;
+      for (const value of score.routes.values()) score.value += value * 0.85 * weights.mobility;
       score.routes.clear();
     }
     cached.set(state, totals);

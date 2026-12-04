@@ -12,6 +12,8 @@ const targetArgs = args[0] === "--test"
   ? ["--test", ...readdirSync(here).filter((name) => name.endsWith(".test.ts")).map((name) => here + name)]
   : args[0] === "--benchmark"
     ? [fileURLToPath(new URL("./competitive-benchmark.ts", import.meta.url)), ...args.slice(1)]
+  : args[0] === "--league"
+    ? [fileURLToPath(new URL("./league-train.ts", import.meta.url)), ...args.slice(1)]
     : [fileURLToPath(new URL("./cli.ts", import.meta.url)), ...args];
 const child = spawn(process.execPath, [cli, "--tsconfig", config, ...targetArgs], {
   stdio: "inherit",

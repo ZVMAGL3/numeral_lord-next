@@ -6,13 +6,15 @@ import { canCounterattack, getPoweredUnitIds } from "../engine.js";
 import { getHexNeighbours, toCellId } from "../hex.js";
 import { applyIntent, getLegalIntents, type GameIntent } from "../simulation.js";
 import type { CellId, GameState, PlayerId, TeamId } from "../state.js";
-import { createAiEvaluator } from "./evaluation.js";
+import { createAiEvaluator, type AiEvaluationWeights } from "./evaluation.js";
 
 export interface AiSearchOptions {
   /** Maximum number of candidate commands applied by the search. */
   readonly maxNodes?: number;
   /** Soft deadline in milliseconds. An individual engine transition runs to completion. */
   readonly maxTimeMs?: number;
+  /** Offline self-play can compare scoring profiles at identical search budgets. */
+  readonly evaluationWeights?: Partial<AiEvaluationWeights>;
 }
 
 interface Search {
@@ -69,7 +71,7 @@ export function chooseAiIntent(
     terrains,
     units,
     conditions: matchConditions,
-    evaluate: createAiEvaluator(state, terrains, units),
+    evaluate: createAiEvaluator(state, terrains, units, options.evaluationWeights),
     neighbors: new Map(),
     deadline: started + timeLimit,
     nodeLimit: Math.max(1, Math.floor(nonnegative(options.maxNodes, 480))),

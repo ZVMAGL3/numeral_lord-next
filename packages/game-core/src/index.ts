@@ -1,5 +1,6 @@
 export * from "./commands.js";
 export { chooseAiIntent, type AiSearchOptions } from "./ai/search.js";
+export { DEFAULT_AI_EVALUATION_WEIGHTS, type AiEvaluationWeights } from "./ai/evaluation.js";
 export * from "./content.js";
 export * from "./engine.js";
 export * from "./hex.js";

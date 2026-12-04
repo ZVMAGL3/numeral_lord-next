@@ -15,6 +15,7 @@
     "test": "pnpm -r test",
     "ai": "node experiments/hunxiao-ai/launch.mjs",
     "ai:benchmark": "node experiments/hunxiao-ai/launch.mjs --benchmark",
+    "ai:league": "node experiments/hunxiao-ai/launch.mjs --league",
     "ai:test": "node experiments/hunxiao-ai/launch.mjs --test",
     "ai:typecheck": "tsc -p experiments/hunxiao-ai/tsconfig.json --noEmit"
   },

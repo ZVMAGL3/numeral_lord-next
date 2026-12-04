@@ -68,7 +68,9 @@ const game = computed(() => position.value.state);
 const currentPlayer = computed(() => game.value?.players[game.value.turn.currentPlayerId]);
 const powered = computed(() => game.value ? [...getPoweredUnitIds(game.value, terrains.value)] : []);
 const legal = computed(() => game.value && editMode.value ? getLegalIntents(game.value, terrains.value, coreUnitCatalog) : []);
-const actionable = computed(() => [...new Set(legal.value.flatMap((intent) => "unitId" in intent ? [intent.unitId] : []))]);
+const actionable = computed(() => [...new Set(legal.value.flatMap((intent) =>
+  intent.type === "move-unit" || intent.type === "attack-unit" ? [intent.unitId] : []))]);
+const reinforceable = computed(() => legal.value.flatMap((intent) => intent.type === "reinforce-unit" ? [intent.unitId] : []));
 const targets = computed(() => legal.value.flatMap((intent) => {
   if (!("unitId" in intent) || intent.unitId !== selectedUnitId.value) return [];
   return intent.type === "move-unit" ? [intent.destinationId] : intent.type === "attack-unit" ? [intent.targetId] : [];
@@ -371,7 +373,7 @@ function exportReplay(): void {
             <p v-if="game" class="replay-board-status">
               <span>第 {{ game.turn.round }} 回合</span>
               <span v-if="game.turn.phase === 'finished'">对局结束</span>
-              <span v-else><i :style="{ background: currentPlayer?.color }" />{{ currentPlayer?.displayName }} · {{ game.turn.phase === 'action' ? '行动' : `剩余 ${currentPlayer?.reinforcementPoints ?? 0} 点` }}</span>
+              <span v-else><i :style="{ background: currentPlayer?.color }" />{{ currentPlayer?.displayName }} · {{ game.turn.phase === 'action' ? '行动' : `加点 · 剩余 ${currentPlayer?.reinforcementPoints ?? 0} 点` }}</span>
             </p>
           </div>
           <div class="replay-controls">
@@ -383,6 +385,7 @@ function exportReplay(): void {
         <div class="replay-board-frame">
           <HexBoard v-if="game" ref="boardRef" :state="game" fit-to-viewport :selected-unit-id="selectedUnitId"
             :legal-action-cell-ids="targets" :actionable-unit-ids="actionable" :powered-unit-ids="powered"
+            :highlighted-unit-ids="game.turn.phase === 'reinforcement' ? reinforceable : actionable"
             :terrain-catalog="terrains" :terrain-visual-assets="visualAssets" @cell-click="onCellClick" @background-click="selectedUnitId = null" />
           <p v-else-if="loadingMap" class="replay-status" role="status">正在加载棋谱所需地图内容…</p>
           <p v-else class="replay-status" role="alert">{{ mapLoadError || position.error }}</p>

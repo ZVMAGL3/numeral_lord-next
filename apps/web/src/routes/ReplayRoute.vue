@@ -4,14 +4,16 @@ import { useRoute } from "vue-router";
 import { coreTerrainCatalog, coreUnitCatalog } from "@numeral-lord/core-content";
 import { getLegalIntents, getPoweredUnitIds, type CellId, type GameIntent, type UnitId } from "@numeral-lord/game-core";
 import HexBoard from "../components/HexBoard.vue";
+import ReplayForkTree from "../components/ReplayForkTree.vue";
 import { loadedTerrainCatalogRevision, resolveMapCatalogs, terrainVisualAssetsForCatalogs } from "../content/installed-content";
 import { aiChallengeMap } from "../rooms/ai-match";
 import { readMatchHistoryRecord } from "../rooms/match-history";
 import { loadReplayMapMods } from "../rooms/replay-map-mods";
+import { formatReinforcementVector, getReinforcementVector } from "../rooms/replay-reinforcement-vector";
 import {
-  REPLAY_ROOT_ID, annotateReplayNode, appendReplayMove, createReplayDocument, decodeReplayDocument,
+  REPLAY_ROOT_ID, annotateReplayNode, appendReplayMove, appendReplayReinforcement, createReplayDocument, decodeReplayDocument,
   getReplayPath, promoteReplayBranch, pruneReplayBranch, replayFromMatchHistory, replayPosition,
-  validateReplayPositions, type ReplayDocument, type ReplayNode
+  validateReplayPositions, type ReplayDocument
 } from "../rooms/replay-tree";
 
 const route = useRoute();
@@ -76,25 +78,19 @@ const selectedNode = computed(() => doc.value?.nodes[selectedId.value]);
 const line = computed(() => doc.value ? getReplayPath(doc.value, lineEndId.value) : []);
 const stepIndex = computed(() => Math.max(0, line.value.findIndex((node) => node.id === selectedId.value)));
 const lastStep = computed(() => Math.max(0, line.value.length - 1));
-const selectedPath = computed(() => new Set(doc.value ? getReplayPath(doc.value, selectedId.value).map(({ id }) => id) : []));
-const tree = computed(() => {
-  if (!doc.value) return [];
-  const nodes = doc.value.nodes;
-  const rows: { node: ReplayNode; depth: number; step: number; branch: boolean }[] = [];
-  const pending = [{ id: REPLAY_ROOT_ID, depth: 0, step: 0, branch: false }];
-  while (pending.length) {
-    const { id, depth, step, branch } = pending.pop()!;
-    const node = nodes[id]!;
-    rows.push({ node, depth, step, branch });
-    for (let index = node.children.length - 1; index >= 0; index--) {
-      pending.push({ id: node.children[index]!, depth: depth + (index > 0 ? 1 : 0), step: step + 1, branch: index > 0 });
-    }
+const nodes = computed(() => Object.values(doc.value?.nodes ?? {}));
+const branchCount = computed(() => nodes.value.reduce((total, { children }) => total + Math.max(0, children.length - 1), 0));
+const currentPath = computed(() => doc.value ? getReplayPath(doc.value, selectedId.value) : []);
+const onMainline = computed(() => currentPath.value.every((node, index, path) => index === 0 || path[index - 1]?.children[0] === node.id));
+const currentAllocation = computed(() => {
+  const placements = [];
+  for (let index = currentPath.value.length - 1; index >= 0; index--) {
+    const move = currentPath.value[index]!;
+    if (move.intent?.type !== "reinforce-unit" || move.actorId !== selectedNode.value?.actorId) break;
+    placements.push({ cellId: move.sourceCellId, unitId: move.intent.unitId });
   }
-  return rows;
+  return getReinforcementVector(placements);
 });
-const branchCount = computed(() => tree.value.filter((row) => row.branch).length);
-const onMainline = computed(() => doc.value ? getReplayPath(doc.value, selectedId.value).every((node, index, path) =>
-  index === 0 || path[index - 1]?.children[0] === node.id) : true);
 
 function makeExample(): { record: ReplayDocument; nodeId: string } {
   let record = createReplayDocument({ title: "昏晓 · 示例棋谱", mapCode: aiChallengeMap.code });
@@ -263,11 +259,19 @@ function promote(): void {
 function addMove(intent: GameIntent): void {
   const state = game.value;
   if (!state || !doc.value) return;
-  const sourceCellId = "unitId" in intent ? state.units[intent.unitId]?.cellId : undefined;
-  const wasBranch = !!selectedNode.value?.children.length;
-  const move = appendReplayMove(doc.value, selectedId.value, intent, { actorId: state.turn.currentPlayerId, ...(sourceCellId ? { sourceCellId } : {}) });
-  if (move.document !== doc.value) message.value = wasBranch ? "已添加新分支。" : "已添加着法。";
-  changeDocument(move.document, move.nodeId);
+  try {
+    const sourceCellId = "unitId" in intent ? state.units[intent.unitId]?.cellId : undefined;
+    const move = intent.type === "reinforce-unit"
+      ? appendReplayReinforcement(doc.value, selectedId.value, intent, catalog.value)
+      : { ...appendReplayMove(doc.value, selectedId.value, intent, {
+        actorId: state.turn.currentPlayerId, ...(sourceCellId ? { sourceCellId } : {})
+      }), reusedAllocation: false };
+    if (move.reusedAllocation) message.value = "分配相同，已打开已有的加点局面。";
+    else if (move.document !== doc.value) message.value = selectedNode.value?.children.length ? "已添加新分支。" : "已添加着法。";
+    changeDocument(move.document, move.nodeId);
+  } catch (error) {
+    message.value = error instanceof Error ? error.message : "无法添加着法。";
+  }
 }
 
 function onCellClick(cellId: CellId): void {
@@ -340,24 +344,6 @@ function exportReplay(): void {
   message.value = "已导出棋谱 JSON。";
 }
 
-function cellLabel(id?: CellId): string {
-  if (!id) return "";
-  const [column, row] = id.split(",").map(Number);
-  return Number.isInteger(column) && Number.isInteger(row) ? `${row! + 1}行${column! + 1}列` : id;
-}
-
-function labelMove(node: ReplayNode): string {
-  const intent = node.intent;
-  if (!intent) return "初始局面";
-  const source = cellLabel(node.sourceCellId);
-  switch (intent.type) {
-    case "move-unit": return `${source ? `${source} → ` : "移动至 "}${cellLabel(intent.destinationId)}`;
-    case "attack-unit": return `${source ? `${source} ` : ""}攻击 ${cellLabel(intent.targetId)}`;
-    case "reinforce-unit": return source ? `${source} 加 1 点` : "为单位加 1 点";
-    case "end-action-phase": return "结束行动";
-    case "end-reinforcement-phase": return "结束加点";
-  }
-}
 </script>
 
 <template>
@@ -409,29 +395,17 @@ function labelMove(node: ReplayNode): string {
             <button class="replay-button replay-icon" type="button" aria-label="下一步" :disabled="stepIndex >= lastStep" @click="stopPlayback(); seek(stepIndex + 1)">›</button>
             <button class="replay-button replay-icon" type="button" aria-label="跳到线路末尾" :disabled="stepIndex >= lastStep" @click="stopPlayback(); seek(lastStep)">›|</button>
           </div>
-          <input type="range" min="0" :max="lastStep" :value="stepIndex" aria-label="棋谱播放进度" :disabled="!lastStep" @input="stopPlayback(); seek(Number(($event.target as HTMLInputElement).value))" />
-          <span class="replay-step">{{ stepIndex }} / {{ lastStep }}</span>
+          <span class="replay-step">{{ stepIndex ? `第 ${stepIndex} 步` : '初始局面' }}</span>
         </div>
       </section>
 
       <aside class="replay-side">
         <section class="replay-tree-panel" aria-label="着法树">
           <header class="replay-panel-header">
-            <div><h2>着法树</h2><small>{{ tree.length - 1 }} 步 · {{ branchCount }} 条支线</small></div>
+            <div><h2>着法树</h2><small>{{ nodes.length - 1 }} 步 · {{ branchCount }} 条支线</small></div>
             <button class="replay-button" type="button" :disabled="!undoHistory.length" @click="undo">撤销</button>
           </header>
-          <ol class="replay-tree">
-            <li v-for="row in tree" :key="row.node.id" :style="{ '--depth': Math.min(row.depth, 5) }">
-              <button class="replay-node" :class="{ 'is-path': selectedPath.has(row.node.id), 'is-active': row.node.id === selectedId }" type="button"
-                :aria-current="row.node.id === selectedId ? 'step' : undefined" @click="selectNode(row.node.id)">
-                <span class="replay-node-step">{{ row.step || '–' }}</span>
-                <span v-if="row.node.actorId" class="replay-seat-dot" :style="{ background: game?.players[row.node.actorId]?.color }" :title="game?.players[row.node.actorId]?.displayName" />
-                <span class="replay-node-label">{{ labelMove(row.node) }}</span>
-                <small v-if="row.branch">支线</small>
-                <small v-if="row.node.note" title="有备注" aria-label="有备注">▤</small>
-              </button>
-            </li>
-          </ol>
+          <ReplayForkTree :document="doc" :selected-id="selectedId" :players="game?.players" @select="selectNode" />
           <div class="replay-branch-actions">
             <button class="replay-button" type="button" :disabled="onMainline" @click="promote">设为主线</button>
             <button class="replay-button replay-danger" type="button" :disabled="!selectedNode?.parentId" @click="prune">剪除分支</button>
@@ -442,6 +416,7 @@ function labelMove(node: ReplayNode): string {
           <header class="replay-note-header">
             <h2>局面备注</h2><small>{{ stepIndex ? `第 ${stepIndex} 步` : '开局' }}</small>
           </header>
+          <p v-if="currentAllocation.length > 1" class="replay-allocation" aria-label="本阶段加点分配">{{ formatReinforcementVector(currentAllocation) }}</p>
           <textarea class="replay-note" :value="selectedNode?.note" maxlength="16384" aria-label="当前局面备注" placeholder="记下这里的想法或待验证的走法…" @change="editNote" />
           <p class="replay-status" role="status">{{ failedSave ? '浏览器无法保存草稿，请导出 JSON。' : message || '草稿保存在此浏览器' }}</p>
         </section>

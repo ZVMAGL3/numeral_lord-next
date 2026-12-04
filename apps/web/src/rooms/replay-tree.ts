@@ -7,6 +7,7 @@ import {
 } from "@numeral-lord/core-content";
 import { applyIntent, type CellId, type GameIntent, type GameState, type LobbyModSettings, type PlayerId, type UnitId } from "@numeral-lord/game-core";
 import type { MatchHistoryRecord } from "./match-history";
+import { addReinforcementPoint, getReinforcementVector, type ReplayReinforcementVector } from "./replay-reinforcement-vector";
 
 export const REPLAY_ROOT_ID = "root";
 const REPLAY_FORMAT = "numeral-lord-replay";
@@ -327,7 +328,11 @@ function applyReplayNode(state: GameState, node: ReplayNode, catalogs: MapCatalo
   if (node.sourceCellId && "unitId" in node.intent && state.units[node.intent.unitId]?.cellId !== node.sourceCellId) {
     throw new Error(`第 ${state.sequence + 1} 步的单位位置与棋谱不一致。`);
   }
-  const result = applyIntent(state, node.intent, `replay-${node.id}`, catalogs.terrains ?? coreTerrainCatalog,
+  return applyReplayIntent(state, node.intent, `replay-${node.id}`, catalogs);
+}
+
+function applyReplayIntent(state: GameState, intent: GameIntent, commandId: string, catalogs: MapCatalogs): GameState {
+  const result = applyIntent(state, intent, commandId, catalogs.terrains ?? coreTerrainCatalog,
     catalogs.units ?? coreUnitCatalog, catalogs.matchConditions ?? coreMatchConditionCatalog);
   if (!result.accepted) throw new Error(`第 ${state.sequence + 1} 步无法走出。 ${result.error.message}`);
   return result.state;
@@ -337,6 +342,94 @@ export function replayPosition(document: ReplayDocument, nodeId: string, catalog
   let state = replayInitialPosition(document, catalogs);
   for (const node of getReplayPath(document, nodeId).slice(1)) state = applyReplayNode(state, node, catalogs);
   return state;
+}
+
+function sameReinforcementPhase(first: GameState, second: GameState): boolean {
+  return first.turn.phase === "reinforcement" && second.turn.phase === "reinforcement"
+    && first.turn.currentPlayerId === second.turn.currentPlayerId && first.turn.round === second.turn.round;
+}
+
+function positionSignature(state: GameState): string {
+  return JSON.stringify(state, (_key, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    const record = value as Readonly<Record<string, unknown>>;
+    return Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]]));
+  });
+}
+
+/** Keep the recorded chronological path, reusing an equivalent allocation when editing. */
+export function appendReplayReinforcement(
+  document: ReplayDocument, at: string, intent: Extract<GameIntent, { type: "reinforce-unit" }>, catalogs: MapCatalogs = {}
+): { document: ReplayDocument; nodeId: string; reusedAllocation: boolean } {
+  const path = getReplayPath(document, at);
+  let state = replayInitialPosition(document, catalogs);
+  let origin = { node: path[0]!, state };
+  const placements: { cellId: CellId | undefined; unitId: UnitId }[] = [];
+  for (const node of path.slice(1)) {
+    const next = applyReplayNode(state, node, catalogs);
+    if (!sameReinforcementPhase(state, next)) {
+      origin = { node, state: next };
+      placements.length = 0;
+    } else if (node.intent?.type === "reinforce-unit") {
+      const { unitId } = node.intent;
+      placements.push({ cellId: state.units[unitId]?.cellId, unitId });
+    }
+    state = next;
+  }
+
+  const selected = path.at(-1)!;
+  const existingChild = selected.children.map((id) => requireNode(document, id)).find((node) =>
+    node.intent?.type === "reinforce-unit" && node.intent.unitId === intent.unitId);
+  if (existingChild) {
+    applyReplayNode(state, existingChild, catalogs);
+    return { document, nodeId: existingChild.id, reusedAllocation: false };
+  }
+
+  const next = applyReplayIntent(state, intent, "replay-new-reinforcement", catalogs);
+  const sourceCellId = state.units[intent.unitId]?.cellId;
+  if (placements.length) {
+    const allocation = getReinforcementVector([...placements, { cellId: sourceCellId, unitId: intent.unitId }]);
+    const equivalent = findEquivalentAllocation(document, origin, allocation, next, catalogs);
+    if (equivalent) return { document, nodeId: equivalent, reusedAllocation: true };
+  }
+
+  const actorId = state.turn.currentPlayerId;
+  return { ...appendReplayMove(document, at, intent, { actorId, ...(sourceCellId ? { sourceCellId } : {}) }), reusedAllocation: false };
+}
+
+function findEquivalentAllocation(
+  document: ReplayDocument, origin: { node: ReplayNode; state: GameState }, allocation: ReplayReinforcementVector,
+  target: GameState, catalogs: MapCatalogs
+): string | undefined {
+  const pointsByCell = new Map(allocation.flatMap((entry) => "cellId" in entry ? [[entry.cellId, entry.points] as const] : []));
+  const pending: { node: ReplayNode; state: GameState; vector: ReplayReinforcementVector }[] = [{ ...origin, vector: [] }];
+  let signature: string | undefined;
+  while (pending.length) {
+    const current = pending.pop()!;
+    if (current.state.sequence === target.sequence) {
+      // On the same step, an allocation within the target counts must be equal.
+      // Compare the complete position too, since active rules may depend on the order.
+      if (positionSignature(current.state) === (signature ??= positionSignature(target))) return current.node.id;
+      continue;
+    }
+    if (!sameReinforcementPhase(origin.state, current.state)) continue;
+    for (let index = current.node.children.length - 1; index >= 0; index--) {
+      const child = requireNode(document, current.node.children[index]!);
+      if (child.intent?.type !== "reinforce-unit") continue;
+      const { unitId } = child.intent;
+      const cellId = current.state.units[unitId]?.cellId;
+      if (!cellId) continue;
+      const candidate = addReinforcementPoint(current.vector, cellId, unitId);
+      if (candidate.some((entry) => !("cellId" in entry) || entry.points > (pointsByCell.get(entry.cellId) ?? 0))) continue;
+      try {
+        const state = applyReplayNode(current.state, child, catalogs);
+        pending.push({ node: child, state, vector: candidate });
+      } catch {
+        // Older variations can become invalid when their map's active rules change.
+      }
+    }
+  }
+  return undefined;
 }
 
 /** Verify every variation using the same rules as the live board. */

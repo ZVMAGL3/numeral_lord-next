@@ -29,6 +29,7 @@ const trailUnitId = ref<UnitId | null>(null);
 const markMode = ref(false);
 const markDialog = ref<HTMLDialogElement | null>(null);
 const markCellId = ref<CellId | null>(null);
+const focusedMarkCellId = ref<CellId | null>(null);
 const markText = ref("");
 const markKind = ref<ReplayCellMarkKind>("tag");
 const markError = ref("");
@@ -103,13 +104,19 @@ const cellBadges = computed<readonly BoardCellBadge[]>(() => {
     for (const item of trail) {
       badges.push({
         cellId: item.cellId, text: item.kind === "target" ? `×${item.step}` : String(item.step),
-        color: item.kind === "target" ? "#ffb0a3" : "#b6dcea", corner: "left"
+        color: item.kind === "target" ? "#ffb0a3" : "#b6dcea", kind: "trail"
       });
     }
   }
-  for (const mark of selectedNode.value?.cellMarks ?? []) {
-    const color = markPresets.find(({ kind }) => kind === mark.kind)?.color ?? markPresets[3].color;
-    badges.push({ cellId: mark.cellId, text: mark.text, color, corner: "right" });
+  const marks = selectedNode.value?.cellMarks;
+  if (marks?.length) {
+    const selectedUnitCellId = selectedUnitId.value ? game.value?.units[selectedUnitId.value]?.cellId : undefined;
+    const targetsAfterSelection = new Set(targets.value);
+    for (const mark of marks) {
+      const color = markPresets.find(({ kind }) => kind === mark.kind)?.color ?? markPresets[3].color;
+      const active = mark.cellId === focusedMarkCellId.value || mark.cellId === selectedUnitCellId || targetsAfterSelection.has(mark.cellId);
+      badges.push({ cellId: mark.cellId, text: mark.text, color, kind: "mark", active });
+    }
   }
   return badges;
 });
@@ -172,6 +179,7 @@ function replaceDocument(record: ReplayDocument, nodeId = REPLAY_ROOT_ID): void 
   selectedId.value = nodeId;
   lineEndId.value = lastInLine(record, nodeId);
   selectedUnitId.value = null;
+  focusedMarkCellId.value = null;
 }
 
 watch(storageKey, async (key, _previous, onCleanup) => {
@@ -225,6 +233,7 @@ function seek(index: number): void {
   if (!node) return;
   selectedId.value = node.id;
   selectedUnitId.value = null;
+  focusedMarkCellId.value = null;
 }
 
 function stopPlayback(): void {
@@ -318,10 +327,13 @@ function onCellClick(cellId: CellId): void {
   if (!state) return;
   const unitId = state.cells[cellId]?.unitId;
   if (markMode.value) {
+    focusedMarkCellId.value = cellId;
     openMarkDialog(cellId);
     return;
   }
   if (!editMode.value) {
+    const hasMark = selectedNode.value?.cellMarks?.some((mark) => mark.cellId === cellId);
+    focusedMarkCellId.value = hasMark && focusedMarkCellId.value !== cellId ? cellId : null;
     if (showTrail.value) trailUnitId.value = unitId === trailUnitId.value ? null : unitId ?? null;
     return;
   }
@@ -334,6 +346,7 @@ function onCellClick(cellId: CellId): void {
 function toggleEditing(): void {
   stopPlayback();
   selectedUnitId.value = null;
+  focusedMarkCellId.value = null;
   markMode.value = false;
   editMode.value = !editMode.value;
 }
@@ -347,6 +360,7 @@ function toggleMarking(): void {
   stopPlayback();
   editMode.value = false;
   selectedUnitId.value = null;
+  focusedMarkCellId.value = null;
   markMode.value = !markMode.value;
 }
 
@@ -368,12 +382,15 @@ function chooseMarkPreset(preset: typeof markPresets[number]): void {
 function saveCellMark(text: string): void {
   if (!doc.value || !markCellId.value) return;
   try {
-    const updated = setReplayCellMark(doc.value, selectedId.value, markCellId.value, text, markKind.value);
+    const cellId = markCellId.value;
+    const label = text.trim();
+    const updated = setReplayCellMark(doc.value, selectedId.value, cellId, text, markKind.value);
     const variation = lineEndId.value;
     changeDocument(updated);
     lineEndId.value = variation;
+    focusedMarkCellId.value = label ? cellId : null;
     markDialog.value?.close();
-    message.value = text.trim() ? "格子标记已保存。" : "已清除格子标记。";
+    message.value = label ? "格子标记已保存。" : "已清除格子标记。";
   } catch (error) {
     markError.value = error instanceof Error ? error.message : "无法保存格子标记。";
   }
@@ -382,6 +399,7 @@ function saveCellMark(text: string): void {
 function clearBoardSelection(): void {
   selectedUnitId.value = null;
   trailUnitId.value = null;
+  focusedMarkCellId.value = null;
 }
 
 function newReplay(): void {

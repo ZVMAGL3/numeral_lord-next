@@ -87,6 +87,7 @@ const renderedUnitLabels = new Map<CellId, { readonly key: string; readonly text
 let interactionLayers: { legal: Container; counterattack: Container; selection: Container } | undefined;
 let cellBadgeLayer: Container | undefined;
 let lastBadgeDraw: { badges: readonly BoardCellBadge[] | undefined; layout: number } | undefined;
+const renderedCellBadges = new Map<string, { key: string; container: Container }>();
 let terrainLayer: Container | undefined;
 let unitLayer: Container | undefined;
 let terrainOverlayLayer: Container | undefined;
@@ -141,6 +142,7 @@ const cellLayouts = new Map<CellId, { x: number; y: number; radius: number }>();
 let cellHitTestGeometry: BoardHitTestGeometry | undefined;
 const powered = computed(() => new Set(props.poweredUnitIds));
 const actionableUnits = computed(() => new Set(props.actionableUnitIds));
+const markedCells = computed(() => new Set(props.cellBadges?.filter((badge) => badge.kind === "mark").map((badge) => badge.cellId)));
 const UNIT_STRENGTH_BITMAP_FONT = "NumeralLordUnitStrength";
 let unitStrengthBitmapFontInstalled = false;
 
@@ -380,6 +382,7 @@ onBeforeUnmount(() => {
   interactionLayers = undefined;
   cellBadgeLayer = undefined;
   lastBadgeDraw = undefined;
+  renderedCellBadges.clear();
   terrainLayer = undefined;
   unitLayer = undefined;
   terrainOverlayLayer = undefined;
@@ -430,6 +433,17 @@ watch([() => props.terrainCatalog, () => props.terrainVisualAssets], () => {
 watch([() => props.selectedUnitId, () => props.legalActionCellIds, () => props.counterattackCellIds,
   () => props.noCounterattackCellIds], drawInteractionOverlay);
 watch(() => props.cellBadges, drawCellBadges);
+watch(markedCells, (current, previous) => {
+  const highlightedIds = props.highlightedUnitIds === undefined
+    ? actionableUnits.value
+    : new Set(props.highlightedUnitIds);
+  for (const cellId of new Set([...current, ...previous])) {
+    const cell = props.state.cells[cellId];
+    if (cell && current.has(cellId) !== previous.has(cellId)) {
+      updateUnitStrengthLabel(cell, highlightedIds, powered.value);
+    }
+  }
+});
 watch([() => props.viewZoom, () => props.viewPan], () => applyCamera());
 
 function draw(): void {
@@ -897,28 +911,57 @@ function drawCellBadges(): void {
   lastBadgeDraw = { badges, layout: layoutRevision };
   if (!cellBadgeLayer) {
     cellBadgeLayer = new Container({ label: "cell-badges", eventMode: "none", interactiveChildren: false });
+    cellBadgeLayer.sortableChildren = true;
     cellBadgeLayer.zIndex = BOARD_RENDER_Z_INDEX.selectionEffect + 1;
     cameraLayer.addChild(cellBadgeLayer);
   }
-  cellBadgeLayer.removeChildren().forEach((child) => child.destroy());
+  const drawn = new Set<string>();
   for (const badge of badges ?? []) {
     const layout = cellLayouts.get(badge.cellId);
     if (!layout) continue;
+    const id = `${badge.kind}:${badge.cellId}`;
+    drawn.add(id);
+    const isMark = badge.kind === "mark";
+    const isActive = isMark && badge.active;
+    const key = [layoutRevision, badge.text, badge.color, isActive].join("\u0000");
+    const previous = renderedCellBadges.get(id);
+    if (previous?.key === key) continue;
+    if (previous) {
+      cellBadgeLayer.removeChild(previous.container);
+      previous.container.destroy({ children: true });
+    }
     const { x, y, radius } = layout;
+    const centerX = isMark ? x : x - radius * 0.42;
+    const centerY = isMark ? y : y - radius * 0.52;
+    const fontRatio = isMark ? (isActive ? 0.52 : 0.44) : 0.32;
+    const heightRatio = isMark ? (isActive ? 0.66 : 0.54) : 0.43;
     const text = new Text({ text: badge.text, style: {
-      fontFamily: ["Microsoft YaHei", "Arial", "sans-serif"], fontSize: Math.max(3, radius * 0.32), fontWeight: "700", fill: badge.color
+      fontFamily: ["Microsoft YaHei", "Arial", "sans-serif"], fontSize: Math.max(3, radius * fontRatio),
+      fontWeight: "700", fill: isActive ? 0x10202c : badge.color
     } });
-    const maxTextWidth = radius * 0.64;
+    const maxTextWidth = radius * (isMark ? 1.08 : 0.64);
     if (text.width > maxTextWidth) text.scale.set(maxTextWidth / text.width);
-    const width = Math.max(radius * 0.39, text.width + radius * 0.17);
-    const height = radius * 0.43;
+    const width = Math.max(radius * (isMark ? heightRatio : 0.39), text.width + radius * (isMark ? 0.28 : 0.17));
+    const height = radius * heightRatio;
     text.anchor.set(0.5);
-    text.position.set(x + radius * (badge.corner === "left" ? -0.42 : 0.42), y - radius * 0.52);
-    const pad = new Graphics().roundRect(text.x - width / 2, text.y - height / 2, width, height, height * 0.27)
-      .fill({ color: 0x10202c, alpha: 0.96 })
-      .stroke({ color: badge.color, width: Math.max(0.6, radius * 0.03), alpha: 0.92 });
-    cellBadgeLayer.addChild(pad, text);
+    text.position.set(centerX, centerY);
+    text.alpha = isMark && !isActive ? 0.83 : 1;
+    const pad = new Graphics().roundRect(centerX - width / 2, centerY - height / 2, width, height, height * 0.27)
+      .fill({ color: isActive ? badge.color : 0x10202c, alpha: isMark && !isActive ? 0.79 : 0.96 })
+      .stroke({ color: badge.color, width: Math.max(0.6, radius * 0.03), alpha: isMark && !isActive ? 0.59 : 0.92 });
+    const container = new Container({ eventMode: "none", interactiveChildren: false });
+    container.zIndex = isMark ? 1 : 0;
+    container.addChild(pad, text);
+    cellBadgeLayer.addChild(container);
+    renderedCellBadges.set(id, { key, container });
   }
+  for (const [id, { container }] of renderedCellBadges) {
+    if (drawn.has(id)) continue;
+    cellBadgeLayer.removeChild(container);
+    container.destroy({ children: true });
+    renderedCellBadges.delete(id);
+  }
+  requestPreviewRender();
 }
 
 function createTileFrame({ x, y, radius }: { x: number; y: number; radius: number }, color: number, alpha: number): Graphics {
@@ -1066,8 +1109,10 @@ function updateUnitStrengthLabel(
   }
   const highlighted = props.preview || props.editable || highlightedIds.has(unit.id);
   const isPowered = poweredUnitIds.has(unit.id);
-  const fontSize = getUnitStrengthFontSize(layout.radius, isPowered, props.preview && !props.editable);
-  const key = [unit.id, unit.strength, isPowered, highlighted, fontSize, layout.x, layout.y, layout.radius].join("\u0000");
+  const marked = markedCells.value.has(cell.id);
+  const fontSize = getUnitStrengthFontSize(layout.radius, isPowered, props.preview && !props.editable) * (marked ? 0.8 : 1);
+  const y = layout.y + layout.radius * (marked ? 0.55 : 0.02);
+  const key = [unit.id, unit.strength, isPowered, highlighted, fontSize, layout.x, y, layout.radius].join("\u0000");
   if (previous?.key === key) return;
   if (previous) {
     unitStrengthLayer.removeChild(previous.text);
@@ -1087,7 +1132,7 @@ function updateUnitStrengthLabel(
   });
   text.alpha = highlighted ? 1 : 0.46;
   text.anchor.set(0.5);
-  text.position.set(layout.x, layout.y + layout.radius * 0.02);
+  text.position.set(layout.x, y);
   text.eventMode = "none";
   unitStrengthLayer.addChild(text);
   renderedUnitLabels.set(cell.id, { key, text });

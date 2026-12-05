@@ -1,8 +1,12 @@
 import type { CellId } from "@numeral-lord/game-core";
 
-export interface BoardCellBadge {
+interface BoardCellBadgeContent {
   readonly cellId: CellId;
   readonly text: string;
   readonly color: string;
-  readonly corner: "left" | "right";
 }
+
+export type BoardCellBadge = BoardCellBadgeContent & (
+  | { readonly kind: "trail" }
+  | { readonly kind: "mark"; readonly active: boolean }
+);

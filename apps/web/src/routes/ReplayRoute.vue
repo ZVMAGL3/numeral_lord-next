@@ -100,6 +100,11 @@ const position = computed(() => {
   catch (error) { return { state: null, trail: [], continuationUnitId: null, error: error instanceof Error ? error.message : "无法还原此局面。" }; }
 });
 const game = computed(() => position.value.state);
+const recordedSources = computed<ReadonlyMap<string, CellId>>((previous) => {
+  const missing = position.value.trail.filter(({ nodeId }) => !doc.value?.nodes[nodeId]?.sourceCellId);
+  if (previous?.size === missing.length && missing.every(({ nodeId, from }) => previous.get(nodeId) === from)) return previous;
+  return new Map(missing.map(({ nodeId, from }) => [nodeId, from] as const));
+});
 const currentPlayer = computed(() => game.value?.players[game.value.turn.currentPlayerId]);
 const powered = computed(() => game.value ? [...getPoweredUnitIds(game.value, terrains.value)] : []);
 const legal = computed(() => game.value && editMode.value && !isPlaying.value ? getLegalIntents(game.value, terrains.value, coreUnitCatalog) : []);
@@ -554,7 +559,7 @@ function exportReplay(): void {
           </div>
         </div>
         <div class="replay-board-frame">
-          <HexBoard v-if="game" ref="boardRef" :state="game" fit-to-viewport :selected-unit-id="selectedUnitId ?? focusedTrailUnit?.id ?? null"
+          <HexBoard v-if="game" ref="boardRef" :state="game" fit-to-viewport show-coordinates :selected-unit-id="selectedUnitId ?? focusedTrailUnit?.id ?? null"
             :legal-action-cell-ids="targets" :actionable-unit-ids="actionable" :powered-unit-ids="powered"
             :highlighted-unit-ids="game.turn.phase === 'reinforcement' ? reinforceable : actionable"
             :terrain-catalog="terrains" :terrain-visual-assets="visualAssets" :cell-badges="cellBadges"
@@ -587,7 +592,7 @@ function exportReplay(): void {
             <div><h2>着法树</h2><small>{{ nodes.length - 1 }} 步 · {{ branchCount }} 条支线</small></div>
             <button class="replay-button" type="button" :disabled="!undoHistory.length" @click="undo">撤销</button>
           </header>
-          <ReplayForkTree :document="doc" :selected-id="selectedId" :players="game?.players" @select="selectNode" />
+          <ReplayForkTree :document="doc" :selected-id="selectedId" :players="game?.players" :recorded-sources="recordedSources" @select="selectNode" />
           <div class="replay-branch-actions">
             <button class="replay-button" type="button" :disabled="onMainline" @click="promote">设为主线</button>
             <button class="replay-button replay-danger" type="button" :disabled="!selectedNode?.parentId" @click="prune">剪除分支</button>

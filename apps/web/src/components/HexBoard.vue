@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Application, Assets, BitmapFont, BitmapText, Container, Graphics, Rectangle, Sprite, Text, Texture, type FederatedPointerEvent } from "pixi.js";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import type { CellId, GameState, PlayerId, TerrainCatalog, TerrainVisualSpec, UnitId } from "@numeral-lord/game-core";
+import { formatNotationColumn, type CellId, type GameState, type PlayerId, type TerrainCatalog, type TerrainVisualSpec, type UnitId } from "@numeral-lord/game-core";
 import { getBoardDragThreshold, getBoardWheelZoomFactor, hasBoardDragDistance, MAX_BOARD_ZOOM, MIN_BOARD_ZOOM, zoomBoardCameraAtPoint, type BoardPoint } from "../board/board-camera.js";
 import type { BoardCellBadge } from "../board/board-cell-badge.js";
 import { findBoardCellAtPoint, type BoardHitTestGeometry } from "../board/board-hit-test.js";
@@ -30,6 +30,8 @@ const props = withDefaults(defineProps<{
   preview?: boolean;
   /** Fit an interactive board to its frame before applying camera zoom. */
   fitToViewport?: boolean;
+  /** Show the notation columns and rows outside the hex grid. */
+  showCoordinates?: boolean;
   /** 地图编辑器复用实际渲染器，并接收格子点击。 */
   editable?: boolean;
   /** 编辑器只绘制这些发生变化的格子；其余场景仍走完整同步。 */
@@ -85,6 +87,8 @@ const renderedUnitCells = new Map<CellId, {
 const renderedTerrainCells = new Map<CellId, { readonly base: Container; readonly top: Container }>();
 const renderedUnitLabels = new Map<CellId, { readonly key: string; readonly text: BitmapText }>();
 let interactionLayers: { legal: Container; counterattack: Container; selection: Container } | undefined;
+let coordinatesLayer: Container | undefined;
+let coordinatesLayoutRevision = -1;
 let cellBadgeLayer: Container | undefined;
 let lastBadgeDraw: { badges: readonly BoardCellBadge[] | undefined; layout: number } | undefined;
 const renderedCellBadges = new Map<string, { key: string; container: Container }>();
@@ -380,6 +384,8 @@ onBeforeUnmount(() => {
   renderedTerrainCells.clear();
   renderedUnitLabels.clear();
   interactionLayers = undefined;
+  coordinatesLayer?.destroy({ children: true });
+  coordinatesLayer = undefined;
   cellBadgeLayer = undefined;
   lastBadgeDraw = undefined;
   renderedCellBadges.clear();
@@ -432,6 +438,7 @@ watch([() => props.terrainCatalog, () => props.terrainVisualAssets], () => {
 }, { deep: true });
 watch([() => props.selectedUnitId, () => props.legalActionCellIds, () => props.counterattackCellIds,
   () => props.noCounterattackCellIds], drawInteractionOverlay);
+watch(() => props.showCoordinates, drawCoordinates);
 watch(() => props.cellBadges, drawCellBadges);
 watch(markedCells, (current, previous) => {
   const highlightedIds = props.highlightedUnitIds === undefined
@@ -660,6 +667,7 @@ function draw(): void {
   }
   applyCamera(width, height);
   drawInteractionOverlay();
+  drawCoordinates();
   drawCellBadges();
   const labelStartedAt = performance.now();
   drawUnitStrengthLabels();
@@ -902,6 +910,45 @@ function drawInteractionOverlay(): void {
     sequence: props.state.sequence,
     durationMs: performance.now() - drawStartedAt
   });
+}
+
+function drawCoordinates(): void {
+  if (!props.showCoordinates) {
+    if (!coordinatesLayer) return;
+    coordinatesLayer.destroy({ children: true });
+    coordinatesLayer = undefined;
+    requestPreviewRender();
+    return;
+  }
+  const geometry = cellHitTestGeometry;
+  if (!cameraLayer || !geometry || (coordinatesLayer && coordinatesLayoutRevision === layoutRevision)) return;
+
+  coordinatesLayer?.destroy({ children: true });
+  const layer = new Container({ label: "board-coordinates", eventMode: "none", interactiveChildren: false });
+  layer.zIndex = BOARD_RENDER_Z_INDEX.unitStrength;
+  const { columns, rows, originX, originY, radius } = geometry;
+  const columnWidth = Math.sqrt(3) * radius;
+  const fontSize = Math.min(13, radius * 0.55);
+  const gap = Math.max(6, fontSize);
+  const style = { fill: "#a7bacb", fontFamily: "monospace", fontSize };
+  function addCoordinate(text: string, x: number, y: number): void {
+    const label = new Text({ text, style });
+    label.anchor.set(0.5);
+    label.position.set(x, y);
+    layer.addChild(label);
+  }
+
+  for (let column = 0; column < columns; column++) {
+    // The first (zero-based even) row shifts right by half a hex.
+    addCoordinate(formatNotationColumn(column), originX + columnWidth * (column + 0.5), originY - radius - gap);
+  }
+  for (let row = 0; row < rows; row++) {
+    addCoordinate(String(row + 1), originX - columnWidth / 2 - gap, originY + 1.5 * radius * row);
+  }
+  cameraLayer.addChild(layer);
+  coordinatesLayer = layer;
+  coordinatesLayoutRevision = layoutRevision;
+  requestPreviewRender();
 }
 
 function drawCellBadges(): void {

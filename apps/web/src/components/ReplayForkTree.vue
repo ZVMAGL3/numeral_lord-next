@@ -1,30 +1,36 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
-import type { GameState } from "@numeral-lord/game-core";
+import type { CellId, GameState } from "@numeral-lord/game-core";
 import { getReplayForkLayout } from "../rooms/replay-fork-layout";
-import { formatReplayCell, formatReinforcementVector, getReinforcementVector, type ReplayReinforcementVector } from "../rooms/replay-reinforcement-vector";
-import { getReplayPath, type ReplayDocument, type ReplayNode } from "../rooms/replay-tree";
+import { describeReplayMove } from "../rooms/replay-notation";
+import { getReinforcementVector } from "../rooms/replay-reinforcement-vector";
+import { getReplayPath, REPLAY_ROOT_ID, type ReplayDocument, type ReplayNode } from "../rooms/replay-tree";
 
 const props = defineProps<{
   document: ReplayDocument;
   selectedId: string;
   players?: GameState["players"] | undefined;
+  recordedSources: ReadonlyMap<string, CellId>;
 }>();
 const emit = defineEmits<{ select: [nodeId: string] }>();
 
 const viewport = ref<HTMLDivElement | null>(null);
 const layout = computed(() => getReplayForkLayout(props.document));
-const rowsByNode = computed(() => new Map(layout.value.nodes.flatMap((row) => row.nodeIds.map((id) => [id, row] as const))));
+const rows = computed(() => layout.value.nodes.map((row) => ({
+  ...row,
+  notation: describeReplayMove(row.node.intent, row.node.sourceCellId ?? props.recordedSources.get(row.node.id), row.allocation)
+})));
+const rowsByNode = computed(() => new Map(rows.value.flatMap((row) => row.nodeIds.map((id) => [id, row] as const))));
 const selectedPath = computed(() => new Set(getReplayPath(props.document, props.selectedId).map(({ id }) => id)));
 const selectedLabel = computed(() => {
   const row = rowsByNode.value.get(props.selectedId);
-  if (!row) return "";
-  if (row.node.id === props.selectedId) return moveLabel(row.node, row.allocation);
+  if (!row) return undefined;
+  if (row.node.id === props.selectedId) return row.notation;
   const placements = row.nodeIds.slice(0, row.nodeIds.indexOf(props.selectedId) + 1).flatMap((id) => {
     const node = props.document.nodes[id];
     return node?.intent?.type === "reinforce-unit" ? [{ cellId: node.sourceCellId, unitId: node.intent.unitId }] : [];
   });
-  return formatReinforcementVector(getReinforcementVector(placements));
+  return describeReplayMove(row.node.intent, undefined, getReinforcementVector(placements));
 });
 
 function revealSelection(): void {
@@ -47,29 +53,6 @@ function revealSelection(): void {
 onMounted(revealSelection);
 watch([() => props.selectedId, layout], revealSelection, { flush: "post" });
 
-function moveLabel(node: ReplayNode, allocation: ReplayReinforcementVector): string {
-  const source = node.sourceCellId && formatReplayCell(node.sourceCellId);
-  switch (node.intent?.type) {
-    case "move-unit": return `${source ? `${source} → ` : "移动至 "}${formatReplayCell(node.intent.destinationId)}`;
-    case "attack-unit": return `${source ? `${source} ` : ""}攻击 ${formatReplayCell(node.intent.targetId)}`;
-    case "reinforce-unit": return formatReinforcementVector(allocation);
-    case "end-action-phase": return "结束行动";
-    case "end-reinforcement-phase": return "结束加点";
-    default: return "初始局面";
-  }
-}
-
-function moveSymbol(node: ReplayNode, length: number): string {
-  switch (node.intent?.type) {
-    case "move-unit": return "→";
-    case "attack-unit": return "×";
-    case "reinforce-unit": return `+${length}`;
-    case "end-action-phase": return "⇣";
-    case "end-reinforcement-phase": return "↻";
-    default: return "◇";
-  }
-}
-
 function annotationsLabel(node: ReplayNode): string {
   return `${node.note ? ' · 有备注' : ''}${node.cellMarks?.length ? ' · 有棋盘标记' : ''}${node.actionMarks?.length ? ' · 有落点标记' : ''}`;
 }
@@ -78,22 +61,24 @@ function annotationsLabel(node: ReplayNode): string {
 <template>
   <div ref="viewport" class="fork-viewport" role="group" aria-label="棋谱分叉图">
     <div class="fork-canvas" :style="{ '--lanes': layout.lanes, '--steps': layout.maxStep + 1 }">
-      <template v-for="row in layout.nodes" :key="row.node.id">
+      <template v-for="row in rows" :key="row.node.id">
         <div v-if="row.parentId !== null" aria-hidden="true" class="fork-link"
           :class="{ 'is-turn': rowsByNode.get(row.parentId)?.lane !== row.lane, 'is-variation': !row.mainline, 'is-on-path': selectedPath.has(row.nodeIds[0]!) }"
           :style="{ '--lane': row.lane, '--row': row.step, '--parent-lane': rowsByNode.get(row.parentId)?.lane ?? 0 }" />
         <button class="fork-node" type="button" :class="{ 'is-variation': !row.mainline, 'is-annotated': row.node.note || row.node.cellMarks?.length || row.node.actionMarks?.length }"
           :style="{ '--lane': row.lane, '--row': row.step, '--seat-color': (row.node.actorId && players?.[row.node.actorId]?.color) || undefined }"
           :aria-current="row.nodeIds.includes(selectedId) ? 'step' : undefined"
-          :aria-label="`${row.step ? `第 ${row.firstMove === row.lastMove ? row.lastMove : `${row.firstMove}–${row.lastMove}`} 步 ` : ''}${moveLabel(row.node, row.allocation)}${annotationsLabel(row.node)}`"
-          :title="`${moveLabel(row.node, row.allocation)}${annotationsLabel(row.node)}`" @click="emit('select', row.node.id)">
-          <span v-if="row.step" class="fork-step" aria-hidden="true">{{ row.lastMove }}</span>
-          <span class="fork-symbol" aria-hidden="true">{{ moveSymbol(row.node, row.nodeIds.length) }}</span>
+          :aria-label="`${row.step ? `第 ${row.firstMove === row.lastMove ? row.lastMove : `${row.firstMove}–${row.lastMove}`} 步 ` : ''}${row.notation.description}${annotationsLabel(row.node)}`"
+          :title="`${row.notation.text} · ${row.notation.description}${annotationsLabel(row.node)}`" @click="emit('select', row.node.id)">
+          <span class="fork-symbol" aria-hidden="true">{{ row.notation.token }}</span>
         </button>
       </template>
     </div>
   </div>
-  <p class="fork-detail" :title="selectedLabel">{{ selectedLabel }}</p>
+  <p v-if="selectedLabel" class="fork-detail" :title="`${selectedLabel.text} · ${selectedLabel.description}`">
+    <strong v-if="selectedId !== REPLAY_ROOT_ID" class="fork-symbol">{{ selectedLabel.text }}</strong>
+    <span>{{ selectedLabel.description }}</span>
+  </p>
 </template>
 
 <style scoped>
@@ -110,15 +95,15 @@ function annotationsLabel(node: ReplayNode): string {
 .fork-detail {
   flex: none;
   min-width: 0;
+  max-height: 72px;
   margin: 0;
   padding: 5px 10px;
-  overflow: hidden;
+  overflow: auto;
+  overflow-wrap: anywhere;
   border-top: 1px solid var(--replay-line);
   color: var(--replay-muted);
   font-size: 11px;
   line-height: 1.3;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .fork-canvas {
@@ -171,15 +156,8 @@ function annotationsLabel(node: ReplayNode): string {
   color: #e0fff6;
 }
 
-.fork-step {
-  overflow: hidden;
-  color: var(--replay-muted);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
-}
-
-.fork-symbol { min-width: 0; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.fork-symbol { min-width: 0; overflow: hidden; font: 700 12px/1.1 ui-monospace, Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.fork-detail strong { margin-inline-end: 8px; color: var(--replay-accent); white-space: normal; }
 .fork-node.is-annotated::after {
   position: absolute;
   top: 3px;

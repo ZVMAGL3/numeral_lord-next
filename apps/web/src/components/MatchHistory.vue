@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, useId, watchEffect } from "vue";
 import type { PlayerId } from "@numeral-lord/game-core";
-import type { MatchHistoryCommand, MatchHistoryRecord, MatchHistorySummary } from "../rooms/match-history";
+import type { MatchHistoryRecord, MatchHistorySummary } from "../rooms/match-history";
+import { describeReplayMove } from "../rooms/replay-notation";
 
 const props = defineProps<{
   open: boolean;
@@ -34,7 +35,8 @@ const pageCount = computed(() => Math.max(1, Math.ceil((record.value?.commands.l
 const pageIndex = computed(() => Math.min(page.value, pageCount.value - 1));
 const pageOffset = computed(() => pageIndex.value * pageSize.value);
 const visibleRecords = computed(() => orderedRecords.value.slice(pageOffset.value, pageOffset.value + pageSize.value));
-const visibleCommands = computed(() => record.value?.commands.slice(pageOffset.value, pageOffset.value + pageSize.value) ?? []);
+const visibleCommands = computed(() => record.value?.commands.slice(pageOffset.value, pageOffset.value + pageSize.value)
+  .map((command) => ({ command, notation: describeReplayMove(command, command.sourceCellId) })) ?? []);
 const recordJson = computed(() => record.value ? JSON.stringify(record.value) : "");
 
 watchEffect(() => {
@@ -96,25 +98,6 @@ function describeRecord(match: MatchHistoryRecord | MatchHistorySummary): string
   const mode = match.mode === "ai" ? "人机" : "联机";
   const seat = match.playerId ? describePlayer(match.playerId, match) : "观战";
   return `${mode} · ${seat} · 第 ${match.round} 回合 · ${describeResult(match)}`;
-}
-
-function cellLabel(id: string): string {
-  const coordinates = /^(\d+),(\d+)$/.exec(id);
-  if (!coordinates) return id;
-  const column = Number(coordinates[1]) + 1;
-  const row = Number(coordinates[2]) + 1;
-  return `第 ${row} 行第 ${column} 列`;
-}
-
-function describeCommand(command: MatchHistoryCommand): string {
-  const source = command.sourceCellId ? cellLabel(command.sourceCellId) : "unitId" in command ? command.unitId : "";
-  switch (command.type) {
-    case "move-unit": return `${source} 移动到 ${cellLabel(command.destinationId)}`;
-    case "attack-unit": return `${source} 攻击 ${cellLabel(command.targetId)}`;
-    case "reinforce-unit": return `${source} 增加 1 点`;
-    case "end-action-phase": return "结束行动";
-    case "end-reinforcement-phase": return "结束加点";
-  }
 }
 
 async function copyRecord(): Promise<void> {
@@ -180,9 +163,10 @@ function downloadRecord(): void {
         <p v-if="!record.complete" class="history-message">部分步骤缺失，以下是本机记录到的操作。</p>
         <p v-if="!record.commands.length" class="history-message">本局还没有操作记录。</p>
         <ol v-else class="history-commands" aria-label="对局步骤">
-          <li v-for="command in visibleCommands" :key="command.commandId" :value="command.expectedSequence - record.initialSequence + 1">
+          <li v-for="{ command, notation } in visibleCommands" :key="command.commandId" :value="command.expectedSequence - record.initialSequence + 1">
             <strong>{{ describePlayer(command.actorId, record) }}</strong>
-            {{ describeCommand(command) }}
+            <code class="history-notation">{{ notation.text }}</code>
+            {{ notation.description }}
           </li>
         </ol>
         <div class="history-actions">
@@ -252,6 +236,7 @@ function downloadRecord(): void {
 .history-commands { margin: 10px 0; padding-left: 32px; color: #b8cae3; font-size: 13px; line-height: 1.6; }
 .history-commands li { padding: 3px 0; overflow-wrap: anywhere; }
 .history-commands strong { color: #eef4ff; margin-right: 4px; }
+.history-notation { margin-inline: 4px; color: #a7e3d9; }
 .history-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .history-pages { justify-content: center; margin-top: 12px; color: #b8cae3; font-size: 12px; }
 .history-json {

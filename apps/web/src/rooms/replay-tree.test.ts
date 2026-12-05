@@ -1,7 +1,7 @@
 import { coreTerrainCatalog, coreUnitCatalog } from "@numeral-lord/core-content";
 import { getLegalIntents, type CellId } from "@numeral-lord/game-core";
 import { describe, expect, it } from "vitest";
-import { getReplayTrail } from "./replay-board-marks";
+import { getReplayTrail, replayActionMarkKey, type ReplayActionMarkTarget } from "./replay-board-marks";
 import {
   REPLAY_ROOT_ID,
   annotateReplayNode,
@@ -14,6 +14,7 @@ import {
   pruneReplayBranch,
   replayPosition,
   replayPositionWithTrail,
+  setReplayActionMark,
   setReplayCellMark,
   validateReplayPositions
 } from "./replay-tree";
@@ -60,6 +61,47 @@ describe("replay tree", () => {
     expect(() => importMarks([{ ...mark, cellId: "01,1" }])).toThrow("超出棋盘范围");
     expect(() => importMarks([{ ...mark, text: "五个以上字" }])).toThrow("最多可用 4 个字符");
     expect(() => importMarks([{ ...mark, kind: "unknown" }])).toThrow("棋盘标记格式无效");
+  });
+
+  it("round-trips separate notes for each source and action at a shared destination", () => {
+    const first = { fromCellId: "1,1" as CellId, toCellId: "2,0" as CellId, action: "move-unit" } satisfies ReplayActionMarkTarget;
+    const second = { ...first, fromCellId: "2,1" as CellId };
+    const attack = { ...first, action: "attack-unit" } satisfies ReplayActionMarkTarget;
+    const legacy = setReplayCellMark(createFixture(), REPLAY_ROOT_ID, first.toCellId, "观察");
+    expect(decodeReplayDocument(JSON.stringify(legacy)).nodes[REPLAY_ROOT_ID]?.actionMarks).toBeUndefined();
+    const marked = setReplayActionMark(legacy, REPLAY_ROOT_ID, first, " 争先 ", "opportunity");
+    const other = setReplayActionMark(marked, REPLAY_ROOT_ID, second, "补位", "focus");
+    const both = setReplayActionMark(other, REPLAY_ROOT_ID, attack, "风险", "risk");
+    const loaded = decodeReplayDocument(JSON.stringify(both));
+    const saved = loaded.nodes[REPLAY_ROOT_ID]?.actionMarks;
+    expect(saved).toEqual([
+      { ...first, text: "争先", kind: "opportunity" },
+      { ...second, text: "补位", kind: "focus" },
+      { ...attack, text: "风险", kind: "risk" }
+    ]);
+    expect(new Set(saved?.map(replayActionMarkKey)).size).toBe(3);
+    expect(loaded.nodes[REPLAY_ROOT_ID]?.cellMarks).toEqual(legacy.nodes[REPLAY_ROOT_ID]?.cellMarks);
+    expect(setReplayActionMark(loaded, REPLAY_ROOT_ID, first, "争先", "opportunity")).toBe(loaded);
+    const cleared = setReplayActionMark(loaded, REPLAY_ROOT_ID, first, "");
+    expect(cleared.nodes[REPLAY_ROOT_ID]?.actionMarks).toEqual(saved?.slice(1));
+    expect(setReplayActionMark(cleared, REPLAY_ROOT_ID, first, "")).toBe(cleared);
+    expect(marked.nodes[REPLAY_ROOT_ID]?.actionMarks).toHaveLength(1);
+  });
+
+  it("validates move mark coordinates, action types, text and duplicate entries on load", () => {
+    const replay = createFixture();
+    const mark = { fromCellId: "1,1", toCellId: "2,0", action: "move-unit", text: "重点", kind: "focus" };
+    const importMarks = (actionMarks: unknown) => decodeReplayDocument(JSON.stringify({
+      ...replay, nodes: { [REPLAY_ROOT_ID]: { ...replay.nodes[REPLAY_ROOT_ID], actionMarks } }
+    }));
+    expect(() => importMarks([mark, mark])).toThrow("重复标记");
+    expect(() => importMarks([{ ...mark, fromCellId: "-1,1" }])).toThrow("超出棋盘范围");
+    expect(() => importMarks([{ ...mark, toCellId: "5,0" }])).toThrow("超出棋盘范围");
+    expect(() => importMarks([{ ...mark, toCellId: "02,0" }])).toThrow("超出棋盘范围");
+    expect(() => importMarks([{ ...mark, toCellId: mark.fromCellId }])).toThrow("着法标记无效");
+    expect(() => importMarks([{ ...mark, action: "reinforce-unit" }])).toThrow("着法标记无效");
+    expect(() => importMarks([{ ...mark, text: "   " }])).toThrow("着法标记无效");
+    expect(() => importMarks([{ ...mark, text: "五个以上字" }])).toThrow("最多可用 4 个字符");
   });
 
   it("rebuilds the selected branch's path and follows a unit that split from a powered stack", () => {

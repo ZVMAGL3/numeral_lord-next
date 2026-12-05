@@ -176,6 +176,9 @@
   line-height: 1.2;
 }
 
+.replay-board-header > div:first-child { min-width: 0; }
+.replay-board-header > .replay-controls { flex: 0 0 auto; justify-content: flex-end; }
+
 .replay-board-status,
 .replay-board-header p,
 .replay-panel-header p,

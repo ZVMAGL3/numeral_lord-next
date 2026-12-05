@@ -11,6 +11,21 @@ export interface ReplayCellMark {
   readonly kind: ReplayCellMarkKind;
 }
 
+export interface ReplayActionMarkTarget {
+  readonly fromCellId: CellId;
+  readonly toCellId: CellId;
+  readonly action: "move-unit" | "attack-unit";
+}
+
+export interface ReplayActionMark extends ReplayActionMarkTarget {
+  readonly text: string;
+  readonly kind: ReplayCellMarkKind;
+}
+
+export function replayActionMarkKey({ fromCellId, toCellId, action }: ReplayActionMarkTarget): string {
+  return `${fromCellId}:${toCellId}:${action}`;
+}
+
 export function isReplayCellMarkKind(value: unknown): value is ReplayCellMarkKind {
   return value === "focus" || value === "opportunity" || value === "risk" || value === "tag";
 }

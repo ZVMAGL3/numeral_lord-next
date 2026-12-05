@@ -71,7 +71,7 @@ function moveSymbol(node: ReplayNode, length: number): string {
 }
 
 function annotationsLabel(node: ReplayNode): string {
-  return `${node.note ? ' · 有备注' : ''}${node.cellMarks?.length ? ' · 有棋盘标记' : ''}`;
+  return `${node.note ? ' · 有备注' : ''}${node.cellMarks?.length ? ' · 有棋盘标记' : ''}${node.actionMarks?.length ? ' · 有落点标记' : ''}`;
 }
 </script>
 
@@ -82,7 +82,7 @@ function annotationsLabel(node: ReplayNode): string {
         <div v-if="row.parentId !== null" aria-hidden="true" class="fork-link"
           :class="{ 'is-turn': rowsByNode.get(row.parentId)?.lane !== row.lane, 'is-variation': !row.mainline, 'is-on-path': selectedPath.has(row.nodeIds[0]!) }"
           :style="{ '--lane': row.lane, '--row': row.step, '--parent-lane': rowsByNode.get(row.parentId)?.lane ?? 0 }" />
-        <button class="fork-node" type="button" :class="{ 'is-variation': !row.mainline, 'is-annotated': row.node.note || row.node.cellMarks?.length }"
+        <button class="fork-node" type="button" :class="{ 'is-variation': !row.mainline, 'is-annotated': row.node.note || row.node.cellMarks?.length || row.node.actionMarks?.length }"
           :style="{ '--lane': row.lane, '--row': row.step, '--seat-color': (row.node.actorId && players?.[row.node.actorId]?.color) || undefined }"
           :aria-current="row.nodeIds.includes(selectedId) ? 'step' : undefined"
           :aria-label="`${row.step ? `第 ${row.firstMove === row.lastMove ? row.lastMove : `${row.firstMove}–${row.lastMove}`} 步 ` : ''}${moveLabel(row.node, row.allocation)}${annotationsLabel(row.node)}`"

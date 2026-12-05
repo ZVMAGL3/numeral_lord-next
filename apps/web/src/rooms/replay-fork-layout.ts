@@ -28,7 +28,7 @@ export function getReplayForkLayout(document: ReplayDocument): {
     const nodeIds = [id];
     const placements = [];
     if (node.intent?.type === "reinforce-unit") placements.push({ unitId: node.intent.unitId, cellId: node.sourceCellId });
-    while (node.intent?.type === "reinforce-unit" && node.children.length === 1 && !node.note && !node.cellMarks?.length) {
+    while (node.intent?.type === "reinforce-unit" && node.children.length === 1 && !node.note && !node.cellMarks?.length && !node.actionMarks?.length) {
       const child = document.nodes[node.children[0]!]!;
       if (child.intent?.type !== "reinforce-unit" || child.actorId !== node.actorId) break;
       node = child;

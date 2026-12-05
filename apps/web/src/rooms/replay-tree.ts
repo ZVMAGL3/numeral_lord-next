@@ -7,7 +7,10 @@ import {
 } from "@numeral-lord/core-content";
 import { applyIntent, fromCellId, toCellId, type CellId, type GameIntent, type GameState, type LobbyModSettings, type PlayerId, type UnitId } from "@numeral-lord/game-core";
 import type { MatchHistoryRecord } from "./match-history";
-import { isReplayCellMarkKind, normalizeReplayCellMarkText, type ReplayCellMark, type ReplayCellMarkKind, type ReplayTrailStep } from "./replay-board-marks";
+import {
+  isReplayCellMarkKind, normalizeReplayCellMarkText, replayActionMarkKey,
+  type ReplayActionMark, type ReplayActionMarkTarget, type ReplayCellMark, type ReplayCellMarkKind, type ReplayTrailStep
+} from "./replay-board-marks";
 import { addReinforcementPoint, getReinforcementVector, type ReplayReinforcementVector } from "./replay-reinforcement-vector";
 
 export const REPLAY_ROOT_ID = "root";
@@ -28,6 +31,7 @@ export interface ReplayNode extends ReplayMoveDetails {
   readonly intent: GameIntent | null;
   readonly note: string;
   readonly cellMarks?: readonly ReplayCellMark[];
+  readonly actionMarks?: readonly ReplayActionMark[];
   readonly children: readonly string[];
 }
 
@@ -133,6 +137,24 @@ export function setReplayCellMark(
   return { ...document, nodes: { ...document.nodes, [nodeId]: { ...node, cellMarks: next } } };
 }
 
+export function setReplayActionMark(
+  document: ReplayDocument, nodeId: string, target: ReplayActionMarkTarget, text: string, kind: ReplayCellMarkKind = "tag"
+): ReplayDocument {
+  const node = requireNode(document, nodeId);
+  const content = normalizeReplayCellMarkText(text);
+  const { action, fromCellId, toCellId } = target;
+  assertActionMarkTarget(target, replayMarkBounds(document.mapCode));
+  if (!isReplayCellMarkKind(kind)) throw new Error("棋盘标记类型无效。");
+  const actionMarks = node.actionMarks ?? [];
+  const key = replayActionMarkKey(target);
+  const index = actionMarks.findIndex((mark) => replayActionMarkKey(mark) === key);
+  if (index === -1 && !content) return document;
+  if (actionMarks[index]?.text === content && actionMarks[index]?.kind === kind) return document;
+  const mark = { action, fromCellId, toCellId, text: content, kind };
+  const next = !content ? actionMarks.toSpliced(index, 1) : index < 0 ? [...actionMarks, mark] : actionMarks.with(index, mark);
+  return { ...document, nodes: { ...document.nodes, [nodeId]: { ...node, actionMarks: next } } };
+}
+
 export function pruneReplayBranch(document: ReplayDocument, nodeId: string): ReplayDocument {
   const node = requireNode(document, nodeId);
   if (node.parentId === null) return document;
@@ -227,6 +249,22 @@ function assertMarkCell(id: CellId, board: GameState["board"]): void {
   if (toCellId(coordinate) !== id || coordinate.column >= board.columns || coordinate.row >= board.rows) throw new Error(invalid);
 }
 
+function isActionMarkType(action: unknown): action is ReplayActionMarkTarget["action"] {
+  return action === "move-unit" || action === "attack-unit";
+}
+
+function assertActionMarkTarget({ action, fromCellId, toCellId }: ReplayActionMarkTarget, board: GameState["board"]): void {
+  if (!isActionMarkType(action) || fromCellId === toCellId) throw new Error("棋谱着法标记无效。");
+  assertMarkCell(fromCellId, board);
+  assertMarkCell(toCellId, board);
+}
+
+function readMarkAppearance(entry: Record<string, unknown>, invalid: string): Pick<ReplayCellMark, "text" | "kind"> {
+  const text = normalizeReplayCellMarkText(requiredString(entry.text, invalid, 64));
+  if (!text || !isReplayCellMarkKind(entry.kind)) throw new Error(invalid);
+  return { text, kind: entry.kind };
+}
+
 function readReplayCellMarks(raw: unknown, board: GameState["board"]): ReplayCellMark[] {
   const invalid = "棋盘标记格式无效。";
   if (!Array.isArray(raw) || raw.length > board.columns * board.rows) throw new Error(invalid);
@@ -237,9 +275,27 @@ function readReplayCellMarks(raw: unknown, board: GameState["board"]): ReplayCel
     assertMarkCell(cellId, board);
     if (seen.has(cellId)) throw new Error("棋谱在同一个格子上有重复标记。");
     seen.add(cellId);
-    const text = normalizeReplayCellMarkText(requiredString(entry.text, invalid, 64));
-    if (!text || !isReplayCellMarkKind(entry.kind)) throw new Error(invalid);
-    return { cellId, text, kind: entry.kind };
+    return { cellId, ...readMarkAppearance(entry, invalid) };
+  });
+}
+
+function readReplayActionMarks(raw: unknown, board: GameState["board"]): ReplayActionMark[] {
+  const invalid = "棋谱着法标记无效。";
+  if (!Array.isArray(raw)) throw new Error(invalid);
+  const seen = new Set<string>();
+  return raw.map((value: unknown) => {
+    const entry = asObject(value, invalid);
+    if (!isActionMarkType(entry.action)) throw new Error(invalid);
+    const target = {
+      action: entry.action,
+      fromCellId: requiredString(entry.fromCellId, invalid) as CellId,
+      toCellId: requiredString(entry.toCellId, invalid) as CellId
+    };
+    assertActionMarkTarget(target, board);
+    const key = replayActionMarkKey(target);
+    if (seen.has(key)) throw new Error("同一着法有重复标记。");
+    seen.add(key);
+    return { ...target, ...readMarkAppearance(entry, invalid) };
   });
 }
 
@@ -262,6 +318,7 @@ function parseReplayTree(raw: unknown, mapCode: string): Readonly<Record<string,
       note: node.note,
       children: node.children as string[],
       ...(node.cellMarks === undefined ? {} : { cellMarks: readReplayCellMarks(node.cellMarks, markBounds ??= replayMarkBounds(mapCode)) }),
+      ...(node.actionMarks === undefined ? {} : { actionMarks: readReplayActionMarks(node.actionMarks, markBounds ??= replayMarkBounds(mapCode)) }),
       ...(!isRoot ? readMoveDetails(node) : {})
     }];
   })) as Record<string, ReplayNode>;

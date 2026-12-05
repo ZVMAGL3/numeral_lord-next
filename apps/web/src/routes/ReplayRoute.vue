@@ -5,15 +5,17 @@ import { coreTerrainCatalog, coreUnitCatalog } from "@numeral-lord/core-content"
 import { getLegalIntents, getPoweredUnitIds, type CellId, type GameIntent, type UnitId } from "@numeral-lord/game-core";
 import HexBoard from "../components/HexBoard.vue";
 import ReplayForkTree from "../components/ReplayForkTree.vue";
+import type { BoardCellBadge } from "../board/board-cell-badge";
 import { loadedTerrainCatalogRevision, resolveMapCatalogs, terrainVisualAssetsForCatalogs } from "../content/installed-content";
 import { aiChallengeMap } from "../rooms/ai-match";
 import { readMatchHistoryRecord } from "../rooms/match-history";
 import { loadReplayMapMods } from "../rooms/replay-map-mods";
-import { formatReinforcementVector, getReinforcementVector } from "../rooms/replay-reinforcement-vector";
+import { getReplayTrail, REPLAY_CELL_MARK_MAX_LENGTH, type ReplayCellMarkKind } from "../rooms/replay-board-marks";
+import { formatReplayCell, formatReinforcementVector, getReinforcementVector } from "../rooms/replay-reinforcement-vector";
 import {
   REPLAY_ROOT_ID, annotateReplayNode, appendReplayMove, appendReplayReinforcement, createReplayDocument, decodeReplayDocument,
-  getReplayPath, promoteReplayBranch, pruneReplayBranch, replayFromMatchHistory, replayPosition,
-  validateReplayPositions, type ReplayDocument
+  getReplayPath, promoteReplayBranch, pruneReplayBranch, replayFromMatchHistory, replayPosition, replayPositionWithTrail,
+  setReplayCellMark, validateReplayPositions, type ReplayDocument
 } from "../rooms/replay-tree";
 
 const route = useRoute();
@@ -22,6 +24,14 @@ const selectedId = ref(REPLAY_ROOT_ID);
 const lineEndId = ref(REPLAY_ROOT_ID);
 const selectedUnitId = ref<UnitId | null>(null);
 const editMode = ref(false);
+const showTrail = ref(false);
+const trailUnitId = ref<UnitId | null>(null);
+const markMode = ref(false);
+const markDialog = ref<HTMLDialogElement | null>(null);
+const markCellId = ref<CellId | null>(null);
+const markText = ref("");
+const markKind = ref<ReplayCellMarkKind>("tag");
+const markError = ref("");
 const loading = ref(true);
 const message = ref("");
 const failedSave = ref(false);
@@ -35,6 +45,13 @@ const boardRef = ref<InstanceType<typeof HexBoard> | null>(null);
 let playback: ReturnType<typeof setInterval> | undefined;
 const isPlaying = ref(false);
 const undoHistory = shallowRef<readonly { record: ReplayDocument; nodeId: string }[]>([]);
+
+const markPresets = [
+  { kind: "focus", text: "◎", label: "关注", color: "#a8ebe2" },
+  { kind: "opportunity", text: "◇", label: "机会", color: "#ffda96" },
+  { kind: "risk", text: "△", label: "风险", color: "#ff9d9e" },
+  { kind: "tag", text: "", label: "自定义", color: "#c7b8fc" }
+] as const;
 
 const playerName = localStorage.getItem("numeral-lord.player-name") ?? "";
 const archiveId = computed(() => typeof route.query.match === "string" ? route.query.match : "");
@@ -60,9 +77,9 @@ watch(() => doc.value?.mapCode, async (code, _previous, onCleanup) => {
 const terrains = computed(() => catalog.value.terrains ?? coreTerrainCatalog);
 const visualAssets = computed(() => terrainVisualAssetsForCatalogs(catalog.value));
 const position = computed(() => {
-  if (!doc.value) return { state: null, error: "" };
-  try { return { state: replayPosition(doc.value, selectedId.value, catalog.value), error: "" }; }
-  catch (error) { return { state: null, error: error instanceof Error ? error.message : "无法还原此局面。" }; }
+  if (!doc.value) return { state: null, trail: [], error: "" };
+  try { return { ...replayPositionWithTrail(doc.value, selectedId.value, catalog.value), error: "" }; }
+  catch (error) { return { state: null, trail: [], error: error instanceof Error ? error.message : "无法还原此局面。" }; }
 });
 const game = computed(() => position.value.state);
 const currentPlayer = computed(() => game.value?.players[game.value.turn.currentPlayerId]);
@@ -77,6 +94,26 @@ const targets = computed(() => legal.value.flatMap((intent) => {
 }));
 const endPhase = computed(() => legal.value.find((intent) => intent.type === "end-action-phase" || intent.type === "end-reinforcement-phase"));
 const selectedNode = computed(() => doc.value?.nodes[selectedId.value]);
+const focusedTrailUnit = computed(() => trailUnitId.value ? game.value?.units[trailUnitId.value] : undefined);
+const cellBadges = computed<readonly BoardCellBadge[]>(() => {
+  const badges: BoardCellBadge[] = [];
+  if (showTrail.value) {
+    const unitId = focusedTrailUnit.value?.id;
+    const trail = getReplayTrail(position.value.trail, unitId ? { unitId } : undefined);
+    for (const item of trail) {
+      badges.push({
+        cellId: item.cellId, text: item.kind === "target" ? `×${item.step}` : String(item.step),
+        color: item.kind === "target" ? "#ffb0a3" : "#b6dcea", corner: "left"
+      });
+    }
+  }
+  for (const mark of selectedNode.value?.cellMarks ?? []) {
+    const color = markPresets.find(({ kind }) => kind === mark.kind)?.color ?? markPresets[3].color;
+    badges.push({ cellId: mark.cellId, text: mark.text, color, corner: "right" });
+  }
+  return badges;
+});
+const existingCellMark = computed(() => selectedNode.value?.cellMarks?.find(({ cellId }) => cellId === markCellId.value));
 const line = computed(() => doc.value ? getReplayPath(doc.value, lineEndId.value) : []);
 const stepIndex = computed(() => Math.max(0, line.value.findIndex((node) => node.id === selectedId.value)));
 const lastStep = computed(() => Math.max(0, line.value.length - 1));
@@ -278,8 +315,16 @@ function addMove(intent: GameIntent): void {
 
 function onCellClick(cellId: CellId): void {
   const state = game.value;
-  if (!state || !editMode.value) return;
+  if (!state) return;
   const unitId = state.cells[cellId]?.unitId;
+  if (markMode.value) {
+    openMarkDialog(cellId);
+    return;
+  }
+  if (!editMode.value) {
+    if (showTrail.value) trailUnitId.value = unitId === trailUnitId.value ? null : unitId ?? null;
+    return;
+  }
   const intent = legal.value.find((move) => move.type === "reinforce-unit" ? move.unitId === unitId
     : "unitId" in move && move.unitId === selectedUnitId.value && (move.type === "move-unit" ? move.destinationId === cellId : move.targetId === cellId));
   if (intent) addMove(intent);
@@ -289,12 +334,61 @@ function onCellClick(cellId: CellId): void {
 function toggleEditing(): void {
   stopPlayback();
   selectedUnitId.value = null;
+  markMode.value = false;
   editMode.value = !editMode.value;
+}
+
+function toggleTrail(): void {
+  showTrail.value = !showTrail.value;
+  if (!showTrail.value) trailUnitId.value = null;
+}
+
+function toggleMarking(): void {
+  stopPlayback();
+  editMode.value = false;
+  selectedUnitId.value = null;
+  markMode.value = !markMode.value;
+}
+
+function openMarkDialog(cellId: CellId): void {
+  stopPlayback();
+  markCellId.value = cellId;
+  markText.value = existingCellMark.value?.text ?? "";
+  markKind.value = existingCellMark.value?.kind ?? "tag";
+  markError.value = "";
+  markDialog.value?.showModal();
+}
+
+function chooseMarkPreset(preset: typeof markPresets[number]): void {
+  markKind.value = preset.kind;
+  markText.value = preset.text;
+  markError.value = "";
+}
+
+function saveCellMark(text: string): void {
+  if (!doc.value || !markCellId.value) return;
+  try {
+    const updated = setReplayCellMark(doc.value, selectedId.value, markCellId.value, text, markKind.value);
+    const variation = lineEndId.value;
+    changeDocument(updated);
+    lineEndId.value = variation;
+    markDialog.value?.close();
+    message.value = text.trim() ? "格子标记已保存。" : "已清除格子标记。";
+  } catch (error) {
+    markError.value = error instanceof Error ? error.message : "无法保存格子标记。";
+  }
+}
+
+function clearBoardSelection(): void {
+  selectedUnitId.value = null;
+  trailUnitId.value = null;
 }
 
 function newReplay(): void {
   const record = createReplayDocument({ title: "未命名棋谱", mapCode: doc.value?.mapCode ?? aiChallengeMap.code });
   changeDocument(record, REPLAY_ROOT_ID);
+  markMode.value = false;
+  trailUnitId.value = null;
   editMode.value = true;
   message.value = "已开始新棋谱。";
 }
@@ -383,20 +477,28 @@ function exportReplay(): void {
           </div>
         </div>
         <div class="replay-board-frame">
-          <HexBoard v-if="game" ref="boardRef" :state="game" fit-to-viewport :selected-unit-id="selectedUnitId"
+          <HexBoard v-if="game" ref="boardRef" :state="game" fit-to-viewport :selected-unit-id="editMode ? selectedUnitId : focusedTrailUnit?.id ?? null"
             :legal-action-cell-ids="targets" :actionable-unit-ids="actionable" :powered-unit-ids="powered"
             :highlighted-unit-ids="game.turn.phase === 'reinforcement' ? reinforceable : actionable"
-            :terrain-catalog="terrains" :terrain-visual-assets="visualAssets" @cell-click="onCellClick" @background-click="selectedUnitId = null" />
+            :terrain-catalog="terrains" :terrain-visual-assets="visualAssets" :cell-badges="cellBadges"
+            @cell-click="onCellClick" @background-click="clearBoardSelection" />
           <p v-else-if="loadingMap" class="replay-status" role="status">正在加载棋谱所需地图内容…</p>
           <p v-else class="replay-status" role="alert">{{ mapLoadError || position.error }}</p>
         </div>
         <div class="replay-playback">
           <div class="replay-controls">
-            <button class="replay-button replay-icon" type="button" aria-label="回到起始局面" :disabled="stepIndex === 0" @click="stopPlayback(); seek(0)">|‹</button>
+            <button class="replay-button replay-icon replay-endpoint" type="button" aria-label="回到起始局面" :disabled="stepIndex === 0" @click="stopPlayback(); seek(0)">|‹</button>
             <button class="replay-button replay-icon" type="button" aria-label="上一步" :disabled="stepIndex === 0" @click="stopPlayback(); seek(stepIndex - 1)">‹</button>
             <button class="replay-button replay-icon" type="button" :aria-label="isPlaying ? '暂停回放' : '播放棋谱'" :disabled="!lastStep" @click="togglePlayback">{{ isPlaying ? 'Ⅱ' : '▶' }}</button>
             <button class="replay-button replay-icon" type="button" aria-label="下一步" :disabled="stepIndex >= lastStep" @click="stopPlayback(); seek(stepIndex + 1)">›</button>
-            <button class="replay-button replay-icon" type="button" aria-label="跳到线路末尾" :disabled="stepIndex >= lastStep" @click="stopPlayback(); seek(lastStep)">›|</button>
+            <button class="replay-button replay-icon replay-endpoint" type="button" aria-label="跳到线路末尾" :disabled="stepIndex >= lastStep" @click="stopPlayback(); seek(lastStep)">›|</button>
+          </div>
+          <div class="replay-controls replay-board-tools" aria-label="棋盘标注">
+            <button class="replay-button" type="button" :class="{ 'replay-primary': showTrail }" :aria-pressed="showTrail" :disabled="!game"
+              title="显示当前线路走过的格子，可点棋子查看它的足迹" @click="toggleTrail">足迹</button>
+            <button v-if="showTrail && focusedTrailUnit" class="replay-button" type="button" title="显示当前线路的所有棋子足迹" @click="trailUnitId = null">全线</button>
+            <button class="replay-button" type="button" :class="{ 'replay-primary': markMode }" :aria-pressed="markMode" :disabled="!game"
+              @click="toggleMarking">{{ markMode ? '点格标记' : '标记' }}</button>
           </div>
           <span class="replay-step">{{ stepIndex ? `第 ${stepIndex} 步` : '初始局面' }}</span>
         </div>
@@ -433,6 +535,27 @@ function exportReplay(): void {
         <label>或粘贴棋谱 JSON<textarea v-model="importText" rows="7" spellcheck="false" /></label>
         <p v-if="importError" class="replay-status" role="alert">{{ importError }}</p>
         <button class="replay-button replay-primary" type="submit" :disabled="importing || !importText.trim()">导入到编辑器</button>
+      </form>
+    </dialog>
+
+    <dialog ref="markDialog" class="replay-dialog replay-mark-dialog" aria-labelledby="replay-mark-title">
+      <form @submit.prevent="saveCellMark(markText)">
+        <header class="replay-panel-header">
+          <h2 id="replay-mark-title">{{ markCellId ? formatReplayCell(markCellId) : '' }} · 标记</h2>
+          <button class="replay-button" type="button" @click="markDialog?.close()">关闭</button>
+        </header>
+        <div class="replay-mark-presets" aria-label="标记类型">
+          <button v-for="preset in markPresets" :key="preset.kind" class="replay-button" type="button"
+            :class="{ 'replay-primary': markKind === preset.kind }" :aria-pressed="markKind === preset.kind" @click="chooseMarkPreset(preset)">
+            <span v-if="preset.text" aria-hidden="true">{{ preset.text }}</span>{{ preset.label }}
+          </button>
+        </div>
+        <label>标记文字（最多 {{ REPLAY_CELL_MARK_MAX_LENGTH }} 个字或符号）<input v-model="markText" maxlength="32" autofocus /></label>
+        <p v-if="markError" class="replay-status" role="alert">{{ markError }}</p>
+        <div class="replay-mark-actions">
+          <button class="replay-button replay-danger" type="button" :disabled="!existingCellMark" @click="saveCellMark('')">清除标记</button>
+          <button class="replay-button replay-primary" type="submit" :disabled="!markText.trim()">保存标记</button>
+        </div>
       </form>
     </dialog>
   </main>

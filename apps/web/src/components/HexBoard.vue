@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { Application, Assets, BitmapFont, BitmapText, Container, Graphics, Rectangle, Sprite, Texture, type FederatedPointerEvent } from "pixi.js";
+import { Application, Assets, BitmapFont, BitmapText, Container, Graphics, Rectangle, Sprite, Text, Texture, type FederatedPointerEvent } from "pixi.js";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { CellId, GameState, PlayerId, TerrainCatalog, TerrainVisualSpec, UnitId } from "@numeral-lord/game-core";
 import { getBoardDragThreshold, getBoardWheelZoomFactor, hasBoardDragDistance, MAX_BOARD_ZOOM, MIN_BOARD_ZOOM, zoomBoardCameraAtPoint, type BoardPoint } from "../board/board-camera.js";
+import type { BoardCellBadge } from "../board/board-cell-badge.js";
 import { findBoardCellAtPoint, type BoardHitTestGeometry } from "../board/board-hit-test.js";
 import { getMovementHintCellIds } from "../board/board-interaction.js";
 import { boardLayoutChanged, GAME_BOARD_HEX_RADIUS, getBoardHexRadius, type BoardLayoutSnapshot } from "../board/board-layout.js";
@@ -42,6 +43,8 @@ const props = withDefaults(defineProps<{
   viewPan?: Readonly<{ x: number; y: number }>;
   /** 只给指定玩家的单位添加悬停圈，不影响队友。 */
   highlightedPlayerId?: PlayerId | null;
+  /** Non-interactive corner labels that travel with the board camera. */
+  cellBadges?: readonly BoardCellBadge[];
   /** 地图绑定的地形定义与资源，确保固定版本的 Mod 按原样显示。 */
   terrainCatalog?: TerrainCatalog | undefined;
   terrainVisualAssets?: Readonly<Record<string, Readonly<Record<string, string>>>> | undefined;
@@ -82,6 +85,8 @@ const renderedUnitCells = new Map<CellId, {
 const renderedTerrainCells = new Map<CellId, { readonly base: Container; readonly top: Container }>();
 const renderedUnitLabels = new Map<CellId, { readonly key: string; readonly text: BitmapText }>();
 let interactionLayers: { legal: Container; counterattack: Container; selection: Container } | undefined;
+let cellBadgeLayer: Container | undefined;
+let lastBadgeDraw: { badges: readonly BoardCellBadge[] | undefined; layout: number } | undefined;
 let terrainLayer: Container | undefined;
 let unitLayer: Container | undefined;
 let terrainOverlayLayer: Container | undefined;
@@ -373,6 +378,8 @@ onBeforeUnmount(() => {
   renderedTerrainCells.clear();
   renderedUnitLabels.clear();
   interactionLayers = undefined;
+  cellBadgeLayer = undefined;
+  lastBadgeDraw = undefined;
   terrainLayer = undefined;
   unitLayer = undefined;
   terrainOverlayLayer = undefined;
@@ -422,6 +429,7 @@ watch([() => props.terrainCatalog, () => props.terrainVisualAssets], () => {
 }, { deep: true });
 watch([() => props.selectedUnitId, () => props.legalActionCellIds, () => props.counterattackCellIds,
   () => props.noCounterattackCellIds], drawInteractionOverlay);
+watch(() => props.cellBadges, drawCellBadges);
 watch([() => props.viewZoom, () => props.viewPan], () => applyCamera());
 
 function draw(): void {
@@ -638,6 +646,7 @@ function draw(): void {
   }
   applyCamera(width, height);
   drawInteractionOverlay();
+  drawCellBadges();
   const labelStartedAt = performance.now();
   drawUnitStrengthLabels();
   const labelDrawMs = performance.now() - labelStartedAt;
@@ -879,6 +888,37 @@ function drawInteractionOverlay(): void {
     sequence: props.state.sequence,
     durationMs: performance.now() - drawStartedAt
   });
+}
+
+function drawCellBadges(): void {
+  const badges = props.cellBadges;
+  if (!cameraLayer || (!cellBadgeLayer && !badges?.length)
+    || (lastBadgeDraw?.badges === badges && lastBadgeDraw?.layout === layoutRevision)) return;
+  lastBadgeDraw = { badges, layout: layoutRevision };
+  if (!cellBadgeLayer) {
+    cellBadgeLayer = new Container({ label: "cell-badges", eventMode: "none", interactiveChildren: false });
+    cellBadgeLayer.zIndex = BOARD_RENDER_Z_INDEX.selectionEffect + 1;
+    cameraLayer.addChild(cellBadgeLayer);
+  }
+  cellBadgeLayer.removeChildren().forEach((child) => child.destroy());
+  for (const badge of badges ?? []) {
+    const layout = cellLayouts.get(badge.cellId);
+    if (!layout) continue;
+    const { x, y, radius } = layout;
+    const text = new Text({ text: badge.text, style: {
+      fontFamily: ["Microsoft YaHei", "Arial", "sans-serif"], fontSize: Math.max(3, radius * 0.32), fontWeight: "700", fill: badge.color
+    } });
+    const maxTextWidth = radius * 0.64;
+    if (text.width > maxTextWidth) text.scale.set(maxTextWidth / text.width);
+    const width = Math.max(radius * 0.39, text.width + radius * 0.17);
+    const height = radius * 0.43;
+    text.anchor.set(0.5);
+    text.position.set(x + radius * (badge.corner === "left" ? -0.42 : 0.42), y - radius * 0.52);
+    const pad = new Graphics().roundRect(text.x - width / 2, text.y - height / 2, width, height, height * 0.27)
+      .fill({ color: 0x10202c, alpha: 0.96 })
+      .stroke({ color: badge.color, width: Math.max(0.6, radius * 0.03), alpha: 0.92 });
+    cellBadgeLayer.addChild(pad, text);
+  }
 }
 
 function createTileFrame({ x, y, radius }: { x: number; y: number; radius: number }, color: number, alpha: number): Graphics {

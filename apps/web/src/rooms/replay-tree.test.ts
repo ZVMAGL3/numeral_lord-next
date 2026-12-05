@@ -1,6 +1,7 @@
 import { coreTerrainCatalog, coreUnitCatalog } from "@numeral-lord/core-content";
-import { getLegalIntents } from "@numeral-lord/game-core";
+import { getLegalIntents, type CellId } from "@numeral-lord/game-core";
 import { describe, expect, it } from "vitest";
+import { getReplayTrail } from "./replay-board-marks";
 import {
   REPLAY_ROOT_ID,
   annotateReplayNode,
@@ -12,6 +13,8 @@ import {
   promoteReplayBranch,
   pruneReplayBranch,
   replayPosition,
+  replayPositionWithTrail,
+  setReplayCellMark,
   validateReplayPositions
 } from "./replay-tree";
 
@@ -29,6 +32,67 @@ function createFixture(friendlyUnits = 1) {
 }
 
 describe("replay tree", () => {
+  it("round-trips one custom mark per square at each position and edits it immutably", () => {
+    const root = createFixture();
+    const cell = "1,1" as CellId;
+    const marked = setReplayCellMark(root, REPLAY_ROOT_ID, cell, " 供电⚡️ ", "focus");
+    const { document, nodeId } = appendReplayMove(marked, REPLAY_ROOT_ID, { type: "end-action-phase" });
+    const updated = setReplayCellMark(document, nodeId, cell, "风险", "risk");
+    const loaded = decodeReplayDocument(JSON.stringify(updated));
+    expect(loaded.nodes[REPLAY_ROOT_ID]?.cellMarks).toEqual([{ cellId: cell, text: "供电⚡️", kind: "focus" }]);
+    expect(loaded.nodes[nodeId]?.cellMarks).toEqual([{ cellId: cell, text: "风险", kind: "risk" }]);
+    expect(setReplayCellMark(loaded, nodeId, cell, "风险", "risk")).toBe(loaded);
+    expect(setReplayCellMark(loaded, nodeId, cell, "支点", "opportunity").nodes[nodeId]?.cellMarks)
+      .toEqual([{ cellId: cell, text: "支点", kind: "opportunity" }]);
+    expect(setReplayCellMark(loaded, nodeId, cell, "").nodes[nodeId]?.cellMarks).toEqual([]);
+    expect(root.nodes[REPLAY_ROOT_ID]?.cellMarks).toBeUndefined();
+    expect(() => validateReplayPositions(loaded)).not.toThrow();
+  });
+
+  it("rejects duplicate, out-of-bounds and malformed manually annotated squares", () => {
+    const root = createFixture();
+    const mark = { cellId: "1,1", text: "重点", kind: "focus" };
+    const importMarks = (cellMarks: unknown[]) => decodeReplayDocument(JSON.stringify({
+      ...root, nodes: { [REPLAY_ROOT_ID]: { ...root.nodes[REPLAY_ROOT_ID], cellMarks } }
+    }));
+    expect(() => importMarks([mark, mark])).toThrow("重复标记");
+    expect(() => importMarks([{ ...mark, cellId: "5,1" }])).toThrow("超出棋盘范围");
+    expect(() => importMarks([{ ...mark, cellId: "01,1" }])).toThrow("超出棋盘范围");
+    expect(() => importMarks([{ ...mark, text: "五个以上字" }])).toThrow("最多可用 4 个字符");
+    expect(() => importMarks([{ ...mark, kind: "unknown" }])).toThrow("棋盘标记格式无效");
+  });
+
+  it("rebuilds the selected branch's path and follows a unit that split from a powered stack", () => {
+    const root = createFixture();
+    const initial = replayPosition(root, REPLAY_ROOT_ID);
+    const [left, right] = getLegalIntents(initial, coreTerrainCatalog, coreUnitCatalog)
+      .filter((move) => move.type === "move-unit");
+    const first = appendReplayMove(root, REPLAY_ROOT_ID, left!);
+    const branch = appendReplayMove(first.document, REPLAY_ROOT_ID, right!);
+    const result = replayPositionWithTrail(branch.document, first.nodeId);
+    const arrivalUnitId = result.state.cells[left!.destinationId]!.unitId!;
+    const sourceCellId = initial.units[left!.unitId]!.cellId;
+    expect(arrivalUnitId).not.toBe(left!.unitId);
+    const all = getReplayTrail(result.trail);
+    expect(all.map(({ cellId, kind, step }) => [cellId, kind, step])).toEqual([
+      [sourceCellId, "departure", 1], [left!.destinationId, "arrival", 1]
+    ]);
+    expect(getReplayTrail(result.trail, { unitId: arrivalUnitId })).toEqual(all);
+    expect(getReplayTrail(result.trail, { unitId: left!.unitId }).map(({ cellId }) => cellId)).toEqual([sourceCellId]);
+    expect(all.some(({ cellId }) => cellId === right!.destinationId)).toBe(false);
+    expect(replayPositionWithTrail(branch.document, REPLAY_ROOT_ID).trail).toEqual([]);
+  });
+
+  it("tracks the target of an unsuccessful attack without presenting it as visited by the unit", () => {
+    const root = createFixture(2);
+    const initial = replayPosition(root, REPLAY_ROOT_ID);
+    const attack = getLegalIntents(initial, coreTerrainCatalog, coreUnitCatalog)
+      .find((move) => move.type === "attack-unit");
+    const { document, nodeId } = appendReplayMove(root, REPLAY_ROOT_ID, attack!);
+    const { trail } = replayPositionWithTrail(document, nodeId);
+    expect(getReplayTrail(trail).find(({ cellId }) => cellId === attack!.targetId)?.kind).toBe("target");
+  });
+
   it.each([2, 3])("reuses the same allocation for either order in a phase with %i points", (points) => {
     const root = createFixture(points);
     const phase = appendReplayMove(root, REPLAY_ROOT_ID, { type: "end-action-phase" });

@@ -5,8 +5,9 @@ import {
   createMatchFromMapCode,
   type MapCatalogs
 } from "@numeral-lord/core-content";
-import { applyIntent, type CellId, type GameIntent, type GameState, type LobbyModSettings, type PlayerId, type UnitId } from "@numeral-lord/game-core";
+import { applyIntent, fromCellId, toCellId, type CellId, type GameIntent, type GameState, type LobbyModSettings, type PlayerId, type UnitId } from "@numeral-lord/game-core";
 import type { MatchHistoryRecord } from "./match-history";
+import { isReplayCellMarkKind, normalizeReplayCellMarkText, type ReplayCellMark, type ReplayCellMarkKind, type ReplayTrailStep } from "./replay-board-marks";
 import { addReinforcementPoint, getReinforcementVector, type ReplayReinforcementVector } from "./replay-reinforcement-vector";
 
 export const REPLAY_ROOT_ID = "root";
@@ -26,6 +27,7 @@ export interface ReplayNode extends ReplayMoveDetails {
   readonly parentId: string | null;
   readonly intent: GameIntent | null;
   readonly note: string;
+  readonly cellMarks?: readonly ReplayCellMark[];
   readonly children: readonly string[];
 }
 
@@ -115,6 +117,22 @@ export function annotateReplayNode(document: ReplayDocument, nodeId: string, not
   return { ...document, nodes: { ...document.nodes, [nodeId]: { ...node, note: note.slice(0, MAX_NOTE_LENGTH) } } };
 }
 
+export function setReplayCellMark(
+  document: ReplayDocument, nodeId: string, cellId: CellId, text: string, kind: ReplayCellMarkKind = "tag"
+): ReplayDocument {
+  const node = requireNode(document, nodeId);
+  const content = normalizeReplayCellMarkText(text);
+  assertMarkCell(cellId, replayMarkBounds(document.mapCode));
+  if (!isReplayCellMarkKind(kind)) throw new Error("棋盘标记类型无效。");
+  const cellMarks = node.cellMarks ?? [];
+  const index = cellMarks.findIndex((mark) => mark.cellId === cellId);
+  if (index === -1 && !content) return document;
+  if (cellMarks[index]?.text === content && cellMarks[index]?.kind === kind) return document;
+  const mark = { cellId, text: content, kind };
+  const next = !content ? cellMarks.toSpliced(index, 1) : index < 0 ? [...cellMarks, mark] : cellMarks.with(index, mark);
+  return { ...document, nodes: { ...document.nodes, [nodeId]: { ...node, cellMarks: next } } };
+}
+
 export function pruneReplayBranch(document: ReplayDocument, nodeId: string): ReplayDocument {
   const node = requireNode(document, nodeId);
   if (node.parentId === null) return document;
@@ -192,8 +210,42 @@ function readRoomModSettings(value: unknown): LobbyModSettings {
   ]));
 }
 
-function parseReplayTree(raw: unknown): Readonly<Record<string, ReplayNode>> {
+function replayMarkBounds(mapCode: string): GameState["board"] {
+  const invalid = "棋盘标记所属地图无效。";
+  let decoded: unknown;
+  try { decoded = JSON.parse(mapCode); } catch { throw new Error(invalid); }
+  const { columns, terrain } = asObject(decoded, invalid);
+  if (typeof columns !== "number" || !Number.isSafeInteger(columns) || columns < 1
+    || typeof terrain !== "string" || terrain.length === 0 || terrain.length % columns !== 0) throw new Error(invalid);
+  return { columns, rows: terrain.length / columns };
+}
+
+function assertMarkCell(id: CellId, board: GameState["board"]): void {
+  const invalid = "棋盘标记超出棋盘范围。";
+  let coordinate;
+  try { coordinate = fromCellId(id); } catch { throw new Error(invalid); }
+  if (toCellId(coordinate) !== id || coordinate.column >= board.columns || coordinate.row >= board.rows) throw new Error(invalid);
+}
+
+function readReplayCellMarks(raw: unknown, board: GameState["board"]): ReplayCellMark[] {
+  const invalid = "棋盘标记格式无效。";
+  if (!Array.isArray(raw) || raw.length > board.columns * board.rows) throw new Error(invalid);
+  const seen = new Set<CellId>();
+  return raw.map((value: unknown) => {
+    const entry = asObject(value, invalid);
+    const cellId = requiredString(entry.cellId, invalid) as CellId;
+    assertMarkCell(cellId, board);
+    if (seen.has(cellId)) throw new Error("棋谱在同一个格子上有重复标记。");
+    seen.add(cellId);
+    const text = normalizeReplayCellMarkText(requiredString(entry.text, invalid, 64));
+    if (!text || !isReplayCellMarkKind(entry.kind)) throw new Error(invalid);
+    return { cellId, text, kind: entry.kind };
+  });
+}
+
+function parseReplayTree(raw: unknown, mapCode: string): Readonly<Record<string, ReplayNode>> {
   const invalid = "棋谱分支结构不完整或含有循环。";
+  let markBounds: GameState["board"] | undefined;
   const nodes = Object.fromEntries(Object.entries(asObject(raw, invalid)).map(([id, value]) => {
     const node = asObject(value, invalid);
     const isRoot = id === REPLAY_ROOT_ID;
@@ -209,6 +261,7 @@ function parseReplayTree(raw: unknown): Readonly<Record<string, ReplayNode>> {
       intent: isRoot ? null : replayIntent(node.intent),
       note: node.note,
       children: node.children as string[],
+      ...(node.cellMarks === undefined ? {} : { cellMarks: readReplayCellMarks(node.cellMarks, markBounds ??= replayMarkBounds(mapCode)) }),
       ...(!isRoot ? readMoveDetails(node) : {})
     }];
   })) as Record<string, ReplayNode>;
@@ -269,7 +322,7 @@ export function decodeReplayDocument(json: string): ReplayDocument {
     ...readSource(raw),
     title: requiredString(raw.title, "棋谱缺少标题。", MAX_TITLE_LENGTH)
   });
-  return { ...document, nodes: parseReplayTree(raw.nodes) };
+  return { ...document, nodes: parseReplayTree(raw.nodes, document.mapCode) };
 }
 
 export function replayFromMatchHistory(record: MatchHistoryRecord): ReplayDocument {
@@ -338,10 +391,40 @@ function applyReplayIntent(state: GameState, intent: GameIntent, commandId: stri
   return result.state;
 }
 
-export function replayPosition(document: ReplayDocument, nodeId: string, catalogs: MapCatalogs = {}): GameState {
+function replayPathPosition(
+  document: ReplayDocument, nodeId: string, catalogs: MapCatalogs, trail?: ReplayTrailStep[]
+): GameState {
   let state = replayInitialPosition(document, catalogs);
-  for (const node of getReplayPath(document, nodeId).slice(1)) state = applyReplayNode(state, node, catalogs);
+  for (const [index, node] of getReplayPath(document, nodeId).slice(1).entries()) {
+    const next = applyReplayNode(state, node, catalogs);
+    const intent = node.intent;
+    if (trail && (intent?.type === "move-unit" || intent?.type === "attack-unit")) {
+      const unit = state.units[intent.unitId]!;
+      const to = intent.type === "move-unit" ? intent.destinationId : intent.targetId;
+      const toUnitId = next.cells[to]?.unitId;
+      const arrived = toUnitId && state.cells[to]?.unitId !== toUnitId && next.units[toUnitId]?.ownerId === unit.ownerId;
+      trail.push({
+        nodeId: node.id, step: index + 1, actorId: unit.ownerId, unitId: unit.id, from: unit.cellId, to,
+        kind: intent.type === "move-unit" || arrived ? "arrival" : "target",
+        ...(arrived ? { arrivalUnitId: toUnitId } : {})
+      });
+    }
+    state = next;
+  }
   return state;
+}
+
+export function replayPosition(document: ReplayDocument, nodeId: string, catalogs: MapCatalogs = {}): GameState {
+  return replayPathPosition(document, nodeId, catalogs);
+}
+
+export function replayPositionWithTrail(document: ReplayDocument, nodeId: string, catalogs: MapCatalogs = {}): {
+  readonly state: GameState;
+  readonly trail: readonly ReplayTrailStep[];
+} {
+  const trail: ReplayTrailStep[] = [];
+  const state = replayPathPosition(document, nodeId, catalogs, trail);
+  return { state, trail };
 }
 
 function sameReinforcementPhase(first: GameState, second: GameState): boolean {

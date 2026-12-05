@@ -430,7 +430,7 @@ function replayInitialPosition(document: ReplayDocument, catalogs: MapCatalogs):
   return state;
 }
 
-function applyReplayNode(state: GameState, node: ReplayNode, catalogs: MapCatalogs): GameState {
+function applyReplayNode(state: GameState, node: ReplayNode, catalogs: MapCatalogs) {
   if (!node.intent) throw new Error("棋谱步骤缺少着法。");
   if (node.actorId && node.actorId !== state.turn.currentPlayerId) {
     throw new Error(`第 ${state.sequence + 1} 步的行动者与实际回合不一致。`);
@@ -441,19 +441,21 @@ function applyReplayNode(state: GameState, node: ReplayNode, catalogs: MapCatalo
   return applyReplayIntent(state, node.intent, `replay-${node.id}`, catalogs);
 }
 
-function applyReplayIntent(state: GameState, intent: GameIntent, commandId: string, catalogs: MapCatalogs): GameState {
+function applyReplayIntent(state: GameState, intent: GameIntent, commandId: string, catalogs: MapCatalogs) {
   const result = applyIntent(state, intent, commandId, catalogs.terrains ?? coreTerrainCatalog,
     catalogs.units ?? coreUnitCatalog, catalogs.matchConditions ?? coreMatchConditionCatalog);
   if (!result.accepted) throw new Error(`第 ${state.sequence + 1} 步无法走出。 ${result.error.message}`);
-  return result.state;
+  return result;
 }
 
 function replayPathPosition(
   document: ReplayDocument, nodeId: string, catalogs: MapCatalogs, trail?: ReplayTrailStep[]
-): GameState {
+) {
   let state = replayInitialPosition(document, catalogs);
+  let continuationUnitId: UnitId | null = null;
   for (const [index, node] of getReplayPath(document, nodeId).slice(1).entries()) {
-    const next = applyReplayNode(state, node, catalogs);
+    const result = applyReplayNode(state, node, catalogs);
+    const next = result.state;
     const intent = node.intent;
     if (trail && (intent?.type === "move-unit" || intent?.type === "attack-unit")) {
       const unit = state.units[intent.unitId]!;
@@ -467,21 +469,22 @@ function replayPathPosition(
       });
     }
     state = next;
+    continuationUnitId = result.outcome?.continuation?.unitId ?? null;
   }
-  return state;
+  return { state, continuationUnitId };
 }
 
 export function replayPosition(document: ReplayDocument, nodeId: string, catalogs: MapCatalogs = {}): GameState {
-  return replayPathPosition(document, nodeId, catalogs);
+  return replayPathPosition(document, nodeId, catalogs).state;
 }
 
 export function replayPositionWithTrail(document: ReplayDocument, nodeId: string, catalogs: MapCatalogs = {}): {
   readonly state: GameState;
   readonly trail: readonly ReplayTrailStep[];
+  readonly continuationUnitId: UnitId | null;
 } {
   const trail: ReplayTrailStep[] = [];
-  const state = replayPathPosition(document, nodeId, catalogs, trail);
-  return { state, trail };
+  return { ...replayPathPosition(document, nodeId, catalogs, trail), trail };
 }
 
 function sameReinforcementPhase(first: GameState, second: GameState): boolean {
@@ -506,7 +509,7 @@ export function appendReplayReinforcement(
   let origin = { node: path[0]!, state };
   const placements: { cellId: CellId | undefined; unitId: UnitId }[] = [];
   for (const node of path.slice(1)) {
-    const next = applyReplayNode(state, node, catalogs);
+    const next = applyReplayNode(state, node, catalogs).state;
     if (!sameReinforcementPhase(state, next)) {
       origin = { node, state: next };
       placements.length = 0;
@@ -525,7 +528,7 @@ export function appendReplayReinforcement(
     return { document, nodeId: existingChild.id, reusedAllocation: false };
   }
 
-  const next = applyReplayIntent(state, intent, "replay-new-reinforcement", catalogs);
+  const next = applyReplayIntent(state, intent, "replay-new-reinforcement", catalogs).state;
   const sourceCellId = state.units[intent.unitId]?.cellId;
   if (placements.length) {
     const allocation = getReinforcementVector([...placements, { cellId: sourceCellId, unitId: intent.unitId }]);
@@ -562,7 +565,7 @@ function findEquivalentAllocation(
       const candidate = addReinforcementPoint(current.vector, cellId, unitId);
       if (candidate.some((entry) => !("cellId" in entry) || entry.points > (pointsByCell.get(entry.cellId) ?? 0))) continue;
       try {
-        const state = applyReplayNode(current.state, child, catalogs);
+        const state = applyReplayNode(current.state, child, catalogs).state;
         pending.push({ node: child, state, vector: candidate });
       } catch {
         // Older variations can become invalid when their map's active rules change.
@@ -579,7 +582,7 @@ export function validateReplayPositions(document: ReplayDocument, catalogs: MapC
     const { node, state } = pending.pop()!;
     for (const childId of node.children) {
       const child = requireNode(document, childId);
-      pending.push({ node: child, state: applyReplayNode(state, child, catalogs) });
+      pending.push({ node: child, state: applyReplayNode(state, child, catalogs).state });
     }
   }
 }

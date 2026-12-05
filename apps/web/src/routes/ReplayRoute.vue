@@ -95,9 +95,9 @@ watch(() => doc.value?.mapCode, async (code, _previous, onCleanup) => {
 const terrains = computed(() => catalog.value.terrains ?? coreTerrainCatalog);
 const visualAssets = computed(() => terrainVisualAssetsForCatalogs(catalog.value));
 const position = computed(() => {
-  if (!doc.value) return { state: null, trail: [], error: "" };
+  if (!doc.value) return { state: null, trail: [], continuationUnitId: null, error: "" };
   try { return { ...replayPositionWithTrail(doc.value, selectedId.value, catalog.value), error: "" }; }
-  catch (error) { return { state: null, trail: [], error: error instanceof Error ? error.message : "无法还原此局面。" }; }
+  catch (error) { return { state: null, trail: [], continuationUnitId: null, error: error instanceof Error ? error.message : "无法还原此局面。" }; }
 });
 const game = computed(() => position.value.state);
 const currentPlayer = computed(() => game.value?.players[game.value.turn.currentPlayerId]);
@@ -363,6 +363,7 @@ function addMove(intent: GameIntent): void {
     if (move.reusedAllocation) message.value = "分配相同，已打开已有的加点局面。";
     else if (move.document !== doc.value) message.value = selectedNode.value?.children.length ? "已添加新分支。" : "已添加着法。";
     changeDocument(move.document, move.nodeId);
+    if (isTargetedIntent(intent)) selectedUnitId.value = position.value.continuationUnitId;
   } catch (error) {
     message.value = error instanceof Error ? error.message : "无法添加着法。";
   }

@@ -125,6 +125,28 @@ describe("replay tree", () => {
     expect(replayPositionWithTrail(branch.document, REPLAY_ROOT_ID).trail).toEqual([]);
   });
 
+  it("returns the acting split unit until it can no longer continue", () => {
+    const root = createFixture();
+    const initial = replayPosition(root, REPLAY_ROOT_ID);
+    const source = "1,1" as CellId;
+    const firstDestination = "0,0" as CellId;
+    const secondDestination = "1,0" as CellId;
+    const unitId = initial.cells[source]!.unitId!;
+    const first = appendReplayMove(root, REPLAY_ROOT_ID, { type: "move-unit", unitId, destinationId: firstDestination });
+    const position = replayPositionWithTrail(first.document, first.nodeId);
+    const continuingUnitId = position.state.cells[firstDestination]!.unitId!;
+    expect(position.continuationUnitId).toBe(continuingUnitId);
+    expect(continuingUnitId).not.toBe(unitId);
+    expect(position.state.cells[source]!.unitId).toBe(unitId);
+
+    const second = appendReplayMove(first.document, first.nodeId, {
+      type: "move-unit", unitId: continuingUnitId, destinationId: secondDestination
+    });
+    const final = replayPositionWithTrail(second.document, second.nodeId);
+    expect(final.state.cells[secondDestination]!.unitId).toBeDefined();
+    expect(final.continuationUnitId).toBeNull();
+  });
+
   it("tracks the target of an unsuccessful attack without presenting it as visited by the unit", () => {
     const root = createFixture(2);
     const initial = replayPosition(root, REPLAY_ROOT_ID);

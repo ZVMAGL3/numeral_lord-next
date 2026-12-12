@@ -19,6 +19,7 @@ export function canPlayAgainstAi(map: MapDefinition): boolean {
 export interface AiTurnRequest {
   readonly state: GameState;
   readonly terrains: TerrainCatalog;
+  readonly challenge: boolean;
 }
 
 export type AiTurnResponse = { readonly intent: GameIntent } | { readonly error: true };

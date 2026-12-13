@@ -3,7 +3,7 @@ import { applyIntent, getLegalIntents, type GameState, type TerrainCatalog } fro
 import weightsUrl from "./web-policy.bin?url";
 import { encodePosition } from "./encode-position";
 import { createHexPolicy } from "./policy";
-import { aiIntentKey, chooseAiIntent } from "./search";
+import { aiIntentKey, chooseAiIntent } from "./tree/choose.js";
 
 const MAX_NODES = 2_400;
 const MAX_TIME_MS = 750;

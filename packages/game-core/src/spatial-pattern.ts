@@ -38,6 +38,55 @@ export interface SpatialPatternDefinition {
 
 const MAX_PATTERN_STEPS = 4096;
 
+// Immutable board bounds are shared by successive states. Cache geometry
+// only: terrain, occupancy and predicates must be read from the current state.
+const neighbourIds = new WeakMap<GameState["board"], Map<CellId, readonly CellId[]>>();
+
+function neighbours(state: GameState, id: CellId): readonly CellId[] {
+  let board = neighbourIds.get(state.board);
+  if (!board) {
+    board = new Map();
+    neighbourIds.set(state.board, board);
+  }
+  const cached = board.get(id);
+  if (cached) return cached;
+  const cell = state.cells[id];
+  if (!cell) return [];
+  const ids = getHexNeighbours(cell.coordinate, state.board).map(toCellId);
+  board.set(id, ids);
+  return ids;
+}
+
+// For zero-minimum reachability, a later arrival can never improve on
+// the first (shortest) path. A positive minimum can require revisiting
+// the start, so it must stay on the general expression interpreter.
+function reachableCells(
+  state: GameState,
+  terrains: TerrainCatalog,
+  from: ReadonlySet<CellId>,
+  actor: PlayerId,
+  where: SpatialPredicate,
+  max: number,
+  budget: { remaining: number }
+): Set<CellId> {
+  const result = new Set(from);
+  const queue = [...from];
+  let head = 0;
+  for (let depth = 0; depth < max && head < queue.length; depth++) {
+    const end = queue.length;
+    while (head < end) {
+      for (const id of neighbours(state, queue[head++]!)) {
+        if (--budget.remaining < 0) throw new Error("Spatial pattern exceeded its evaluation budget.");
+        if (result.has(id) || !state.cells[id]) continue;
+        if (!matchesSpatialPredicate(state, terrains, id, actor, where)) continue;
+        result.add(id);
+        queue.push(id);
+      }
+    }
+  }
+  return result;
+}
+
 /** Evaluate an existing spatial path from explicit cells, using the same bounded interpreter as Mod patterns. */
 export function selectSpatialExpressionCellsFrom(
   state: GameState,
@@ -123,9 +172,8 @@ function evaluateExpression(
       for (const cellId of from) {
         const cell = state.cells[cellId];
         if (!cell) continue;
-        for (const coordinate of getHexNeighbours(cell.coordinate, state.board)) {
+        for (const destinationId of neighbours(state, cellId)) {
           if (--budget.remaining < 0) throw new Error("Spatial pattern exceeded its evaluation budget.");
-          const destinationId = toCellId(coordinate);
           if (state.cells[destinationId] && matchesSpatialPredicate(state, terrains, destinationId, actorOwnerId, expression.where)) {
             result.add(destinationId);
           }
@@ -208,6 +256,9 @@ function evaluateExpression(
         || expression.min < 0 || expression.max < expression.min || expression.max > MAX_PATTERN_STEPS) {
         throw new Error("Spatial pattern repeat bounds are invalid.");
       }
+      if (expression.min === 0 && expression.item.op === "step") {
+        return reachableCells(state, terrains, from, actorOwnerId, expression.item.where, expression.max, budget);
+      }
       let frontier = new Set(from);
       const result = expression.min === 0 ? new Set(from) : new Set<CellId>();
       const discovered = new Set(from);
@@ -264,8 +315,16 @@ export function matchesSpatialPredicate(
       const unitId = state.cells[cellId]?.unitId;
       return !!unitId && !!poweredUnitIds?.has(unitId);
     }
-    case "all": return predicate.items.every((item) => matchesSpatialPredicate(state, terrains, cellId, actorOwnerId, item, poweredUnitIds));
-    case "any": return predicate.items.some((item) => matchesSpatialPredicate(state, terrains, cellId, actorOwnerId, item, poweredUnitIds));
+    case "all":
+      for (const item of predicate.items) {
+        if (!matchesSpatialPredicate(state, terrains, cellId, actorOwnerId, item, poweredUnitIds)) return false;
+      }
+      return true;
+    case "any":
+      for (const item of predicate.items) {
+        if (matchesSpatialPredicate(state, terrains, cellId, actorOwnerId, item, poweredUnitIds)) return true;
+      }
+      return false;
     case "not": return !matchesSpatialPredicate(state, terrains, cellId, actorOwnerId, predicate.item, poweredUnitIds);
   }
 }

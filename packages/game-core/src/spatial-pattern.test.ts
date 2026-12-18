@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { selectSpatialPatternCells, selectSpatialPatternUnits, type SpatialPatternDefinition } from "./spatial-pattern.js";
+import { selectSpatialExpressionCellsFrom, selectSpatialPatternCells, selectSpatialPatternUnits, type SpatialExpression, type SpatialPatternDefinition } from "./spatial-pattern.js";
 import type { TerrainCatalog } from "./content.js";
 import type { CellId, GameState, PlayerId, TeamId, UnitId } from "./state.js";
 
@@ -39,6 +39,38 @@ const state: GameState = {
 };
 
 describe("serializable spatial patterns", () => {
+  it("agrees with the general path interpreter on cyclic, sparse and multi-source hex boards", () => {
+    const board = { columns: 8, rows: 7 };
+    const ids = Array.from({ length: 56 }, (_, i) => `${i % 8},${Math.floor(i / 8)}` as CellId);
+    const step: SpatialExpression = {
+      op: "step", relation: "hex-neighbor", where: { op: "terrain-is", terrainId: "wire" }
+    };
+    for (let seed = 0; seed < 12; seed++) {
+      const cells = Object.fromEntries(ids.flatMap((id, i) => {
+        if (seed && (i * 7 + seed) % 13 === 0) return [];
+        const coordinate = { column: i % 8, row: Math.floor(i / 8) };
+        const terrainId = seed && (i + seed) % 5 === 0 ? "plain" : "wire";
+        return [[id, { id, coordinate, terrainId }]];
+      })) as GameState["cells"];
+      const next = { ...state, board, cells };
+      const starts = seed % 2 ? [ids[0]!, ids[28]!, ids[55]!] : [ids[3]!];
+      for (const max of [0, 1, 2, 3, 7, 4096]) {
+        const select = (item: SpatialExpression) => [...selectSpatialExpressionCellsFrom(next, terrains, starts,
+          { op: "repeat", min: 0, max, item }, p1)];
+        // Wrapping the step in a sequence forces the general interpreter.
+        expect(select(step)).toEqual(select({ op: "sequence", items: [step] }));
+      }
+    }
+  });
+
+  it("allows a return to the source when a path has a positive minimum", () => {
+    const result = selectSpatialExpressionCellsFrom(state, terrains, [cellId(0)], {
+      op: "repeat", min: 2, max: 2,
+      item: { op: "step", relation: "hex-neighbor", where: { op: "cell-exists" } }
+    }, p1);
+    expect(result).toEqual(new Set([cellId(0), cellId(2)]));
+  });
+
   it("uses start filters and repeated neighbor steps to find only connected friendly conductive units", () => {
     const poweredNetwork: SpatialPatternDefinition = {
       id: "mod/example/powered-network",

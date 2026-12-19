@@ -1,0 +1,170 @@
+import assert from "node:assert/strict";
+import { applyIntent, getLegalIntents, getPoweredUnitIds, createRoamerSimulation } from "../../packages/game-core/src/index.ts";
+import { coreTerrainCatalog as terrains, coreUnitCatalog as units, coreMatchConditionCatalog as conditions,
+  createMatchFromMapDefinition, coreTerrainMod } from "../../packages/core-content/src/index.ts";
+import { economy, factorPhase, sandwich, prove, orbitGame } from "./polynomial.mjs";
+import { PositionSpace } from "./kernel-position.ts";
+
+const rules = {patterns:coreTerrainMod.spatialPatterns,rules:coreTerrainMod.rules};
+function make(terrain,columns,soldiers) {
+  return createMatchFromMapDefinition({version:1,id:"poly-analysis",name:"Analysis",columns,
+    terrain,terrainLegend:{M:"core/plain",S:"core/stronghold",O:"core/ocean",P:"core/mountain"},
+    players:2,teams:[1,2],requiredTerrainModIds:[],soldiers,
+    matchConditionIds:["core/lose-all-survival-anchors","core/last-team-standing"]});
+}
+
+const limit=Number.MAX_SAFE_INTEGER;
+let nativeEdges=0;
+function oracle(s,sim,left,actionOnly,alpha=-Infinity,beta=Infinity) {
+  const players=Object.values(s.players);
+  if (s.result) return players.find(p=>sim.sign(p.id)===1).teamId===s.result.winningTeamIds[0] ? limit : -limit;
+  const lit=getPoweredUnitIds(s,terrains);
+  const value=players.reduce((v,p)=>v+sim.sign(p.id)*p.reinforcementPoints,0)+
+    Object.values(s.units).reduce((v,u)=>v+sim.sign(u.ownerId)*(u.strength+Number(lit.has(u.id))),0);
+  if (!left || actionOnly && s.turn.phase!=="action") return value;
+  const maximize=sim.sign(s.turn.currentPlayerId)===1;
+  let best=actionOnly ? value : maximize ? -Infinity : Infinity;
+  for (const a of getLegalIntents(s,terrains,units)) {
+    if (actionOnly && !["move-unit","attack-unit"].includes(a.type)) continue;
+    const r=applyIntent(s,a,"oracle-"+left,terrains,units,conditions);
+    assert.ok(r.accepted);
+    nativeEdges++;
+    const v=oracle(r.state,sim,left-1,actionOnly,alpha,beta);
+    best=maximize ? Math.max(best,v) : Math.min(best,v);
+    if (process.argv.includes("--native10")) {
+      if (maximize) alpha=Math.max(alpha,best);
+      else beta=Math.min(beta,best);
+      if (alpha>=beta) break;
+    }
+  }
+  return best;
+}
+function replay(s,sim,path) {
+  for (const [i,key] of path.entries()) {
+    const a=getLegalIntents(s,terrains,units).find(m=>sim.key(s,m)===key);
+    assert.ok(a,key);
+    const r=applyIntent(s,a,"replay-"+i,terrains,units,conditions);
+    assert.ok(r.accepted);
+    s=r.state;
+  }
+  return oracle(s,sim,0,false);
+}
+
+if (process.argv.includes("--native10")) {
+  const s=new PositionSpace().initial;
+  const sim=createRoamerSimulation(s,rules);
+  for (const [alpha,beta] of [[1,2],[2,3]]) {
+    nativeEdges=0;
+    const v=oracle(s,sim,10,false,alpha,beta);
+    console.log({alpha,beta,v,nativeEdges});
+    assert.equal(v,2);
+  }
+  process.exit(0);
+}
+
+let seed=74101;
+function random(n) {
+  seed=(Math.imul(1664525,seed)+1013904223)>>>0;
+  return Math.floor(seed*n/2**32);
+}
+const stats={};
+function verify(s,k,phase) {
+  const sim=createRoamerSimulation(s,rules), x=sim.root;
+  const expected=oracle(s,sim,k,phase);
+  assert.equal(economy(x),oracle(s,sim,0,phase));
+  if (!phase) {
+    const game=orbitGame(sim,x,k,10000);
+    assert.ok(game.exact);
+    assert.equal(game.value,expected);
+    assert.equal(replay(s,sim,game.path),expected);
+  }
+  if (!phase) for (const budget of [0,15,128,10000]) {
+    const p=prove(sim,x,k,budget);
+    assert.ok(p.edges<=budget && p.lower<=expected && expected<=p.upper);
+    if (p.exact) assert.equal(replay(s,sim,p.path),expected);
+    if (budget===10000) assert.ok(p.exact);
+  }
+  for (const w of [1,4,16,512]) {
+    const r=(phase?factorPhase:sandwich)(sim,x,k,w);
+    const key=(phase?"phase":"game")+w;
+    const t=stats[key]??={cases:0,exact:0,edges:0,merged:0};
+    t.cases++; t.exact+=Number(r.exact); t.edges+=r.edges; t.merged+=r.merged;
+    assert.ok(r.lower<=expected && expected<=r.upper,JSON.stringify({r,expected}));
+    const value=replay(s,sim,r.path);
+    if (phase) assert.equal(value,r.score);
+    if (r.exact) {
+      assert.equal(r.lower,expected);
+      assert.equal(value,expected);
+    }
+  }
+}
+for (let trial=0;trial<72;trial++) {
+  let map="S", soldiers=[[0,1,1+random(4)],[5,2,1+random(4)]];
+  for (let i=1;i<5;i++) {
+    const terrain="MMMOSP"[random(6)];
+    map+=terrain;
+    if (terrain!=="P" && random(3)) soldiers.push([i,1+random(2),1+random(4)]);
+  }
+  const s=make(map+"S",3,soldiers);
+  if (s.turn.phase==="action") verify(s,4,true);
+  verify(s,4,false);
+}
+const combo=make("SSMM",2,[[0,1,3],[1,2,3],[3,1,2]]);
+verify(combo,2,true);
+const cs=createRoamerSimulation(combo,rules);
+assert.equal(factorPhase(cs,cs.root,2,8).score,limit);
+function chain(m) {
+  // All active rooms are on the same connected landmass.
+  const terrain="MMS".repeat(m)+"PS";
+  const soldiers=[[3*m+1,2,1]];
+  for (let i=0;i<m;i++) soldiers.push([3*i+1,1,2],[3*i+2,1,1]);
+  return make(terrain,terrain.length,soldiers);
+}
+for (let m=1;m<=5;m++) verify(chain(m),m,true);
+console.log({nativeEdges,stats});
+for (const m of [2,4,8,12,16,20]) {
+  const s=chain(m),sim=createRoamerSimulation(s,rules);
+  const plan=factorPhase(sim,sim.root,m,1);
+  assert.equal(plan.groups,m);
+  assert.ok(plan.exact);
+  assert.equal(plan.score,economy(sim.root)+m);
+  assert.equal(replay(s,sim,plan.path),plan.score);
+  const global=sandwich(sim,sim.root,m,16);
+  console.log({m,distinct:2**m,local:plan.edges,joins:plan.joins,global:global.edges,exact:global.exact});
+}
+const space=new PositionSpace();
+
+for (const w of [1,8,32,128,512,2048]) {
+  const s=space.initial, sim=createRoamerSimulation(s,rules);
+  const plan=sandwich(sim,sim.root,10,w);
+  replay(s,sim,plan.path);
+  const phase=factorPhase(sim,sim.root,8,w);
+  assert.equal(replay(s,sim,phase.path),phase.score);
+  console.log({w,game:[plan.lower,plan.upper,plan.edges,plan.merged],phase:[phase.lower,phase.upper,phase.edges,phase.merged]});
+}
+
+for (const k of [4,6,8,10,12,14]) {
+  const sim=createRoamerSimulation(space.initial,rules);
+  const proof=prove(sim,sim.root,k);
+  if (proof.exact) assert.equal(replay(space.initial,sim,proof.path),proof.lower);
+  if (k===10) assert.deepEqual([proof.lower,proof.upper],[2,2]);
+  console.log({k,...proof,path:proof.path.length});
+}
+
+function islands(m) {
+  const soldiers=[];
+  for (let i=0;i<m;i++) soldiers.push([3*i,1,2],[3*i+1,2,1]);
+  return make("SSP".repeat(m),3*m,soldiers);
+}
+for (const m of [2,3,4,6,10,20]) {
+  const s=islands(m),sim=createRoamerSimulation(s,rules);
+  const k=5;
+  const result=orbitGame(sim,sim.root,k,20000);
+  const raw=orbitGame(sim,sim.root,k,20000,false);
+  assert.ok(result.exact);
+  if (raw.exact) assert.equal(raw.value,result.value);
+  if (m<=3) assert.equal(oracle(s,sim,k,false),result.value);
+  assert.equal(replay(s,sim,result.path),result.value);
+  console.log({islands:m,quotient:[result.value,result.states,result.edges,result.peak],
+    raw:[raw.exact,raw.states,raw.edges]});
+}

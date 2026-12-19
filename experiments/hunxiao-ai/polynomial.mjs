@@ -1,0 +1,413 @@
+// Offline analysis. Scores are from the simulation root player's perspective.
+const terminal = x => x.winner * Number.MAX_SAFE_INTEGER;
+const limit = Number.MAX_SAFE_INTEGER;
+function check(value, name) {
+  if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(name);
+}
+
+function domain(start,commands) {
+  check(commands,"commands");
+  const bound=start.funds[1]+start.funds[-1]+start.t.a.reduce((n,v)=>n+Math.abs(v),0)
+    +(commands+1)*start.t.a.length;
+  if (!Number.isSafeInteger(bound) || bound>=limit/4) throw RangeError("score range");
+}
+
+// Material plus reserve is conserved on reinforcement. Handoffs add actual
+// income. At the boundary, value one further production cycle on each side.
+export function economy(x) {
+  if (x.winner) return terminal(x);
+  let score = x.funds[1] - x.funds[-1];
+  for (let i = 0; i < x.t.a.length; i++) {
+    const v = x.t.a[i];
+    score += v + Math.sign(v) * x.t.p[i];
+  }
+  if (!Number.isSafeInteger(score) || Math.abs(score) >= limit) throw RangeError("score");
+  return score;
+}
+
+function identity(x) {
+  return [x.side,x.round,x.phase,x.winner,x.funds[1],x.funds[-1],
+    x.t.a.join(),x.t.spent.join(),x.t.counter.join()].join("|");
+}
+
+function domains(sim,start) {
+  // Blocked cells have outgoing entries in adj but cannot be entered.
+  const reachable = new Set(sim.adj.flat());
+  const frozen = [];
+  const fixed = i => start.t.a[i] === start.side && start.t.p[i];
+  for (const i of reachable) if (sim.base[i] && fixed(i)) {
+    reachable.delete(i);
+    frozen.push(i);
+  }
+  for (const i of frozen) for (const j of sim.adj[i]) {
+    if (fixed(j) && reachable.delete(j)) frozen.push(j);
+  }
+  const parts = [];
+  for (const i of reachable) {
+    if (!reachable.delete(i)) continue;
+    const q = [i];
+    for (const j of q) for (const k of sim.adj[j]) if (reachable.delete(k)) q.push(k);
+    parts.push(q);
+  }
+  return parts;
+}
+
+function execute(sim, start, path) {
+  let x = start;
+  for (const key of path) {
+    const edge = sim.legal(x).get(key);
+    if (!edge) throw Error("Invalid witness: " + key);
+    x = sim.step(x,edge);
+  }
+  return x;
+}
+
+// One action phase, at most K physical moves/attacks. Voluntary stop is
+// free. The last anchor of either side couples otherwise independent regions.
+// A fixed guard for each side is a sufficient certificate for separation.
+export function factorPhase(sim, start, commands, width = sim.cells.length) {
+  domain(start,commands);
+  check(width,"width");
+  if (!width || start.phase !== "action" || start.winner) throw RangeError("action phase required");
+  const side = start.side;
+  const parts = domains(sim,start);
+  const actor = i => start.t.a[i] * side;
+  const active = parts.filter(part => part.some(i =>
+    actor(i) > start.t.p[i] && !start.t.spent[i] && sim.adj[i].some(j => actor(j) <= 0)));
+  const movable = new Set(active.flat());
+  const safe = [1,-1].every(s => sim.base.some((b,i) => b && start.t.a[i]*s > 0 && !movable.has(i)));
+  const groups = safe ? active : active.length ? [active.flat()] : [];
+  const base = economy(start);
+  let dp = new Map([[0,{gain:0,path:[]}]]);
+  let complete = true, edges = 0, merged = 0, retained = 0, joins = 0;
+  for (const group of groups) {
+    const inside = new Set(group);
+    const best = new Map();
+    let layer = [{x:start,gain:0,path:[]}];
+    const seen = new Set([identity(start)]);
+    for (let d=0; layer.length; d++) {
+      retained += layer.length;
+      best.set(d,layer[0]);
+      if (d === commands) break;
+      const next = [];
+      for (const {x,path} of layer) {
+        if (x.phase !== "action") continue;
+        for (const [key,e] of sim.legal(x)) {
+          if (e.j === undefined || !inside.has(e.i)) continue;
+          const y = sim.step(x,e);
+          edges++;
+          const id = identity(y);
+          if (seen.has(id)) { merged++; continue; }
+          seen.add(id);
+          const value = economy(y);
+          next.push({x:y,gain:y.winner ? side * value : side*(value-base),path:[...path,key]});
+        }
+      }
+      next.sort((a,b) => b.gain-a.gain);
+      if (next.length > width) complete = false;
+      layer = next.slice(0,width);
+    }
+    const updated = new Map();
+    for (const [k,prev] of dp) for (const [d,option] of best) {
+      if (k+d > commands) continue;
+      joins++;
+      const gain = prev.gain + option.gain;
+      if (gain > (updated.get(k+d)?.gain ?? -Infinity))
+        updated.set(k+d,{gain,path:[...prev.path,...option.path]});
+    }
+    dp = updated;
+  }
+  const best = [...dp.values()].sort((a,b) => b.gain-a.gain || a.path.length-b.path.length)[0];
+  const end = execute(sim,start,best.path);
+  const score = economy(end);
+  if (best.gain !== (end.winner ? side*score : side*(score-base))) throw Error("nonadditive");
+  const exact = complete || end.winner === side;
+  return {exact,score,path:best.path,groups:groups.length,edges,merged,retained,joins,
+    lower:exact || side === 1 ? score : -limit, upper:exact || side === -1 ? score : limit};
+}
+
+// A player who always passes cannot lose an anchor farther away than
+// the remaining number of commands. Income is bounded by the number
+// of occupied cells, which increases by at most one per command.
+function floorByPassing(sim,x,side,left) {
+  const dist = new Int32Array(sim.cells.length).fill(-1);
+  const q=[];
+  let count=0, total=x.funds[-side], own=x.funds[side], income=0;
+  for (const [i,v] of x.t.a.entries()) {
+    if (side*v<0) {
+      dist[i]=0;
+      q.push(i);
+      total+=Math.abs(v);
+      count++;
+    } else if (side*v>0) {
+      own+=Math.abs(v);
+      income+=x.t.p[i];
+    }
+  }
+  for (const i of q) for (const j of sim.adj[i]) if (dist[j]<0) {
+    dist[j]=dist[i]+1;
+    q.push(j);
+  }
+  // If every stop is immediate, the opponent still has to switch seats.
+  // Reaching a previously empty neighbour of our anchor exhausts the
+  // arriving stack. Acting again requires at least two seat changes.
+  const delay = x.side===side ? (x.phase==="action" ? 2 : 1)
+    : x.phase==="reinforcement" ? 2 : 0;
+  const far=i=>dist[i]<0 || dist[i]+delay>left;
+  let anchor=false, contact=false;
+  for (const [i,v] of x.t.a.entries()) if (side*v>0) {
+    if (!far(i)) contact=true;
+    if (sim.base[i] && (far(i) || dist[i]>1 && dist[i]+delay+2>left)) anchor=true;
+  }
+  if (!anchor) return -limit;
+  const payments=Math.floor((left+Number(x.side===side))/2);
+  // A handoff cannot also create another enemy stack.
+  let upper=total;
+  for (let j=1;j<=payments;j++) upper+=Math.min(sim.cells.length,count+left-j);
+  upper+=Math.min(sim.cells.length,count+left);
+  if (!Number.isSafeInteger(upper) || upper>=limit) return -limit;
+  return (contact ? x.funds[side]+2 : own+income)-upper;
+}
+
+// General alternating game. Keep at most W concrete positions per ply.
+// Every discarded edge remains in its parent's interval recurrence.
+export function sandwich(sim,start,commands,width=sim.cells.length) {
+  domain(start,commands);
+  check(width,"width");
+  if (!width) throw RangeError("positive width required");
+  const root = {x:start};
+  const layers = [[root]];
+  let edges=0, merged=0, discarded=0, retained=1;
+  for (let d=0; d<commands; d++) {
+    const next = new Map();
+    for (const node of layers[d]) {
+      const {x} = node;
+      node.children = [];
+      for (const [key,e] of sim.legal(x)) {
+        const y = sim.step(x,e);
+        edges++;
+        const id = identity(y);
+        let child = next.get(id);
+        if (!child) {
+          const value = economy(y);
+          child = {x:y,priority:x.side*value};
+          next.set(id,child);
+        } else {
+          merged++;
+        }
+        node.children.push([key,child]);
+      }
+    }
+    const candidates = [];
+    for (const child of next.values()) {
+      if (child.x.winner || d+1 === commands) {
+        child.lower = child.upper = economy(child.x);
+        delete child.x;
+      } else candidates.push(child);
+    }
+    // Heuristic ordering only. Bounds account for every omitted child.
+    candidates.sort((a,b)=>b.priority-a.priority);
+    const keep = candidates.slice(0,width);
+    retained += keep.length;
+    for (const child of candidates.slice(width)) {
+      discarded++;
+      child.lower = floorByPassing(sim,child.x,1,commands-d-1);
+      child.upper = -floorByPassing(sim,child.x,-1,commands-d-1);
+      delete child.x;
+    }
+    if (!keep.length) break;
+    layers.push(keep);
+  }
+  for (const layer of layers.reverse()) for (const node of layer) {
+    if (!node.children?.length) {
+      node.lower = node.upper = economy(node.x);
+      continue;
+    }
+    const max = node.x.side === 1;
+    const op = max ? Math.max : Math.min;
+    let lo = max ? -Infinity : Infinity, hi=lo;
+    for (const [,c] of node.children) {
+      lo = op(lo,c.lower);
+      hi = op(hi,c.upper);
+    }
+    node.choice=node.children.find(([,c])=>c.lower===lo && c.upper===hi)
+      ?? node.children.find(([,c])=>max ? c.lower===lo : c.upper===hi);
+    node.lower = lo;
+    node.upper = hi;
+  }
+  const {lower,upper} = root;
+  const path = [];
+  for (let node=root; node.choice; node=node.choice[1]) path.push(node.choice[0]);
+  execute(sim,start,path);
+  return {lower,upper,exact:lower===upper,path,edges,merged,retained,discarded};
+}
+
+// Threshold proof search. A proposition is either demonstrated, disproved,
+// or unresolved. Never count a budget cutoff as a proof.
+export function prove(sim,start,commands,budget=sim.cells.length**2*commands) {
+  domain(start,commands);
+  check(budget,"budget");
+  const table=new Map();
+  let edges=0, hits=0, probes=0;
+  const root = {x:start,lo:-limit,hi:limit};
+  function decide(node,left,t) {
+    if (node.lo>=t) return true;
+    if (node.hi<t) return false;
+    const x=node.x;
+    if (!left || x.winner) {
+      node.lo=node.hi=economy(x);
+      return node.lo>=t;
+    }
+    const max=x.side===1;
+    if (!node.children) {
+      const moves=sim.legal(x);
+      if (edges+moves.size>budget) return;
+      node.children=[];
+      for (const [key,e] of moves) {
+        const y=sim.step(x,e);
+        edges++;
+        const id=left+"#"+identity(y);
+        let c=table.get(id);
+        if (!c) {
+          const v=economy(y);
+          const leaf=y.winner || left===1;
+          c={x:y,v,lo:leaf?v:-limit,hi:leaf?v:limit};
+          table.set(id,c);
+        } else hits++;
+        node.children.push({key,c});
+      }
+      node.children.sort((a,b)=>x.side*(b.c.v-a.c.v));
+    }
+    let resolved=true;
+    for (const {c} of node.children) {
+      const test=decide(c,left-1,t);
+      if (test===undefined) {resolved=false;break;}
+      if (test===max) break;
+    }
+    const op=max?Math.max:Math.min;
+    let lo=max?-limit:limit,hi=lo;
+    for (const {c} of node.children) {
+      lo=op(lo,c.lo);
+      hi=op(hi,c.hi);
+    }
+    node.lo=lo;
+    node.hi=hi;
+    if (lo>=t) return true;
+    if (hi<t) return false;
+    if (resolved) throw Error("inconsistent threshold");
+  }
+  let t=economy(start);
+  // Start at the static value. Exponential bracketing, then binary refinement.
+  let step=1, direction=0;
+  while (root.lo<root.hi) {
+    probes++;
+    t=Math.max(root.lo+1,Math.min(t,root.hi));
+    const answer=decide(root,commands,t);
+    if (answer===undefined) break;
+    const sign=answer?1:-1;
+    if (direction && direction!==sign || root.hi<limit && root.lo> -limit)
+      t=Math.ceil(root.hi/2+root.lo/2);
+    else {
+      direction=sign;
+      t=answer?root.lo+step:root.hi-step+1;
+      step=Math.min(limit,step*2);
+    }
+  }
+  const exact=root.lo===root.hi;
+  const path=[];
+  // Meeting bounds at the root implies a child whose bounds also meet.
+  if (exact) for (let n=root; n.children;) {
+    const found=n.children.find(({c})=>c.lo===n.lo && c.hi===n.hi);
+    if (!found) throw Error("missing witness");
+    path.push(found.key);
+    n=found.c;
+  }
+  return {lower:root.lo,upper:root.hi,exact,path,edges,hits,probes,states:table.size};
+}
+
+// Static disconnected components, ordered by board index. Equal signatures
+// certify an order-preserving graph isomorphism. Missed isomorphisms cost
+// time only. No point-one barriers here: the players may reinforce them.
+function symmetry(sim) {
+  const todo=new Set(sim.cells.map((_,i)=>i).filter(i=>sim.land[i] || sim.sea[i]));
+  const types=new Map();
+  for (const start of todo) {
+    const part=[start];
+    todo.delete(start);
+    for (const i of part) for (const j of sim.adj[i]) if (todo.delete(j)) part.push(j);
+    part.sort((a,b)=>a-b);
+    const local=new Map(part.map((i,j)=>[i,j]));
+    const shape=JSON.stringify(part.map(i=>[sim.base[i],sim.sea[i],
+      sim.adj[i].map(j=>local.get(j)).sort((a,b)=>a-b)]));
+    if (!types.has(shape)) types.set(shape,[]);
+    types.get(shape).push(part);
+  }
+  const blocks=[...types.values()];
+  return x=>{
+    const {a,spent,counter}=x.t;
+    const entries=blocks.map(parts=>parts.map(p=>p.map(i=>
+      [a[i],spent[i],counter[i]].join(",")).join(";")).sort().join("/"));
+    return [x.side,x.round,x.phase,x.winner,x.funds[1],x.funds[-1],...entries].join("|");
+  };
+}
+
+// Retrograde DP on a layered quotient graph. Store scores only. To lift an
+// optimal line, regenerate legal moves in the actual coordinate system.
+export function orbitGame(sim,start,commands,width=sim.cells.length**2,reduce=true) {
+  domain(start,commands);
+  check(width,"width");
+  if (!width) throw RangeError("positive width required");
+  const key=reduce?symmetry(sim):identity;
+  const root={x:start};
+  const layers=[new Map([[key(start),root]])];
+  let edges=0,merged=0,states=1,peak=1;
+  for (let d=0;d<commands;d++) {
+    const next=new Map();
+    for (const node of layers[d].values()) {
+      const {x}=node;
+      if (x.winner) continue;
+      node.children=new Set();
+      for (const e of sim.legal(x).values()) {
+        const y=sim.step(x,e);
+        edges++;
+        const id=key(y);
+        let child=next.get(id);
+        if (!child) {
+          if (next.size>=width) return {exact:false,edges,states,merged,peak};
+          child={x:y};
+          next.set(id,child);
+          states++;
+        } else merged++;
+        node.children.add(child);
+      }
+    }
+    peak=Math.max(peak,next.size);
+    layers.push(next);
+    if (!next.size) break;
+  }
+  for (let d=layers.length-1;d>=0;d--) for (const node of layers[d].values()) {
+    if (!node.children) node.value=economy(node.x);
+    else {
+      const max=node.x.side===1;
+      node.value=max?-Infinity:Infinity;
+      for (const child of node.children)
+        node.value=(max?Math.max:Math.min)(node.value,child.value);
+    }
+  }
+  let x=start;
+  const path=[];
+  while (path.length<commands && !x.winner) {
+    let chosen;
+    for (const [label,e] of sim.legal(x)) {
+      const y=sim.step(x,e);
+      if (layers[path.length+1].get(key(y)).value===root.value) {
+        chosen=y;
+        path.push(label);
+        break;
+      }
+    }
+    if (!chosen) throw Error("unliftable orbit");
+    x=chosen;
+  }
+  return {exact:true,value:root.value,path,edges,states,merged,peak};
+}

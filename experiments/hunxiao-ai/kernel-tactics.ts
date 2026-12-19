@@ -1,5 +1,6 @@
-import { getPoweredUnitIds, type GameState, type PlayerId } from "../../packages/game-core/src/index.js";
-import { Allocations, assignments } from "./kernel-allocations.js";
+import { Dependence, token } from "./kernel-dependence.js";
+import type { GameIntent, GameState, PlayerId } from "../../packages/game-core/src/index.js";
+import { Allocations } from "./kernel-allocations.js";
 import { Interrupted, PositionSpace, Work, type Choice, type Limits } from "./kernel-position.js";
 
 interface Decision {
@@ -11,6 +12,8 @@ export interface Query extends Limits {
   /** Number of player changes allowed before the last attack phase. */
   handoffs: number;
   attacker?: PlayerId;
+  /** Disable action commutation for differential benchmarks. */
+  commute?: boolean;
 }
 
 export class TacticalSolver {
@@ -23,7 +26,7 @@ export class TacticalSolver {
   solve(root: GameState, query: Query) {
     const work = new Work(query);
     const attacker = query.attacker ?? root.turn.currentPlayerId;
-    const stats = { expanded: 0, hits: 0, allocations: 0, covered: 0n, unreachable: 0, reordered: 0 };
+    const stats = { expanded: 0, hits: 0, allocations: 0, covered: 0n, unreachable: 0, reordered: 0, groups: 0, matches: 0 };
     const finish = (status: "forced" | "refuted" | "unknown" | "unsupported", decision?: Decision) => ({
       status, ...stats, covered: stats.covered.toString(), operations: work.operations, cached: this.table.size,
       commands: decision?.choice ? [...this.space.commands(root,decision.choice)] : []
@@ -68,28 +71,31 @@ export class TacticalSolver {
         }
       }
       if (s.turn.phase === "action") {
-        // Sleep sets are local to this DFS path. A powered move to empty
-        // plain leaves the source occupied and cannot depower another stack.
-        // Earlier moves still legal here have distinct sources and targets.
-        // Every intervening move must satisfy the same condition. An attack,
-        // non-plain arrival or phase boundary resets the set.
-        const earlier = new Set(sleep);
-        let powered: ReturnType<typeof getPoweredUnitIds> | undefined;
-        for (const [index,a] of space.actions(s).entries()) {
-          let token: string | undefined;
-          if (a.type === "move-unit" && s.cells[a.destinationId]!.terrainId === "core/plain") {
-            powered ??= getPoweredUnitIds(s,space.env.ruleSnapshot.terrains);
-            if (powered.has(a.unitId)) token = JSON.stringify([a.unitId,a.destinationId]);
+        const earlier = new Map<string,GameIntent>();
+        const actions = space.actions(s);
+        if (sleep) for (const a of actions) {
+          const k = token(a);
+          if (k && sleep?.has(k)) earlier.set(k,a);
+        }
+        let dependence: Dependence | undefined;
+        for (const [index,a] of actions.entries()) {
+          const k = query.commute === false ? undefined : token(a);
+          if (k && sleep?.has(k)) { stats.reordered++; continue; }
+          let child: Set<string> | undefined;
+          if (k && earlier.size > 0) {
+            dependence ??= new Dependence(space,s,work);
+            for (const [key,b] of earlier) {
+              if (dependence.independent(a,b)) (child ??= new Set()).add(key);
+            }
           }
-          if (token && sleep?.has(token)) { stats.reordered++; continue; }
           work.tick();
           const next = space.env.step(s,a);
-          if (visit(next,left,depth+1,token ? earlier : undefined) === own) {
+          if (visit(next,left,depth+1,child) === own) {
             return save({forced:own,choice:{type:"action",index}});
           }
           // Only a completed sibling with the non-cutoff value can justify
           // suppressing its reverse order, including when its cache entry expires.
-          if (token) earlier.add(token);
+          if (k) earlier.set(k,a);
         }
       } else {
         for (const choice of allocations(space,s,own,work,stats)) {
@@ -113,10 +119,10 @@ export class TacticalSolver {
 }
 
 function* allocations(space: PositionSpace, s: GameState, own: boolean, work: Work,
-  stats: { allocations: number; covered: bigint }): Generator<Choice> {
+  stats: { allocations: number; covered: bigint; groups: number; matches: number }): Generator<Choice> {
   const p = s.turn.currentPlayerId, budget = s.players[p]!.reinforcementPoints;
   const ids = space.slots(s);
-  const family = new Allocations(ids.length,budget,work);
+  let family = new Allocations(ids.length,budget,work);
   const forts = Object.values(s.units).filter(u => u.ownerId === p && space.forts.includes(u.cellId));
   const attackers = Object.values(s.units).filter(u => u.ownerId !== p);
   const edges = forts.map(f => attackers.flatMap((a,i) =>
@@ -152,20 +158,15 @@ function* allocations(space: PositionSpace, s: GameState, own: boolean, work: Wo
       // A distinct one-shot attacker for each fort. Reserve a garrison even for
       // roamers, since capturing another fort may power them. Successful hits
       // never remove a powered source. This is sufficient, not necessary.
-      const direct = edges.map((row,j) => row.filter(i => attackers[i]!.strength > forts[j]!.strength));
-      for (const match of assignments(direct,work)) {
-        const bound = ids.map(() => budget);
-        for (const [j,i] of match.entries()) {
-          const t = forts[j]!;
-          bound[ids.indexOf(t.id)] = attackers[i]!.strength - 1 - t.strength;
-        }
-        family.exclude(bound);
-        if (!family.count()) {
-          stats.covered += total;
-          return;
-        }
-      }
-      stats.covered += total-family.count();
+      const local = Allocations.defend(ids.length,budget,work,forts.map((t,i) => ({
+        slot:ids.indexOf(t.id), guard:t.strength, sources:edges[i]!
+      })),attackers.map(a => a.strength-1));
+      family = local.family;
+      stats.groups += local.groups;
+      stats.matches += local.matches;
+      const remaining = family.count();
+      stats.covered += total-remaining;
+      if (!remaining) return;
     }
   }
   const preferred = new Set<number>();

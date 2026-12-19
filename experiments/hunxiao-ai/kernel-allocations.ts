@@ -41,6 +41,75 @@ export class Allocations {
     this.root = cut(this.root,0);
   }
 
+  // Union of two survivors' diagrams under the SAME global budget. Missing
+  // intervals are empty, whereas null is a completely free suffix.
+  private include(other: Allocations) {
+    const memo = new Map<Node,Map<Node,Node>>();
+    const merge = (a: Node,b: Node): Node => {
+      this.work.tick();
+      if (!a || !b) return null;
+      if (a === empty || a === b) return b;
+      if (b === empty) return a;
+      const row = memo.get(a) ?? new Map<Node,Node>();
+      if (row.has(b)) return row.get(b)!;
+      memo.set(a,row);
+      const out: Arc[] = [];
+      let i = 0, j = 0, x = 0;
+      while (x <= this.budget) {
+        this.work.tick();
+        const l = a[i], r = b[j];
+        if (!l && !r) break;
+        const end = (arc?: Arc) => !arc ? this.budget : x < arc.lo ? arc.lo-1 : arc.hi;
+        const hi = Math.min(end(l),end(r));
+        const child = merge(l && l.lo <= x ? l.child : empty,r && r.lo <= x ? r.child : empty);
+        const prev = out.at(-1);
+        if (child !== empty) {
+          if (prev && prev.hi+1 === x && prev.child === child) prev.hi = hi;
+          else out.push({lo:x,hi,child});
+        }
+        if (l?.hi === hi) i++;
+        if (r?.hi === hi) j++;
+        x = hi+1;
+      }
+      row.set(b,out);
+      return out;
+    };
+    this.root = merge(this.root,other.root);
+  }
+
+  // Each target needs a distinct attacker. Losing all targets requires
+  // losing EVERY independent component, so survival is a union, not a product.
+  static defend(size: number,budget: number,work: Work,targets: readonly Target[],force: readonly number[]) {
+    const edges = targets.map(t => t.sources.filter(i => force[i]! >= t.guard));
+    const groups = components(edges);
+    const safe = new Allocations(size,budget,work);
+    safe.root = empty;
+    let matches = 0;
+    for (const group of groups) {
+      const part = new Allocations(size,budget,work);
+      const rows = group.map(t => edges[t]!);
+      if (group.length === 1 && rows[0]!.length) {
+        // All smaller boxes are contained in the strongest attacker's box.
+        rows[0] = [rows[0]!.reduce((a,b) => force[a]! >= force[b]! ? a : b)];
+      }
+      let found = false;
+      for (const match of assignments(rows,work)) {
+        matches++;
+        found = true;
+        const bound = Array<number>(size).fill(budget);
+        for (const [i,u] of match.entries()) {
+          const t = targets[group[i]!]!;
+          bound[t.slot] = force[u]! - t.guard;
+        }
+        part.exclude(bound);
+        if (part.root === empty) break;
+      }
+      if (!found) return {family:part,groups:groups.length,matches};
+      safe.include(part);
+    }
+    return {family:safe,groups:groups.length,matches};
+  }
+
   contains(points: readonly number[]) {
     if (points.length !== this.size) return false;
     let node: Node = this.root, left = this.budget;
@@ -94,6 +163,29 @@ export class Allocations {
     }
     return visit(this.root,0,this.budget);
   }
+}
+
+interface Target { slot: number; guard: number; sources: readonly number[] }
+
+// Connected components of the bipartite incidence graph, projected onto forts.
+function components(edges: readonly (readonly number[])[]) {
+  const owners = new Map<number,number[]>();
+  for (const [i,row] of edges.entries()) for (const u of row) {
+    const list = owners.get(u) ?? [];
+    list.push(i);
+    owners.set(u,list);
+  }
+  const unseen = new Set(edges.keys()), groups: number[][] = [];
+  for (const start of unseen) {
+    const group = new Set([start]);
+    unseen.delete(start);
+    for (const t of group) for (const u of edges[t]!) {
+      for (const j of owners.get(u) ?? []) if (unseen.delete(j)) group.add(j);
+      owners.delete(u);
+    }
+    groups.push([...group]);
+  }
+  return groups;
 }
 
 // Enumerate injective attacker-to-fort assignments, never permutations of the

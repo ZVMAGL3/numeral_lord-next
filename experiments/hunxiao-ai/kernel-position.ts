@@ -35,6 +35,7 @@ export class Work {
 export class PositionSpace {
   readonly initial: GameState;
   readonly cells: CellId[];
+  readonly bits: Map<CellId,bigint>;
   readonly neighbours = new Map<CellId, CellId[]>();
   readonly forts: CellId[];
   readonly players;
@@ -45,6 +46,7 @@ export class PositionSpace {
     }
     this.players = Object.values(this.initial.players).sort((a,b) => a.seat - b.seat);
     this.cells = Object.values(this.initial.cells).map(c => c.id).sort();
+    this.bits = new Map(this.cells.map((k,i) => [k,1n << BigInt(i)]));
     this.forts = this.cells.filter(k => this.initial.cells[k]!.terrainId === "core/stronghold");
     for (const k of this.cells) {
       this.neighbours.set(k, getHexNeighbours(this.initial.cells[k]!.coordinate, this.initial.board).map(toCellId));

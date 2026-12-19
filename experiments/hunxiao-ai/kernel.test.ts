@@ -5,6 +5,7 @@ import { createEnvironment } from "./environment.js";
 import { PositionSpace, Work } from "./kernel-position.js";
 import { Allocations, assignments } from "./kernel-allocations.js";
 import { TacticalSolver } from "./kernel-tactics.js";
+import { Dependence } from "./kernel-dependence.js";
 
 const space = new PositionSpace();
 const env = space.env;
@@ -133,4 +134,78 @@ test("independent powered moves are skipped before replay even without a transpo
     return x.turn.phase === "action" && env.legal(x).some(a => native(env.step(x,a)));
   }
   assert.equal(native(s),false);
+});
+
+function random(seed: number) {
+  return (n: number) => {
+    seed = (Math.imul(seed,1664525)+1013904223) >>> 0;
+    return Math.floor(n*seed/4294967296);
+  };
+}
+
+test("local fort diagrams equal global injective matching on interleaved slots and shared budgets", () => {
+  const roll = random(923);
+  for (let trial=0;trial<100;trial++) {
+    const b = 1+roll(4), w = work();
+    const force = Array.from({length:6},() => 1+roll(5));
+    const targets = [3,1,0,4].map((slot,i) => ({
+      slot,guard:1+roll(2),sources:force.flatMap((_,j) => (j%2 === i%2 || trial%3===0) && roll(4) ? [j] : [])
+    }));
+    const {family} = Allocations.defend(5,b,w,targets,force);
+    const expected = [...new Allocations(5,b,w).vectors()].filter(v => {
+      function wins(i:number,used:number):boolean {
+        const t = targets[i];
+        if (!t) return true;
+        return t.sources.some(j => !(used & (1<<j)) && force[j]! >= t.guard+v[t.slot]! && wins(i+1,used|(1<<j)));
+      }
+      return !wins(0,0);
+    });
+    assert.equal(family.count(),BigInt(expected.length));
+    assert.deepEqual([...family.vectors()],expected);
+  }
+});
+
+test("ten independent targets collapse 3^10 joint matchings to ten local bounds", () => {
+  const targets = Array.from({length:10},(_,slot) => ({slot,guard:1,sources:[3*slot,3*slot+1,3*slot+2]}));
+  const {family,matches,groups} = Allocations.defend(10,3,work(),targets,targets.flatMap(() => [1,2,3]));
+  assert.equal(groups,10);
+  assert.equal(matches,10);
+  assert.equal(family.count(),10n);
+});
+
+test("certified move and attack diamonds commute under native rules on mixed terrain", () => {
+  const roll = random(31415);
+  let pairs = 0, battles = 0, ocean = 0;
+  for (let trial=0;trial<20;trial++) {
+    const rows: [string,number,number][] = [["1,1",1,2],["7,7",2,2]];
+    for (const k of space.cells) {
+      const t = root.cells[k]!.terrainId;
+      if ((t==="core/plain" || t==="core/ocean") && roll(5)===0) rows.push([k,1+roll(2),1+roll(3)]);
+    }
+    const start = board(rows);
+    const s: GameState = {...start,turn:{...start.turn,phase:"action"}};
+    const relation = new Dependence(space,s,work());
+    const actions = env.legal(s);
+    for (const [i,a] of actions.entries()) for (const b of actions.slice(i+1)) {
+      if (!relation.independent(a,b)) continue;
+      assert.ok(relation.independent(b,a));
+      const ab = env.step(env.step(s,a),b), ba = env.step(env.step(s,b),a);
+      assert.equal(space.key(ab),space.key(ba));
+      pairs++;
+      if (a.type==="attack-unit" || b.type==="attack-unit") battles++;
+      if ([a,b].some(x => x.type==="move-unit" && s.cells[x.destinationId]!.terrainId==="core/ocean")) ocean++;
+    }
+  }
+  assert.ok(pairs>100 && battles>0 && ocean>0);
+});
+
+test("a remote power cut invalidates a second attack despite disjoint endpoints", () => {
+  const start = board([["1,1",1,1],["7,7",2,1],["2,1",2,2],["7,1",2,2],
+    ...Array.from({length:6},(_,i):[string,number,number] => [String(i+1)+",0",1,1])]);
+  const s: GameState = {...start,turn:{...start.turn,phase:"action",currentPlayerId:space.players[1]!.id}};
+  const attack = (k:string) => env.legal(s).find(a => a.type==="attack-unit" && a.targetId===k)!;
+  const cut = attack("2,0"), far = attack("6,0");
+  assert.ok(cut && far);
+  assert.equal(new Dependence(space,s,work()).independent(cut,far),false);
+  assert.equal(env.step(s,cut).cells["6,0" as CellId]!.unitId,undefined);
 });

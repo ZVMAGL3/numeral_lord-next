@@ -54,6 +54,24 @@ for (let i=0;i<n;i++) {
   state = space.env.step(state,node.intent);
 }
 const solver = new TacticalSolver(space);
+if (flag === "--compare") {
+  const times: number[][] = [[],[]];
+  let reference: string | undefined;
+  for (let pass=0;pass<6;pass++) for (const mode of pass%2 ? [1,0] : [0,1]) {
+    solver.clear();
+    const start = performance.now();
+    const r = solver.solve(state,{handoffs:2,operations:200000,timeMs:10000,commute:Boolean(mode)});
+    const elapsed = performance.now()-start;
+    if (r.status==="unknown" || r.status==="unsupported") throw new Error("Incomplete comparison");
+    const signature = JSON.stringify([r.status,r.commands]);
+    reference ??= signature;
+    if (signature !== reference) throw new Error("Search disagreement");
+    if (pass) times[mode]!.push(elapsed);
+  }
+  const [off,on] = times.map(x => x.sort((a,b) => a-b)[2]);
+  console.log({medianMs:{off,on}});
+  solver.clear();
+}
 const start = performance.now();
 const {commands,...result} = solver.solve(state,{handoffs:2,operations:100000,timeMs:10000});
 const ms = performance.now()-start;

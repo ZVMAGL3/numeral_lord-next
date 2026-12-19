@@ -10,6 +10,8 @@ const args = process.argv.slice(2);
 const config = fileURLToPath(new URL("./tsconfig.json", import.meta.url));
 const targetArgs = args[0] === "--test"
   ? ["--test", ...readdirSync(here).filter((name) => name.endsWith(".test.ts")).map((name) => here + name)]
+  : args[0] === "--kernel"
+    ? [fileURLToPath(new URL("./kernel-replay.ts", import.meta.url)), ...args.slice(1)]
   : args[0] === "--benchmark"
     ? [fileURLToPath(new URL("./competitive-benchmark.ts", import.meta.url)), ...args.slice(1)]
   : args[0] === "--league"

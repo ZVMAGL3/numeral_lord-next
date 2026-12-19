@@ -252,5 +252,5 @@ export function createRoamerSimulation(state: GameState, standardRules: Rules) {
     return auto({ ...x, t: sim.renew(next), funds, side: -side, phase: "action",
       round: x.round + Number(seats[-side]! <= seats[side]!) });
   }
-  return { root, legal, key, step, cells, sign, income };
+  return { root, legal, key, step, cells, sign, income, adj: sim.adj, base: sim.base };
 }

@@ -11,5 +11,6 @@ export * from "./mod-rules.js";
 export * from "./notation.js";
 export * from "./player-colors.js";
 export * from "./simulation.js";
+export * from "./roamer.js";
 export * from "./spatial-pattern.js";
 export * from "./state.js";

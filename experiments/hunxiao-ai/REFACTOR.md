@@ -1,8 +1,13 @@
 # 数字领主重构决策记录
 
-**可以开始渐进重构。** 先分离 AI 的规则模拟和策略评分，保留共享引擎作为正式裁决和差分参考。第二步再按结算顺序拆共享引擎。当前证据不支持把通用规则整体替换成昏晓专用模型。
+## 已落地的引擎边界
 
-## 现有调用关系与第一笔改动
+- game-core 的 engine.ts 继续裁决正式命令。transition.ts 管理草稿和事件，topology.ts 缓存静态邻接，combat.ts 共享兵力计算，power.ts 按同一快照处理断电，turn.ts 负责收入、换手和胜负。结算阶段仅在扣兵和淘汰时复制需要写入的表。
+- roamer.ts 的 createRoamerBoard 提供紧凑棋盘和单步运算。网页挑战的 planner 保留评分、排序与预算。createRoamerSimulation 提供跨回合的 legal 和 step，供离线验证和后续搜索使用。正式对局、棋谱及网络协议仍以 applyCommand 为准。
+- 调用方必须使用可信的默认地形和单位定义，传入独立的标准规则快照。完整模拟限双人异队、无友伤、默认游兵与据点胜负规则，兵力上限为 2147483647。网页挑战在地图尺寸、地形能力或规则不匹配以及模拟越界时回退通用搜索。
+- 下文保留重构前的决策和基线，验证命令见文末。
+
+## 重构前的调用关系与计划
 
 - 正式入口是 packages/game-core/src/engine.ts 的 applyCommand。网页 app-runtime.ts、棋谱 replay-tree.ts、服务端 index.ts 的验证入口、通用 AI 和离线环境直接或经 simulation.ts 使用它。不要改 GameCommand、GameState、CommandResult、地图码、Mod 定义、联机快照、棋谱序号或客户端续选协议。
 - 网页挑战 choose-move.ts 先用正式规则筛根动作，再进入 tree/choose.js 和 tree/search.js。tree/planner.js 同时包含连接、局部战斗、候选生成、威胁分析、评价与节点预算。它已经有紧凑表示。另写一套战斗公式会增加规则漂移。

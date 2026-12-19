@@ -1,7 +1,8 @@
-import { coreMatchConditionCatalog, coreUnitCatalog } from "@numeral-lord/core-content";
-import { applyIntent, getLegalIntents, type GameState, type TerrainCatalog } from "@numeral-lord/game-core";
+import { coreTerrainCatalog, coreTerrainMod, coreMatchConditionCatalog, coreUnitCatalog } from "@numeral-lord/core-content";
+import { createRoamerSimulation, OutsideModel, applyIntent, getLegalIntents, type GameState, type TerrainCatalog } from "@numeral-lord/game-core";
+import { chooseAiIntent as genericSearch } from "./search";
 import weightsUrl from "./web-policy.bin?url";
-import { encodePosition } from "./encode-position";
+import { BOARD_COLUMNS, BOARD_ROWS, encodePosition } from "./encode-position";
 import { createHexPolicy } from "./policy";
 import { aiIntentKey, chooseAiIntent } from "./tree/choose.js";
 
@@ -22,8 +23,7 @@ function loadPolicy() {
 }
 
 export async function chooseChallengeMove(state: GameState, terrains: TerrainCatalog) {
-  const policy = await loadPolicy();
-  const started = performance.now();
+  let started = performance.now();
   const legal = getLegalIntents(state, terrains, coreUnitCatalog);
   if (legal.length <= 1) return legal[0];
 
@@ -38,7 +38,29 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
   const intents = restrict ? safe : legal;
   const allowedRootKeys = restrict ? new Set(intents.map(aiIntentKey)) : undefined;
   const rootHints = new Map<string, number>();
+  const options = () => ({
+    maxNodes: MAX_NODES,
+    maxTimeMs: Math.max(1, MAX_TIME_MS - (performance.now() - started)),
+    ...(allowedRootKeys ? { allowedRootKeys } : {}),
+    rootHints
+  });
+  const fallback = () => genericSearch(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, options());
+  if (state.board.columns !== BOARD_COLUMNS || state.board.rows !== BOARD_ROWS) return fallback();
+  for (const id of new Set(Object.values(state.cells).map(cell => cell.terrainId))) {
+    if (JSON.stringify(terrains[id]?.capabilities) !== JSON.stringify(coreTerrainCatalog[id]?.capabilities)) {
+      return fallback();
+    }
+  }
+  try {
+    createRoamerSimulation(state, { patterns: coreTerrainMod.spatialPatterns ?? [], rules: coreTerrainMod.rules ?? [] });
+  } catch (error) {
+    if (!(error instanceof OutsideModel)) throw error;
+    return fallback();
+  }
   if (intents.length > 1) {
+    const loading = performance.now();
+    const policy = await loadPolicy();
+    started += performance.now() - loading;
     const logits = policy.score(encodePosition(state, intents));
     const ordered = intents.map((intent, index) => ({ intent, logit: logits[index]! }))
       .sort((left, right) => right.logit - left.logit);
@@ -46,10 +68,10 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
       rootHints.set(aiIntentKey(intent), POLICY_HINTS[index]!);
     }
   }
-  return chooseAiIntent(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, {
-    maxNodes: MAX_NODES,
-    maxTimeMs: Math.max(1, MAX_TIME_MS - (performance.now() - started)),
-    ...(allowedRootKeys ? { allowedRootKeys } : {}),
-    rootHints
-  });
+  try {
+    return chooseAiIntent(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, options());
+  } catch (error) {
+    if (!(error instanceof OutsideModel)) throw error;
+    return fallback();
+  }
 }

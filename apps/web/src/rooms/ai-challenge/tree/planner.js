@@ -1,124 +1,46 @@
 // Hunxiao planner for the standard two-seat, one-step roamer rules.
 // Signed stacks are relative to the root actor. Only the shared game engine
 // advances the actual match. A hypothetical turn has fresh per-cell counters.
-import { getHexNeighbours, toCellId } from "@numeral-lord/game-core";
+import { createRoamerBoard } from "@numeral-lord/game-core";
+import { coreTerrainMod } from "@numeral-lord/core-content";
 import { aiIntentKey } from "../search.js";
 export { aiIntentKey };
 export function planner(state, options = {}) {
-  const me = state.turn.currentPlayerId, allies = state.players[me].teamId;
-  const cells = Object.values(state.cells), n = cells.length;
-  const idx = new Map(cells.map((c, i) => [c.id, i]));
-  const base = cells.map(c => c.terrainId === "core/stronghold"), sea = cells.map(c => c.terrainId === "core/ocean");
-  const land = cells.map((c, i) => c.terrainId === "core/plain" || base[i]);
-  const playable = cells.map((c, i) => land[i] || sea[i]);
-  const adj = cells.map(c => getHexNeighbours(c.coordinate, state.board).map(p => idx.get(toCellId(p))).filter(j => playable[j]));
-  const hubs = base.flatMap((a, i) => a ? [i] : []);
+  const board = createRoamerBoard(state, { patterns: coreTerrainMod.spatialPatterns, rules: coreTerrainMod.rules });
+  const { root, renew, n, idx, base, sea, land, adj, hubs } = board;
   const q = new Int32Array(n);
   const fresh = () => new Int32Array(n);
-  function connect(t) {
-    let count = 0;
-    const { a, p } = t;
-    p.fill(0);
-    for (const i of hubs)
-      if (a[i]) {
-        p[i] = 1;
-        q[count++] = i;
-      }
-    for (let h = 0; h < count; h++) {
-      const i = q[h];
-      for (const j of adj[i]) {
-        if (p[j] || !land[j] || a[j] * a[i] <= 0)
-          continue;
-        p[j] = 1;
-        q[count++] = j;
-      }
-    }
-    return t;
-  }
-  function load(s) {
-    const t = { a: fresh(), p: fresh(), spent: fresh(), counter: fresh() };
-    for (const u of Object.values(s.units)) {
-      const i = idx.get(u.cellId);
-      t.a[i] = (s.players[u.ownerId].teamId === allies ? 1 : -1) * u.strength;
-      t.spent[i] = Number(s.turn.exhaustedUnitIds.includes(u.id));
-      t.counter[i] = s.turn.counterattacksUsed[u.cellId] || 0;
-    }
-    for (const [key, v] of Object.entries(s.turn.counterattacksUsed))
-      t.counter[idx.get(key)] = v;
-    return connect(t);
-  }
-  const root = load(state);
   const budget = options.maxNodes ?? 2400, deadline = performance.now() + (options.maxTimeMs ?? Infinity);
   let nodes = 0;
   function valid(limit) { return nodes < limit && performance.now() < deadline; }
-  const charge = (t, i, add = 1) => { nodes += Math.abs(add); const a = t.a.slice(); a[i] += add; return { ...t, a }; };
-  const renew = t => ({ ...t, spent: fresh(), counter: fresh() });
+  function charge(t, i, add = 1) {
+    nodes += Math.abs(add);
+    return board.charge(t, i, add);
+  }
   function apply(t, i, j) {
     nodes++;
-    const a = t.a.slice(), before = t.a[i], side = Math.sign(before), strength = Math.abs(before);
-    const hold = Math.abs(a[j]), hit = strength - t.p[i];
-    const out = { a, p: fresh(), spent: t.spent.slice(), counter: t.counter.slice() };
-    if (hold) {
-      const live = !t.spent[j] && t.counter[j] < (base[j] ? 6 : 1);
-      if (live)
-        out.counter[j]++;
-      if (hit >= hold) {
-        a[i] = side * t.p[i];
-        a[j] = side * (hit - (live ? hold : 0));
-      }
-      else {
-        a[j] += side * hit;
-        if (live)
-          a[i] = 0;
-        else
-          out.spent[i] = 1;
-      }
-    }
-    else {
-      a[i] = side * t.p[i];
-      a[j] = side * Math.max(1, strength - 1);
-    }
-    connect(out);
-    if (hold) {
-      for (let k = 0; k < n; k++)
-        if (t.p[k] && !out.p[k] && a[k] * t.a[k] > 0)
-          a[k] -= Math.sign(a[k]);
-    }
-    if (a[j] * side > 0) {
-      out.spent[j] = Number(strength <= 1 || (sea[i] && !sea[j]) || (hold > 0 && !out.p[j]) ||
-        adj[j].some(k => base[k] && a[k] * side < 0));
-    }
-    if (!a[i])
-      out.spent[i] = 0;
-    return out;
+    return board.apply(t, i, j);
   }
   const code = m => m.unitId ? idx.get(state.units[m.unitId].cellId) * n + (m.type === "reinforce-unit" ? idx.get(state.units[m.unitId].cellId) : idx.get(m.destinationId ?? m.targetId)) : -1;
   function actions(t, side) {
-    const { a, p, spent } = t;
-    const result = [];
-    for (let i = 0; i < n; i++) {
-      const str = a[i] * side;
-      if (str <= p[i] || spent[i])
-        continue;
-      for (const j of adj[i]) {
-        const foe = -side * a[j];
-        if (foe < 0)
-          continue;
-        const force = str - p[i];
-        let priority = 0;
-        if (foe)
-          priority = (base[j] ? 13 : 0) + (force >= foe ? 10 + p[j] : t.counter[j] ? 6 : 2);
-        else {
-          priority = base[j] ? 18 : land[j] ? p[i] ? 5 : 3 : 0;
-          for (const k of adj[j]) {
-            if (a[k] * side < 0)
-              priority += base[k] ? 2 : 1;
-            else if (!p[i] && p[k] && a[k] * side > 0 && land[j])
-              priority += 2;
-          }
+    const { a, p } = t;
+    const result = board.actions(t, side);
+    for (const move of result) {
+      const { i, j } = move;
+      const foe = -side * a[j], force = side * a[i] - p[i];
+      let priority = 0;
+      if (foe)
+        priority = (base[j] ? 13 : 0) + (force >= foe ? 10 + p[j] : t.counter[j] ? 6 : 2);
+      else {
+        priority = base[j] ? 18 : land[j] ? p[i] ? 5 : 3 : 0;
+        for (const k of adj[j]) {
+          if (a[k] * side < 0)
+            priority += base[k] ? 2 : 1;
+          else if (!p[i] && p[k] && a[k] * side > 0 && land[j])
+            priority += 2;
         }
-        result.push({ i, j, code: i * n + j, priority });
       }
+      move.priority = priority;
     }
     return result.sort((a, b) => b.priority - a.priority);
   }
@@ -261,5 +183,5 @@ export function planner(state, options = {}) {
     }
     return score;
   }
-  return { root, load, valid, charge, renew, apply, code, actions, evaluate, routes, threats, exposure, pressure, risk, n, adj, land, base, sea, idx, budget, get nodes() { return nodes; } };
+  return { root, valid, charge, renew, apply, code, actions, evaluate, routes, threats, exposure, pressure, risk, n, adj, land, base, sea, idx, budget, get nodes() { return nodes; } };
 }

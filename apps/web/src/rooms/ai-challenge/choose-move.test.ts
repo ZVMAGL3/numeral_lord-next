@@ -26,3 +26,10 @@ it("plays both seats and both phases with the bundled Hunxiao policy", async () 
     vi.unstubAllGlobals();
   }
 });
+
+it("uses the generic engine outside the standard rules", async () => {
+  const root = createMatchFromMapCode(aiChallengeMap.code);
+  const state = { ...root, settings: { ...root.settings, friendlyFire: true } };
+  const intent = await chooseChallengeMove(state, coreTerrainCatalog);
+  expect(getLegalIntents(state, coreTerrainCatalog, coreUnitCatalog)).toContainEqual(intent);
+});

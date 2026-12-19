@@ -1,7 +1,6 @@
 import type { GameCommand } from "./commands.js";
 import {
   getTerrainCapability,
-  getMatchTerrainCapability,
   getUnitCapability,
   hasTerrainCapability,
   hasUnitCapability,
@@ -11,106 +10,31 @@ import {
   type UnitCatalog,
   type UnitSpec
 } from "./content.js";
-import { getHexDistance, getHexDistances, getHexNeighbours, toCellId, type HexBounds } from "./hex.js";
-import { matchesSpatialPredicate, selectSpatialExpressionCellsFrom, selectSpatialPatternUnits, type SpatialExpression, type SpatialPatternDefinition, type SpatialPredicate } from "./spatial-pattern.js";
+import { getHexDistance, getHexDistances } from "./hex.js";
+import { selectSpatialExpressionCellsFrom, type SpatialExpression } from "./spatial-pattern.js";
 import { applyModRules } from "./mod-rules.js";
 import type {
   CellId,
   GameState,
   PlayerId,
-  PlayerState,
   TeamId,
   UnitId,
-  UnitState,
-  MapCell,
-  MatchResult
+  UnitState
 } from "./state.js";
 
-export interface GameEvent {
-  readonly type:
-    | "unit-moved"
-    | "unit-attacked"
-    | "unit-counterattacked"
-    | "unit-depowered"
-    | "unit-destroyed"
-    | "player-eliminated"
-    | "unit-exhausted"
-    | "unit-reinforced"
-    | "points-granted"
-    | "action-phase-ended"
-    | "reinforcement-phase-started"
-    | "reinforcement-phase-ended"
-    | "turn-started"
-    | "match-finished";
-  readonly message: string;
-}
-
-export interface CommandFailure {
-  readonly code:
-    | "match-finished"
-    | "stale-command"
-    | "not-current-player"
-    | "wrong-phase"
-    | "invalid-unit-definition"
-    | "unit-cannot-move"
-    | "unit-cannot-attack"
-    | "occupied-destination"
-    | "target-required"
-    | "target-out-of-range"
-    | "unknown-unit"
-    | "not-unit-owner"
-    | "unit-exhausted"
-    | "invalid-destination"
-    | "non-adjacent-destination"
-    | "blocked-terrain"
-    | "friendly-target"
-    | "insufficient-strength"
-    | "insufficient-points"
-    | "unit-not-powered"
-    | "invalid-command"
-    | "mod-rule-error"
-    | "unknown-command";
-  readonly message: string;
-}
-
-/**
- * The rule action can nominate the unit that should remain selected. This is
- * deliberately separate from a destination: later actions such as artillery
- * may attack a target while keeping the acting unit at its original cell.
- */
-export interface ActionOutcome {
-  readonly continuation?: {
-    readonly unitId: UnitId;
-    readonly cellId: CellId;
-  };
-}
-
-export type CommandResult =
-  | { readonly accepted: true; readonly state: GameState; readonly events: readonly GameEvent[]; readonly outcome?: ActionOutcome }
-  | { readonly accepted: false; readonly state: GameState; readonly error: CommandFailure };
-
-/** Headless match bootstrap: calculate the first seat's points before any action. */
-export interface MatchStartResult {
-  readonly state: GameState;
-  readonly events: readonly GameEvent[];
-}
-
-interface Draft {
-  readonly state: GameState;
-  readonly units: Record<UnitId, UnitState>;
-  readonly cells: GameState["cells"] extends Readonly<Record<CellId, infer Cell>>
-    ? Record<CellId, Cell>
-    : never;
-  readonly players: Record<PlayerId, PlayerState>;
-  turn: GameState["turn"];
-  result?: MatchResult | undefined;
-}
+import { neighbourDistances } from "./topology.js";
+import { attackExchange, movingStrength } from "./combat.js";
+import { applyPowerLossAfterTransition, getPoweredUnitIds } from "./power.js";
+import { grantReinforcementIncome, enterReinforcementPhase, advanceTurnIfNoReinforcementPoints,
+  startNextActionPhase, resolveMatchConditions } from "./turn.js";
+import { asDraftState, createDraft, settlementDraft, succeed, fail, requireTerrain, withCellUnit,
+  type Draft, type GameEvent, type CommandResult, type MatchStartResult } from "./transition.js";
+export type { GameEvent, CommandFailure, CommandResult, MatchStartResult, ActionOutcome } from "./transition.js";
+export { getPoweredUnitIds, POWER_NETWORK_PATTERN } from "./power.js";
+export { calculateReinforcementIncome } from "./turn.js";
 
 const CAPABILITY = {
   occupiable: "core/occupiable",
-  conductor: "core/power-conductor",
-  source: "core/power-source",
-  income: "core/income-source",
   entryExhaustion: "core/exhaust-on-entry",
   departureExhaustion: "core/exhaust-on-departure",
   attackCaptureExhaustion: "core/exhaust-unpowered-after-capture",
@@ -143,11 +67,6 @@ const UNIT_CAPABILITY = {
   attackExhaustion: "core/exhaust-after-attack"
 } as const;
 
-// GameState snapshots are immutable by contract. Cache one derived power set
-// per (state snapshot, terrain catalog), so getLegalActionDestinationIds can
-// ask the same question for several units without repeating the BFS. WeakMaps
-// release old snapshots after a command replaces them.
-const poweredCache = new WeakMap<GameState, WeakMap<TerrainCatalog, ReadonlySet<UnitId>>>();
 const legalDestinationCache = new WeakMap<
   GameState,
   WeakMap<TerrainCatalog, WeakMap<UnitCatalog, Map<UnitId, readonly CellId[]>>>
@@ -163,60 +82,6 @@ const potentialActionableCache = new WeakMap<
 const reinforceableCache = new WeakMap<GameState, WeakMap<TerrainCatalog, ReadonlySet<UnitId>>>();
 const exhaustedUnitSetCache = new WeakMap<GameState, ReadonlySet<UnitId>>();
 const noUnitIds: ReadonlySet<UnitId> = new Set();
-
-/** The built-in power network is itself a serializable spatial pattern. */
-export const POWER_NETWORK_PATTERN: SpatialPatternDefinition = {
-  id: "core/powered-network",
-  result: { entity: "unit", distinctBy: "id" },
-  role: "core/powered-units",
-  starts: {
-    op: "all",
-    items: [
-      { op: "terrain-has", capabilityId: CAPABILITY.conductor },
-      { op: "terrain-has", capabilityId: CAPABILITY.source },
-      { op: "unit-owner-is", owner: "actor" }
-    ]
-  },
-  expression: {
-    op: "repeat",
-    min: 0,
-    max: 4096,
-    item: {
-      op: "step",
-      relation: "hex-neighbor",
-      where: {
-        op: "all",
-        items: [
-          { op: "terrain-has", capabilityId: CAPABILITY.conductor },
-          { op: "unit-owner-is", owner: "actor" }
-        ]
-      }
-    }
-  }
-};
-
-/** Built-in fallback keeps existing maps playable without a content package. */
-const DEFAULT_MATCH_CONDITIONS: MatchConditionCatalog = {
-  "core/last-team-standing": {
-    id: "core/last-team-standing",
-    displayName: "场上仅剩一队",
-    evaluate(state) {
-      const surviving = new Set<TeamId>();
-      for (const unit of Object.values(state.units)) {
-        const player = state.players[unit.ownerId];
-        if (player) surviving.add(player.teamId);
-      }
-      if (surviving.size > 1) return undefined;
-      const winners = [...surviving];
-      return {
-        finish: {
-          winningTeamIds: winners,
-          message: `队伍 ${winners[0] ?? "无"} 获胜。`
-        }
-      };
-    }
-  }
-};
 
 export function applyCommand(
   state: GameState,
@@ -351,41 +216,6 @@ export function finishMatch(
 }
 
 /**
- * Derived, never persisted: evaluate a regular-path query on the board graph.
- * One owner-scoped pattern starts at their occupied power sources and repeats
- * neighbor steps through friendly occupied conductive cells. The interpreter
- * de-duplicates visited cells, so cyclic unit networks terminate. This keeps
- * the legacy connected-component behavior while making the path definition
- * serializable and reusable by data-only Mods.
- */
-export function getPoweredUnitIds(
-  state: GameState,
-  terrains: TerrainCatalog
-): ReadonlySet<UnitId> {
-  const cachedByTerrain = poweredCache.get(state);
-  const cached = cachedByTerrain?.get(terrains);
-  if (cached) return cached;
-
-  // The returned set is the complete derived answer, never persisted in GameState.
-  const powered = new Set<UnitId>();
-
-  // A separate interpretation per player scopes the `actor` predicate to that
-  // owner. The pattern is the same serializable grammar that future Mods use.
-  const customPatterns = state.settings.modRuleSet?.patterns.filter((pattern) => pattern.role === "core/powered-units") ?? [];
-  const patterns = customPatterns.length > 0 ? customPatterns : [POWER_NETWORK_PATTERN];
-  for (const player of Object.values(state.players)) {
-    for (const pattern of patterns) {
-      for (const unitId of selectSpatialPatternUnits(state, terrains, pattern, player.id)) powered.add(unitId);
-    }
-  }
-
-  const cacheForState = cachedByTerrain ?? new WeakMap<TerrainCatalog, ReadonlySet<UnitId>>();
-  cacheForState.set(terrains, powered);
-  if (!cachedByTerrain) poweredCache.set(state, cacheForState);
-  return powered;
-}
-
-/**
  * Returns only the cells a unit may act on right now. It uses the same
  * predicates as `moveUnit`, so a local client never paints a target that the
  * authoritative validator will reject.
@@ -464,7 +294,8 @@ function getLegalActionDestinationsForOwner(
     && (!attackMovesIntoTarget || (canLeaveSource && terrainMovement.enabled)));
   const maxDistance = Math.max(movementRange, mayAttack ? attackRange!.max : 0);
   const distances = maxDistance > 0
-    ? getHexDistances(sourceCell.coordinate, state.board, maxDistance)
+    ? maxDistance === 1 ? neighbourDistances(sourceCell.coordinate, state.board)
+      : getHexDistances(sourceCell.coordinate, state.board, maxDistance)
     : new Map<CellId, number>();
 
   if (movementRange > 0) {
@@ -722,7 +553,9 @@ function attackUnit(
   const attackCapability = getUnitCapability(attackerDefinition, UNIT_CAPABILITY.attack);
   const attackRange = getAttackRange(attackerDefinition);
   if (!attackCapability || !attackRange) return fail(state, "unit-cannot-attack", "该兵种没有攻击能力或攻击距离。");
-  const distance = getHexDistance(sourceCell.coordinate, targetCell.coordinate, state.board);
+  const distance = attackRange.max === 1
+    ? neighbourDistances(sourceCell.coordinate, state.board).get(targetCell.id)
+    : getHexDistance(sourceCell.coordinate, targetCell.coordinate, state.board);
   if (distance === undefined || distance < attackRange.min || distance > attackRange.max) {
     return fail(state, "target-out-of-range", "目标超出该兵种的攻击距离。");
   }
@@ -925,12 +758,9 @@ function resolveAttack(
   // the whole forward force enters. If it does not beat B, B loses the forward
   // force, and an available defense kills the attacker; without defense the
   // attacker stays at A and is exhausted for this action phase.
-  if (attackStrength + 1 > defender.strength) {
-    // Without an available defense, a successful capture does not trade away
-    // attacking points. A live defense absorbs the defender's strength first.
-    const survivorStrength = hasDefense
-      ? attackStrength - defender.strength
-      : attackStrength;
+  const exchange = attackExchange(attackStrength, defender.strength, hasDefense);
+  if (exchange.captured) {
+    const survivorStrength = exchange.arrival;
     delete draft.units[defender.id];
     if (!movesIntoTarget) {
       draft.cells[destinationId] = withCellUnit(destinationCell, undefined);
@@ -968,7 +798,7 @@ function resolveAttack(
 
   draft.units[defender.id] = {
     ...defender,
-    strength: defender.strength - attackStrength
+    strength: exchange.remaining
   };
   events.push({ type: "unit-attacked", message: "进攻未能击破防守，防守方损失兵力。" });
   // A failed melee attack does not move the attacker. Keeping its id alive
@@ -1224,61 +1054,6 @@ function leaveDepartureGarrison(
   }
 }
 
-/** Predict the points awarded to a player at the start of their next turn. */
-export function calculateReinforcementIncome(
-  state: GameState,
-  playerId: PlayerId,
-  terrains: TerrainCatalog
-): number {
-  const powered = getPoweredUnitIds(state, terrains);
-  let income = 0;
-  for (const cell of Object.values(state.cells)) {
-    if (!cell.unitId) continue;
-    const unit = state.units[cell.unitId];
-    if (!unit) continue;
-    if (unit.ownerId !== playerId) continue;
-    const terrain = requireTerrain(terrains, cell.terrainId);
-    const source = getMatchTerrainCapability(state, terrain, CAPABILITY.income);
-    if (!source?.config) continue;
-    const amount = source.config.amount;
-    const requires = source.config.requires;
-    const condition = source.config.condition;
-    const when = source.config.when;
-    // 旧版收益定义没有 when 字段时，沿用原来的“己方回合开始”时机。
-    if (typeof amount !== "number" || when !== undefined && when !== "owner-turn-start") continue;
-    if (requires !== undefined && requires !== "occupied" && requires !== "powered-occupant") continue;
-    if (requires === "powered-occupant" && !powered.has(unit.id)) continue;
-    if (condition !== undefined && (!isRecord(condition) || typeof condition.op !== "string"
-      || !matchesSpatialPredicate(state, terrains, cell.id, playerId, condition as unknown as SpatialPredicate, powered))) continue;
-    if (amount > 0) income += amount;
-  }
-  return income;
-}
-
-function grantReinforcementIncome(
-  draft: Draft,
-  player: PlayerState,
-  terrains: TerrainCatalog,
-  events: GameEvent[]
-): void {
-  const income = calculateReinforcementIncome(asDraftState(draft), player.id, terrains);
-  if (income > 0) {
-    draft.players[player.id] = {
-      ...(draft.players[player.id] ?? player),
-      reinforcementPoints: (draft.players[player.id] ?? player).reinforcementPoints + income
-    };
-    events.push({ type: "points-granted", message: `${player.displayName} 获得 ${income} 点收益。` });
-  }
-}
-
-/** Action resolution never changes the already-calculated points of this turn. */
-function enterReinforcementPhase(draft: Draft, events: GameEvent[]): void {
-  const current = draft.players[draft.turn.currentPlayerId];
-  if (!current) return;
-  draft.turn = { ...draft.turn, phase: "reinforcement", exhaustedUnitIds: [] };
-  events.push({ type: "reinforcement-phase-started", message: `现在进入 ${current.displayName} 的加点回合。` });
-}
-
 /** Mirrors the old reviseCombatUnit() behaviour after a successful action. */
 function enterReinforcementIfNoActions(
   draft: Draft,
@@ -1317,45 +1092,6 @@ function canContinueAction(
   return getLegalActionDestinationIds(asDraftState(draft), unitId, terrains, units).length > 0;
 }
 
-/** Mirrors the old bonusEvent() behaviour: spending the final point advances the seat. */
-function advanceTurnIfNoReinforcementPoints(
-  draft: Draft,
-  terrains: TerrainCatalog,
-  events: GameEvent[]
-): boolean {
-  const current = draft.players[draft.turn.currentPlayerId];
-  if (!current || current.reinforcementPoints > 0) return false;
-  events.push({ type: "reinforcement-phase-ended", message: `${current.displayName} 已用完点数，自动结束加点回合。` });
-  startNextActionPhase(draft, terrains, events);
-  return true;
-}
-
-/** Starts a seat's action phase and calculates that seat's points exactly once. */
-function startNextActionPhase(
-  draft: Draft,
-  terrains: TerrainCatalog,
-  events: GameEvent[]
-): void {
-  const current = draft.players[draft.turn.currentPlayerId];
-  const players = Object.values(draft.players).sort((left, right) => left.seat - right.seat);
-  const currentIndex = players.findIndex((player) => player.id === current?.id);
-  // Players whose armies have been eliminated no longer receive turns.
-  const alive = new Set(Object.values(draft.units).map((unit) => unit.ownerId));
-  const next = Array.from({ length: players.length }, (_, offset) =>
-    players[(currentIndex + 1 + offset) % players.length]
-  ).find((player) => player && alive.has(player.id));
-  if (!current || !next) return;
-  draft.turn = {
-    phase: "action",
-    currentPlayerId: next.id,
-    round: next.seat <= current.seat ? draft.turn.round + 1 : draft.turn.round,
-    exhaustedUnitIds: [],
-    counterattacksUsed: {}
-  };
-  grantReinforcementIncome(draft, next, terrains, events);
-  events.push({ type: "turn-started", message: `现在轮到 ${next.displayName} 的行动回合。` });
-}
-
 /**
  * Applies all state transitions shared by local UI, server validation and AI
  * simulation.  In particular, losing a source can cut a whole power network:
@@ -1383,7 +1119,7 @@ function finalizeCommand(
   } catch {
     return fail(previousState, "mod-rule-error", "地块 Mod 规则计算失败，操作未生效。请检查地图依赖的 Mod 版本。");
   }
-  const draft = createDraft(ruledState);
+  const draft = settlementDraft(ruledState);
   const events = [...result.events];
   const alreadyReportedExhaustion = new Set(result.state.turn.exhaustedUnitIds);
   for (const unitId of ruledState.turn.exhaustedUnitIds) {
@@ -1391,7 +1127,11 @@ function finalizeCommand(
       events.push({ type: "unit-exhausted", message: "单位触发地块规则，本回合失去行动力。" });
     }
   }
-  applyPowerLossAfterTransition(previousState, draft, terrains, events);
+  // Without follow-up effects only combat can remove a previous identity.
+  // A Mod may remove any unit, even during a phase or reinforcement command.
+  if (command.type === "attack-unit" || ruledState !== result.state) {
+    applyPowerLossAfterTransition(previousState, draft, terrains, events);
+  }
   resolveMatchConditions(draft, terrains, matchConditions, events);
 
   // Power loss or a condition may remove the only remaining actionable unit.
@@ -1413,243 +1153,6 @@ function finalizeCommand(
     events,
     ...(outcome ? { outcome } : {})
   };
-}
-
-interface PowerComponent {
-  readonly unitIds: ReadonlySet<UnitId>;
-  readonly hasSource: boolean;
-}
-
-/**
- * Returns the conductive unit component containing `startUnitId`.
- * Unlike getPoweredUnitIds this is intentionally local: it is used only after
- * a unit was removed, so it can answer "does this affected component still
- * contain a source?" without scanning unrelated players or map regions.
- */
-function getPowerComponent(
-  state: GameState,
-  startUnitId: UnitId,
-  terrains: TerrainCatalog
-): PowerComponent {
-  const start = state.units[startUnitId];
-  const startCell = start ? state.cells[start.cellId] : undefined;
-  if (!start || !startCell) return { unitIds: new Set(), hasSource: false };
-  const startTerrain = requireTerrain(terrains, startCell.terrainId);
-  if (!hasTerrainCapability(startTerrain, CAPABILITY.conductor)) {
-    return { unitIds: new Set(), hasSource: false };
-  }
-
-  const unitIds = new Set<UnitId>();
-  const queue: UnitId[] = [startUnitId];
-  let hasSource = false;
-  while (queue.length > 0) {
-    const currentId = queue.shift();
-    if (!currentId || unitIds.has(currentId)) continue;
-    const current = state.units[currentId];
-    const currentCell = current ? state.cells[current.cellId] : undefined;
-    if (!current || !currentCell) continue;
-    const currentTerrain = requireTerrain(terrains, currentCell.terrainId);
-    if (!hasTerrainCapability(currentTerrain, CAPABILITY.conductor)) continue;
-
-    unitIds.add(currentId);
-    if (hasTerrainCapability(currentTerrain, CAPABILITY.source)) hasSource = true;
-    for (const neighbour of getHexNeighbours(currentCell.coordinate, state.board)) {
-      const neighbourCell = state.cells[toCellId(neighbour)];
-      const neighbourUnit = neighbourCell?.unitId ? state.units[neighbourCell.unitId] : undefined;
-      if (neighbourUnit && neighbourUnit.ownerId === current.ownerId && !unitIds.has(neighbourUnit.id)) {
-        queue.push(neighbourUnit.id);
-      }
-    }
-  }
-  return { unitIds, hasSource };
-}
-
-/** Applies the legacy -1 / destroy-at-1 rule only to components split by a death. */
-function applyPowerLossAfterTransition(
-  previousState: GameState,
-  draft: Draft,
-  terrains: TerrainCatalog,
-  events: GameEvent[]
-): void {
-  const componentCache = new Map<UnitId, PowerComponent>();
-  const getCachedComponent = (unitId: UnitId): PowerComponent => {
-    const cached = componentCache.get(unitId);
-    if (cached) return cached;
-    const component = getPowerComponent(previousState, unitId, terrains);
-    for (const componentUnitId of component.unitIds) componentCache.set(componentUnitId, component);
-    componentCache.set(unitId, component);
-    return component;
-  };
-
-  // A move keeps a powered source anchor in the old cell. Therefore only unit
-  // ids that disappeared from the snapshot can split a power component.
-  const removedPoweredUnitIds: UnitId[] = [];
-  const poweredBeforeComponentIds = new Set<UnitId>();
-  for (const unit of Object.values(previousState.units)) {
-    if (draft.units[unit.id]) continue;
-    const component = getCachedComponent(unit.id);
-    if (!component.hasSource) continue;
-    removedPoweredUnitIds.push(unit.id);
-    for (const componentUnitId of component.unitIds) poweredBeforeComponentIds.add(componentUnitId);
-  }
-  if (removedPoweredUnitIds.length === 0) return;
-
-  const afterState = asDraftState(draft);
-  const inspectedAfter = new Set<UnitId>();
-  const unitsToDepower = new Set<UnitId>();
-  for (const removedId of removedPoweredUnitIds) {
-    const removed = previousState.units[removedId];
-    const removedCell = removed ? previousState.cells[removed.cellId] : undefined;
-    if (!removedCell) continue;
-
-    for (const neighbour of getHexNeighbours(removedCell.coordinate, previousState.board)) {
-      const neighbourCellId = toCellId(neighbour);
-      const neighbourCell = afterState.cells[neighbourCellId];
-      const neighbourId = neighbourCell?.unitId;
-      if (!neighbourId || !poweredBeforeComponentIds.has(neighbourId) || inspectedAfter.has(neighbourId)) continue;
-
-      const afterComponent = getPowerComponent(afterState, neighbourId, terrains);
-      for (const componentUnitId of afterComponent.unitIds) inspectedAfter.add(componentUnitId);
-      if (afterComponent.hasSource) continue;
-
-      // New units that entered during this command were never powered before,
-      // so only old members of the split component can lose a point here.
-      for (const componentUnitId of afterComponent.unitIds) {
-        if (poweredBeforeComponentIds.has(componentUnitId)) unitsToDepower.add(componentUnitId);
-      }
-    }
-  }
-
-  for (const unitId of unitsToDepower) {
-    const unit = draft.units[unitId];
-    if (!unit) continue;
-    if (unit.strength <= 1) {
-      removeUnit(draft, unitId);
-      events.push({ type: "unit-destroyed", message: "单位失去电力时仅剩 1 点，已阵亡。" });
-    } else {
-      draft.units[unitId] = { ...unit, strength: unit.strength - 1 };
-      events.push({ type: "unit-depowered", message: "单位失去电力，兵力减少 1 点。" });
-    }
-  }
-}
-
-/** Runs ordered map modules after every state transition. */
-function resolveMatchConditions(
-  draft: Draft,
-  terrains: TerrainCatalog,
-  matchConditions: MatchConditionCatalog,
-  events: GameEvent[]
-): void {
-  const catalog: MatchConditionCatalog = { ...DEFAULT_MATCH_CONDITIONS, ...matchConditions };
-  const conditionIds = draft.state.settings.matchConditionIds ?? ["core/last-team-standing"];
-
-  // First apply all eliminations. This lets a later last-team-standing module
-  // see the actual board after a player lost every survival anchor.
-  for (const conditionId of conditionIds) {
-    const condition = catalog[conditionId];
-    if (!condition) throw new Error(`Match condition is not registered: ${conditionId}`);
-    const effect = condition.evaluate(asDraftState(draft), terrains);
-    for (const playerId of effect?.eliminatePlayerIds ?? []) {
-      const player = draft.players[playerId];
-      const ownedUnitIds = Object.values(draft.units)
-        .filter((unit) => unit.ownerId === playerId)
-        .map((unit) => unit.id);
-      if (!player || ownedUnitIds.length === 0) continue;
-      for (const unitId of ownedUnitIds) removeUnit(draft, unitId);
-      draft.players[playerId] = { ...player, reinforcementPoints: 0 };
-      events.push({ type: "player-eliminated", message: `${player.displayName} 失去全部据点，其余单位阵亡。` });
-    }
-  }
-
-  for (const conditionId of conditionIds) {
-    const condition = catalog[conditionId];
-    if (!condition) continue;
-    const effect = condition.evaluate(asDraftState(draft), terrains);
-    if (!effect?.finish || draft.turn.phase === "finished") continue;
-    draft.result = {
-      winningTeamIds: [...effect.finish.winningTeamIds],
-      ...(effect.finish.message ? { message: effect.finish.message } : {})
-    };
-    draft.turn = { ...draft.turn, phase: "finished" };
-    events.push({
-      type: "match-finished",
-      message: effect.finish.message
-        ?? `队伍 ${effect.finish.winningTeamIds[0] ?? "无"} 获胜。`
-    });
-  }
-}
-
-/** Removes a unit and all ephemeral references to it in a consistent way. */
-function removeUnit(draft: Draft, unitId: UnitId): void {
-  const unit = draft.units[unitId];
-  if (!unit) return;
-  const cell = draft.cells[unit.cellId];
-  if (cell?.unitId === unitId) draft.cells[unit.cellId] = withCellUnit(cell, undefined);
-  delete draft.units[unitId];
-  draft.turn = {
-    ...draft.turn,
-    exhaustedUnitIds: draft.turn.exhaustedUnitIds.filter((id) => id !== unitId)
-  };
-}
-
-function createDraft(state: GameState): Draft {
-  return {
-    state,
-    units: { ...state.units },
-    cells: { ...state.cells },
-    players: { ...state.players },
-    turn: {
-      ...state.turn,
-      exhaustedUnitIds: [...state.turn.exhaustedUnitIds],
-      counterattacksUsed: { ...state.turn.counterattacksUsed }
-    },
-    result: state.result
-      ? { ...state.result, winningTeamIds: [...state.result.winningTeamIds] }
-      : undefined
-  };
-}
-
-/** Exposes a draft to pure derived-rule helpers without committing a sequence. */
-function asDraftState(draft: Draft): GameState {
-  return {
-    ...draft.state,
-    units: draft.units,
-    cells: draft.cells,
-    players: draft.players,
-    turn: draft.turn,
-    ...(draft.result ? { result: draft.result } : {})
-  };
-}
-
-function succeed(draft: Draft, events: readonly GameEvent[], outcome?: ActionOutcome): CommandResult {
-  return {
-    accepted: true,
-    events,
-    state: {
-      ...draft.state,
-      sequence: draft.state.sequence + 1,
-      units: draft.units,
-      cells: draft.cells,
-      players: draft.players,
-      turn: draft.turn,
-      ...(draft.result ? { result: draft.result } : {})
-    },
-    ...(outcome ? { outcome } : {})
-  };
-}
-
-function fail(
-  state: GameState,
-  code: CommandFailure["code"],
-  message: string
-): CommandResult {
-  return { accepted: false, state, error: { code, message } };
-}
-
-function requireTerrain(catalog: TerrainCatalog, terrainId: string): TerrainSpec {
-  const terrain = catalog[terrainId];
-  if (!terrain) throw new Error(`Terrain is not registered: ${terrainId}`);
-  return terrain;
 }
 
 function areSameTeam(state: GameState, left: PlayerId, right: PlayerId): boolean {
@@ -1706,9 +1209,7 @@ function getActionStrengthDecay(definition: UnitSpec): ActionStrengthDecay | und
  */
 function getMovingStrengthAfterAction(unit: UnitState, definition: UnitSpec, powered: boolean): number {
   const actionDecay = getActionStrengthDecay(definition);
-  if (powered) return unit.strength - (actionDecay?.amount ?? 1);
-  if (!actionDecay) return unit.strength;
-  return Math.max(actionDecay.minimumStrength, unit.strength - actionDecay.amount);
+  return movingStrength(unit.strength, powered, actionDecay);
 }
 
 function getAttackRange(unit: UnitSpec): { readonly min: number; readonly max: number } | undefined {
@@ -1728,11 +1229,4 @@ function createSplitId(unitId: UnitId, sequence: number): UnitId {
 
 function createGarrisonId(unitId: UnitId, sequence: number): UnitId {
   return `${unitId}@garrison@${sequence}` as UnitId;
-}
-
-function withCellUnit(cell: MapCell, unitId: UnitId | undefined): MapCell {
-  if (unitId) return { ...cell, unitId };
-  const { unitId: ignored, ...emptyCell } = cell;
-  void ignored;
-  return emptyCell;
 }

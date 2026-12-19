@@ -68,6 +68,78 @@ function random(n) {
   return Math.floor(seed*n/2**32);
 }
 const stats={};
+let checks=0, certified=0, uncertainValue=0;
+const summary={};
+let sample;
+function verifyBounds(s,sim,x,k) {
+  if (x.phase==="finished" || !k) return;
+  const scores=new Map();
+  for (const m of getLegalIntents(s,terrains,units)) {
+    const r=applyIntent(s,m,"root",terrains,units,conditions);
+    assert.ok(r.accepted);
+    scores.set(sim.key(s,m),oracle(r.state,sim,k-1,false));
+  }
+  const value=(x.side===1 ? Math.max : Math.min)(...scores.values());
+  for (const w of [1,4,16]) {
+    const plan=sandwich(sim,x,k,w);
+    const baseline=sandwich(sim,x,k,w,false);
+    assert.equal(plan.edges,baseline.edges);
+    assert.ok(plan.lower>=baseline.lower && plan.upper<=baseline.upper);
+    assert.equal(plan.alternatives.length,scores.size);
+    for (const a of plan.alternatives) {
+      const truth=scores.get(a.key);
+      assert.ok(a.lower<=truth && truth<=a.upper,JSON.stringify({a,truth,k}));
+    }
+    assert.ok(x.side*(value-scores.get(plan.path[0]))<=plan.regret);
+    if (scores.size>1) {
+      const t=summary[w]??={cases:0,exact:0,optimal:0,oldOptimal:0,unresolved:0,strict:0};
+      t.cases++;
+      t.exact+=Number(plan.exact);
+      t.oldOptimal+=Number(!baseline.regret);
+      t.optimal+=Number(!plan.regret);
+      t.unresolved+=Number(!plan.regret && !plan.exact);
+      const chosen=plan.alternatives.find(a=>a.key===plan.path[0]);
+      const isolated=plan.alternatives.every(a=>a===chosen || (x.side===1 ? a.upper<chosen.lower : a.lower>chosen.upper));
+      if (isolated) {
+        t.strict++;
+        if (!sample && !plan.exact && Math.abs(plan.upper)<limit && Math.abs(plan.lower)<limit)
+          sample={w,k,side:x.side,alternatives:plan.alternatives,value,choice:plan.path[0]};
+      }
+    }
+    if (!plan.regret) {
+      certified++;
+      if (!plan.exact) uncertainValue++;
+    }
+    const p=prove(sim,x,k,w*10,true);
+    assert.ok(p.lower<=value && value<=p.upper);
+    checks++;
+  }
+}
+if (process.argv.includes("--bounds")) {
+  for (let trial=0;trial<160;trial++) {
+    const soldiers=[[0,1,1+random(4)],[5,2,1+random(4)]];
+    let terrain="S";
+    for (let i=1;i<5;i++) {
+      const t="MPOSM"[random(5)];
+      terrain+=t;
+      if (t!=="P" && random(3)) soldiers.push([i,1+random(2),1+random(3)]);
+    }
+    let s=make(terrain+"S",3,soldiers);
+    const sim=createRoamerSimulation(s,rules);
+    let x=sim.root;
+    for (let i=0;i<5 && !s.result;i++) {
+      verifyBounds(s,sim,x,trial<16 ? 6 : 4);
+      const legal=getLegalIntents(s,terrains,units), m=legal[random(legal.length)];
+      x=sim.step(x,sim.legal(x).get(sim.key(s,m)));
+      s=applyIntent(s,m,"step-"+i,terrains,units,conditions).state;
+    }
+  }
+  assert.equal(checks,2067);
+  assert.equal(summary[16].cases,668);
+  assert.ok(summary[16].optimal>summary[16].oldOptimal);
+  console.log({checks,certified,uncertainValue,nativeEdges,summary,sample:JSON.stringify(sample)});
+  process.exit(0);
+}
 function verify(s,k,phase) {
   const sim=createRoamerSimulation(s,rules), x=sim.root;
   const expected=oracle(s,sim,k,phase);
@@ -85,7 +157,7 @@ function verify(s,k,phase) {
     if (budget===10000) assert.ok(p.exact);
   }
   for (const w of [1,4,16,512]) {
-    const r=(phase?factorPhase:sandwich)(sim,x,k,w);
+    const r=(phase?factorPhase:sandwich)(sim,x,k,w,false);
     const key=(phase?"phase":"game")+w;
     const t=stats[key]??={cases:0,exact:0,edges:0,merged:0};
     t.cases++; t.exact+=Number(r.exact); t.edges+=r.edges; t.merged+=r.merged;
@@ -138,6 +210,9 @@ for (const w of [1,8,32,128,512,2048]) {
   const s=space.initial, sim=createRoamerSimulation(s,rules);
   const plan=sandwich(sim,sim.root,10,w);
   replay(s,sim,plan.path);
+  const old=sandwich(sim,sim.root,10,w,false);
+  assert.ok(old.lower<=plan.lower && old.upper>=plan.upper && old.edges===plan.edges);
+  console.log("comparison",w,old.lower,old.upper,plan.lower,plan.upper,plan.regret);
   const phase=factorPhase(sim,sim.root,8,w);
   assert.equal(replay(s,sim,phase.path),phase.score);
   console.log({w,game:[plan.lower,plan.upper,plan.edges,plan.merged],phase:[phase.lower,phase.upper,phase.edges,phase.merged]});
@@ -146,6 +221,10 @@ for (const w of [1,8,32,128,512,2048]) {
 for (const k of [4,6,8,10,12,14]) {
   const sim=createRoamerSimulation(space.initial,rules);
   const proof=prove(sim,sim.root,k);
+  const fast=prove(sim,sim.root,k,undefined,true);
+  assert.ok(fast.lower<=proof.upper && proof.lower<=fast.upper);
+  if (fast.completeLine) assert.equal(replay(space.initial,sim,fast.path),fast.lower);
+  console.log("reserve",k,fast.lower,fast.upper,fast.edges,fast.completeLine);
   if (proof.exact) assert.equal(replay(space.initial,sim,proof.path),proof.lower);
   if (k===10) assert.deepEqual([proof.lower,proof.upper],[2,2]);
   console.log({k,...proof,path:proof.path.length});

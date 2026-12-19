@@ -169,9 +169,87 @@ function floorByPassing(sim,x,side,left) {
   return (contact ? x.funds[side]+2 : own+income)-upper;
 }
 
+// Spend every available reinforcement on a surviving anchor. For each
+// possible handoff count h, bound the remaining hostile physical commands.
+function reserveFloor(sim,x,side,left) {
+  const n=sim.cells.length, a=x.t.a;
+  const first=x.side===side;
+  const dist=new Int32Array(n).fill(-1), queue=[];
+  let enemy=x.funds[-side], reserves=x.funds[side], largest=0;
+  for (let i=0;i<n;i++) {
+    if (a[i]*side<0) {
+      queue.push(i);
+      dist[i]=0;
+      enemy+=Math.abs(a[i]);
+    } else largest=Math.max(largest,a[i]*side);
+  }
+  // Do not rely on an unrepresentable sequence of purchases.
+  if (largest+left>0x7fffffff) return -limit;
+  const occupied=queue.length, initialIncome=sim.income(x.t,-side);
+  for (const i of queue) for (const j of sim.adj[i]) if (dist[j]<0) {
+    dist[j]=dist[i]+1;
+    queue.push(j);
+  }
+  // A certified supply path persists when later receipts delay an attack.
+  // Recompute reachable cells until the guaranteed income stops growing.
+  let guaranteed=1;
+  for (;;) {
+    let moves=0, afterReset=0;
+    const scenarios=[];
+    for (let h=0;h<=left;h++) {
+      const paid=Math.floor((h+Number(first))/2);
+      const later=paid-Number(first && paid>0);
+      const initial=paid && first ? Math.max(0,reserves-1)+Number(x.phase==="action")
+        : paid ? reserves : 0;
+      const cost=h+initial+later*(guaranteed-1);
+      if (cost>left) break;
+      const canAct=first ? h>=1 : x.phase==="action" || h>=2;
+      const physical=canAct ? left-cost : 0;
+      moves=Math.max(moves,physical);
+      const reset=first ? 3 : x.phase==="action" ? 2 : 4;
+      if (h>=reset) afterReset=Math.max(afterReset,physical);
+      scenarios.push({paid,physical,receipts:h-paid});
+    }
+    const protectedCells=new Uint8Array(n), lit=[];
+    for (let i=0;i<n;i++) if (a[i]*side>0 && sim.base[i] &&
+        (dist[i]<0 || dist[i]>moves || (dist[i]>1 && dist[i]>afterReset))) {
+      protectedCells[i]=1;
+      lit.push(i);
+    }
+    if (!lit.length) return -limit;
+    for (const i of lit) for (const j of sim.adj[i]) {
+      if (!protectedCells[j] && a[j]*side>0 && sim.land[j] && (dist[j]<0 || dist[j]>moves)) {
+        protectedCells[j]=1;
+        lit.push(j);
+      }
+    }
+    if (lit.length>guaranteed) {
+      guaranteed=lit.length;
+      continue;
+    }
+    // Reinforce one of the initial safe anchors. Only hostile actions
+    // remove friendly units, so the friendly supply graph can only shrink.
+    let stock=reserves+lit.length;
+    for (let i=0;i<n;i++) if (a[i]*side>0) {
+      if (protectedCells[i]) stock+=Math.abs(a[i]);
+      else if (dist[i]<0 || dist[i]>moves) stock+=Math.max(0,Math.abs(a[i])-x.t.p[i]);
+    }
+    let worst=limit;
+    for (const {paid,physical,receipts} of scenarios) {
+      const cap=Math.min(n-lit.length,occupied+physical);
+      const finalIncome=physical ? cap : initialIncome;
+      // If we act first, the first hostile payment precedes any movement.
+      const before=Number(first && paid>0);
+      const bill=before*initialIncome+(paid+1-before)*finalIncome;
+      worst=Math.min(worst,stock+receipts*guaranteed-enemy-bill);
+    }
+    return worst;
+  }
+}
+
 // General alternating game. Keep at most W concrete positions per ply.
 // Every discarded edge remains in its parent's interval recurrence.
-export function sandwich(sim,start,commands,width=sim.cells.length) {
+export function sandwich(sim,start,commands,width=sim.cells.length,reserve=true) {
   domain(start,commands);
   check(width,"width");
   if (!width) throw RangeError("positive width required");
@@ -213,6 +291,11 @@ export function sandwich(sim,start,commands,width=sim.cells.length) {
       discarded++;
       child.lower = floorByPassing(sim,child.x,1,commands-d-1);
       child.upper = -floorByPassing(sim,child.x,-1,commands-d-1);
+      if (reserve) {
+        child.lower=Math.max(child.lower,reserveFloor(sim,child.x,1,commands-d-1));
+        child.upper=Math.min(child.upper,-reserveFloor(sim,child.x,-1,commands-d-1));
+        if (child.lower>child.upper) throw Error("inconsistent reserve bounds");
+      }
       delete child.x;
     }
     if (!keep.length) break;
@@ -239,12 +322,20 @@ export function sandwich(sim,start,commands,width=sim.cells.length) {
   const path = [];
   for (let node=root; node.choice; node=node.choice[1]) path.push(node.choice[0]);
   execute(sim,start,path);
-  return {lower,upper,exact:lower===upper,path,edges,merged,retained,discarded};
+  const alternatives=(root.children??[]).map(([key,c])=>({key,lower:c.lower,upper:c.upper}));
+  const actor=start.side;
+  const floor=c=>actor===1?c.lower:-c.upper;
+  const ceiling=c=>actor===1?c.upper:-c.lower;
+  let regret=0;
+  for (const c of alternatives) if (c.key!==path[0])
+    regret=Math.max(regret,ceiling(c)-floor(root.choice[1]));
+  return {lower,upper,exact:lower===upper,path,edges,merged,retained,discarded,
+    alternatives,regret:Number.isSafeInteger(regret)?regret:Infinity};
 }
 
 // Threshold proof search. A proposition is either demonstrated, disproved,
 // or unresolved. Never count a budget cutoff as a proof.
-export function prove(sim,start,commands,budget=sim.cells.length**2*commands) {
+export function prove(sim,start,commands,budget=sim.cells.length**2*commands,reserve=false) {
   domain(start,commands);
   check(budget,"budget");
   const table=new Map();
@@ -259,6 +350,14 @@ export function prove(sim,start,commands,budget=sim.cells.length**2*commands) {
       return node.lo>=t;
     }
     const max=x.side===1;
+    if (reserve && !node.bounded) {
+      node.bounded=true;
+      node.lo=Math.max(reserveFloor(sim,x,1,left),floorByPassing(sim,x,1,left));
+      node.hi=-Math.max(reserveFloor(sim,x,-1,left),floorByPassing(sim,x,-1,left));
+      if (node.lo>node.hi) throw Error("empty interval");
+      if (node.lo>=t) return true;
+      if (node.hi<t) return false;
+    }
     if (!node.children) {
       const moves=sim.legal(x);
       if (edges+moves.size>budget) return;
@@ -290,10 +389,11 @@ export function prove(sim,start,commands,budget=sim.cells.length**2*commands) {
       lo=op(lo,c.lo);
       hi=op(hi,c.hi);
     }
-    node.lo=lo;
-    node.hi=hi;
-    if (lo>=t) return true;
-    if (hi<t) return false;
+    node.lo=Math.max(node.lo,lo);
+    node.hi=Math.min(node.hi,hi);
+    if (node.lo>node.hi) throw Error("empty interval");
+    if (node.lo>=t) return true;
+    if (node.hi<t) return false;
     if (resolved) throw Error("inconsistent threshold");
   }
   let t=economy(start);
@@ -315,14 +415,16 @@ export function prove(sim,start,commands,budget=sim.cells.length**2*commands) {
   }
   const exact=root.lo===root.hi;
   const path=[];
-  // Meeting bounds at the root implies a child whose bounds also meet.
+  // A strategy bound may settle a value without an explicit child witness.
   if (exact) for (let n=root; n.children;) {
     const found=n.children.find(({c})=>c.lo===n.lo && c.hi===n.hi);
+    if (!found && reserve) break;
     if (!found) throw Error("missing witness");
     path.push(found.key);
     n=found.c;
   }
-  return {lower:root.lo,upper:root.hi,exact,path,edges,hits,probes,states:table.size};
+  const completeLine=exact && (path.length===commands || !!execute(sim,start,path).winner);
+  return {lower:root.lo,upper:root.hi,exact,path,completeLine,edges,hits,probes,states:table.size};
 }
 
 // Static disconnected components, ordered by board index. Equal signatures

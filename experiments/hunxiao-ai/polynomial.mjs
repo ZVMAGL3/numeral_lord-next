@@ -335,11 +335,11 @@ export function sandwich(sim,start,commands,width=sim.cells.length,reserve=true)
 
 // Threshold proof search. A proposition is either demonstrated, disproved,
 // or unresolved. Never count a budget cutoff as a proof.
-export function prove(sim,start,commands,budget=sim.cells.length**2*commands,reserve=false) {
+function thresholdEngine(sim,start,commands,budget,reserve) {
   domain(start,commands);
   check(budget,"budget");
   const table=new Map();
-  let edges=0, hits=0, probes=0;
+  let edges=0, hits=0;
   const root = {x:start,lo:-limit,hi:limit};
   function decide(node,left,t) {
     if (node.lo>=t) return true;
@@ -396,6 +396,12 @@ export function prove(sim,start,commands,budget=sim.cells.length**2*commands,res
     if (node.hi<t) return false;
     if (resolved) throw Error("inconsistent threshold");
   }
+  return {root,decide,stats:()=>({edges,hits,states:table.size})};
+}
+
+export function prove(sim,start,commands,budget=sim.cells.length**2*commands,reserve=false) {
+  const {root,decide,stats}=thresholdEngine(sim,start,commands,budget,reserve);
+  let probes=0;
   let t=economy(start);
   // Start at the static value. Exponential bracketing, then binary refinement.
   let step=1, direction=0;
@@ -424,7 +430,7 @@ export function prove(sim,start,commands,budget=sim.cells.length**2*commands,res
     n=found.c;
   }
   const completeLine=exact && (path.length===commands || !!execute(sim,start,path).winner);
-  return {lower:root.lo,upper:root.hi,exact,path,completeLine,edges,hits,probes,states:table.size};
+  return {lower:root.lo,upper:root.hi,exact,path,completeLine,probes,...stats()};
 }
 
 // Static disconnected components, ordered by board index. Equal signatures
@@ -512,4 +518,72 @@ export function orbitGame(sim,start,commands,width=sim.cells.length**2,reduce=tr
     x=chosen;
   }
   return {exact:true,value:root.value,path,edges,states,merged,peak};
+}
+
+// All root actions share a depth-indexed table. Bounds are compared in
+// actor units. The threshold engine itself keeps the original root signs.
+export function certifyMove(sim,start,commands,budget=sim.cells.length**2*commands) {
+  domain(start,commands);
+  check(budget,"budget");
+  if (!commands || start.winner) throw RangeError("live decision required");
+  const moves=sim.legal(start);
+  if (budget<moves.size) return {certified:false,edges:0,regret:Infinity};
+  const {decide,stats}=thresholdEngine(sim,start,commands,budget-moves.size,true);
+  const side=start.side;
+  const lo=n=>side===1?n.lo:-n.hi, hi=n=>side===1?n.hi:-n.lo;
+  const roots=[];
+  for (const [key,edge] of moves) {
+    const x=sim.step(start,edge);
+    const value=economy(x);
+    const leaf=commands===1 || x.winner;
+    roots.push({key,x,lo:leaf?value:-limit,hi:leaf?value:limit,estimate:side*value});
+  }
+  let probes=0;
+  const query=(n,t)=>{
+    probes++;
+    const test=decide(n,commands-1,side===1?t:1-t);
+    if (n.hi < -cap) n.hi=-limit;
+    if (n.lo > cap) n.lo=limit;
+    return test===undefined?undefined:side===1?test:!test;
+  };
+  const rank=()=>roots.sort((a,b)=>lo(b)-lo(a) || hi(b)-hi(a) || b.estimate-a.estimate);
+  // At each comparison either retire a contender or tighten one interval.
+  // Clamp the guess to a finite economic envelope plus the two terminal cases.
+  const cap=start.funds[1]+start.funds[-1]+start.t.a.reduce((v,a)=>v+Math.abs(a),0)
+    +(commands+1)*sim.cells.length;
+  const pivot=n=>{
+    const l=Math.max(lo(n),-cap-1), u=Math.min(hi(n),cap+1);
+    if (l>=u) return hi(n)>cap ? cap+1 : -cap;
+    if (!n.tried) {
+      n.tried=true;
+      return Math.min(u,Math.max(l+1,n.estimate));
+    }
+    return Math.ceil((l+u)/2);
+  };
+  // Bound even unsuccessful probes independently of the magnitude of funds.
+  const maxProbes=4*roots.length*(3+Math.ceil(Math.log2(2*cap+3)));
+  while (roots.length>1 && probes+2<=maxProbes) {
+    rank();
+    const best=roots[0];
+    const rival=roots.slice(1).reduce((a,b)=>hi(a)>=hi(b)?a:b);
+    if (hi(rival)<=lo(best)) break;
+    if (lo(best)===-limit && hi(best)>-limit) {
+      if (query(best,pivot(best))===undefined) break;
+      continue;
+    }
+    const test=query(rival,lo(best)+1);
+    if (test===undefined) break;
+    if (test && hi(rival)>lo(rival) && hi(best)>lo(rival)) {
+      if (query(rival,pivot(rival))===undefined) break;
+    }
+  }
+  rank();
+  const best=roots[0];
+  const second=roots.slice(1).reduce((v,n)=>Math.max(v,hi(n)),-limit);
+  const gap=Math.max(0,second-lo(best));
+  const counts=stats();
+  return {key:best.key,certified:gap===0,strict:roots.length===1 || second<lo(best),
+    regret:Number.isSafeInteger(gap)?gap:Infinity,
+    alternatives:roots.map(({key,lo,hi})=>({key,lower:lo,upper:hi})),
+    probes,...counts,edges:counts.edges+moves.size};
 }

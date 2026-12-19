@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { applyIntent, getLegalIntents, getPoweredUnitIds, createRoamerSimulation } from "../../packages/game-core/src/index.ts";
 import { coreTerrainCatalog as terrains, coreUnitCatalog as units, coreMatchConditionCatalog as conditions,
   createMatchFromMapDefinition, coreTerrainMod } from "../../packages/core-content/src/index.ts";
-import { economy, factorPhase, sandwich, prove, orbitGame } from "./polynomial.mjs";
+import { economy, factorPhase, sandwich, prove, orbitGame, certifyMove } from "./polynomial.mjs";
 import { PositionSpace } from "./kernel-position.ts";
 
 const rules = {patterns:coreTerrainMod.spatialPatterns,rules:coreTerrainMod.rules};
@@ -31,7 +31,7 @@ function oracle(s,sim,left,actionOnly,alpha=-Infinity,beta=Infinity) {
     nativeEdges++;
     const v=oracle(r.state,sim,left-1,actionOnly,alpha,beta);
     best=maximize ? Math.max(best,v) : Math.min(best,v);
-    if (process.argv.includes("--native10")) {
+    if (process.argv.includes("--native10") || process.argv.includes("--verify-move")) {
       if (maximize) alpha=Math.max(alpha,best);
       else beta=Math.min(beta,best);
       if (alpha>=beta) break;
@@ -67,9 +67,37 @@ function random(n) {
   seed=(Math.imul(1664525,seed)+1013904223)>>>0;
   return Math.floor(seed*n/2**32);
 }
+if (process.argv.includes("--verify-move")) {
+  const s=new PositionSpace().initial,sim=createRoamerSimulation(s,rules);
+  for (const k of (process.argv.includes("--deep")?[12]:[4,6,8,10])) {
+    const r=certifyMove(sim,sim.root,k,process.argv.includes("--deep")?6*sim.cells.length**2*k:undefined);
+    assert.ok(r.certified);
+    const cut=r.alternatives.find(a=>a.key===r.key).lower;
+    nativeEdges=0;
+    for (const a of getLegalIntents(s,terrains,units)) {
+      const selected=sim.key(s,a)===r.key;
+      const y=applyIntent(s,a,"check",terrains,units,conditions);
+      assert.ok(y.accepted);
+      const t=selected || r.strict ? cut : cut+1;
+      const v=oracle(y.state,sim,k-1,false,t-1,t);
+      assert.ok(selected ? v>=t : v<t);
+      if (selected && k===12) assert.ok(oracle(y.state,sim,k-1,false,cut,cut+1)<=cut);
+    }
+    console.log({k,cut,key:r.key,nativeEdges});
+  }
+  process.exit(0);
+}
+if (process.argv.includes("--move")) {
+  const s=new PositionSpace().initial,sim=createRoamerSimulation(s,rules);
+  for (const k of (process.argv.includes("--deep")?[12]:[4,6,8,10,12,14])) {
+    const r=certifyMove(sim,sim.root,k,process.argv.includes("--deep")?6*sim.cells.length**2*k:undefined);
+    console.log(JSON.stringify({k,...r},(_,v)=>v===Infinity?"unbounded":v));
+  }
+  process.exit(0);
+}
 const stats={};
 let checks=0, certified=0, uncertainValue=0;
-const summary={};
+const summary={},direct={};
 let sample;
 function verifyBounds(s,sim,x,k) {
   if (x.phase==="finished" || !k) return;
@@ -91,7 +119,23 @@ function verifyBounds(s,sim,x,k) {
       assert.ok(a.lower<=truth && truth<=a.upper,JSON.stringify({a,truth,k}));
     }
     assert.ok(x.side*(value-scores.get(plan.path[0]))<=plan.regret);
+    const result=certifyMove(sim,x,k,plan.edges);
+    assert.ok(result.edges<=plan.edges);
+    assert.equal(result.alternatives.length,scores.size);
+    for (const a of result.alternatives) {
+      const v=scores.get(a.key);
+      assert.ok(a.lower<=v && v<=a.upper);
+    }
+    assert.ok(x.side*(value-scores.get(result.key))<=result.regret);
+    if (result.strict) assert.equal([...scores.values()].filter(v=>v===value).length,1);
     if (scores.size>1) {
+      const d=direct[w]??={edges:0,budget:0,certified:0,strict:0,gained:0,lost:0};
+      d.edges+=result.edges;
+      d.budget+=plan.edges;
+      d.certified+=Number(result.certified);
+      d.strict+=Number(result.strict);
+      d.gained+=Number(result.certified && !!plan.regret);
+      d.lost+=Number(!result.certified && !plan.regret);
       const t=summary[w]??={cases:0,exact:0,optimal:0,oldOptimal:0,unresolved:0,strict:0};
       t.cases++;
       t.exact+=Number(plan.exact);
@@ -135,9 +179,11 @@ if (process.argv.includes("--bounds")) {
     }
   }
   assert.equal(checks,2067);
+  assert.equal(direct[16].certified,654);
+  assert.equal(direct[16].lost,0);
   assert.equal(summary[16].cases,668);
   assert.ok(summary[16].optimal>summary[16].oldOptimal);
-  console.log({checks,certified,uncertainValue,nativeEdges,summary,sample:JSON.stringify(sample)});
+  console.log({checks,certified,uncertainValue,nativeEdges,summary,direct,sample:JSON.stringify(sample)});
   process.exit(0);
 }
 function verify(s,k,phase) {

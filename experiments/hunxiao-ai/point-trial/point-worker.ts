@@ -22,13 +22,34 @@ const history=new Map(),hot=new Map(),statistics=new WeakMap()
 let currentKey,priorNodes=0,sessionNodes=0,link,inherit
 // The Rust counters are cumulative within one arena. Charge each delta
 // once to a command prefix tree. Never split shared root work by weight.
+// Only compare endpoints within the same actor's turn. A direct handoff
+// has already changed perspective, so normalize its stacks to the old actor.
+function endpoint({t,funds,winner},sign){
+ const key=[winner*sign,winner?0:funds[1],0,0,0]
+ for(let i=0;i<t.a.length;i++){
+  if(winner&&t.a[i]*winner<0)continue
+  if(t.p[i])key[2+(i>>5)]|=1<<(i&31)
+  if(t.a[i])key.push(i,sign*t.a[i])
+ }
+ return key.join(',')
+}
+function terminal(sim,state,move){
+ const edge=sim.legal(sim.root).get(sim.key(state,move))
+ return new Set([endpoint(sim.step(sim.root,edge),1)])
+}
+function include(target,source){
+ if(!source?.size)return
+ target.outcomes??=new Set()
+ for(const id of source)target.outcomes.add(id)
+}
 function recordWork(b,root,result){
  const prev=active.previous??[]
  const next=[]
  for(const [i,row] of result.work.entries()){
   const delta=row.nodes-(prev[i]??0)
   next.push(row.nodes)
-  if(delta<=0&&!row.depth)continue
+  if(i<prev.length&&delta<=0&&!row.depth)continue
+  ;(b.outcomes??=new Set()).add(row.outcome)
   const path=[]
   if(root.s.turn.phase==='action'){
    if(row.moves.length)path.push(...row.moves.slice(1),-1)
@@ -38,6 +59,7 @@ function recordWork(b,root,result){
   for(const code of path){
    let node=children.get(code)
    if(!node)children.set(code,node={nodes:0,children:new Map()})
+   ;(node.outcomes??=new Set()).add(row.outcome)
    node.nodes+=delta
    if(row.depth&&(node.depth==null||row.depth>node.depth||row.depth===node.depth&&row.value>node.value)){
     node.depth=row.depth;node.value=row.value
@@ -51,10 +73,10 @@ function mergeCounts(target,source,previous){
  for(const [code,node] of source){
   const old=previous?.get(code)
   const delta=node.nodes-(old?.nodes??0)
-  if(delta<=0)continue
   let dest=target.get(code)
   if(!dest)target.set(code,dest={nodes:0,children:new Map()})
-  dest.nodes+=delta
+  include(dest,node.outcomes)
+  dest.nodes+=Math.max(0,delta)
   if(node.depth&&(!dest.depth||node.depth>=dest.depth)){
    dest.depth=node.depth;dest.value=node.value
   }
@@ -73,18 +95,18 @@ function restorePrefixes(state,prior){
   const prefix=prior.children.get(code)??(state.turn.phase==='reinforcement'?prior.children.get(-1)?.children.get(code):null)
   if(!prefix)continue
   const extra=prefix.nodes-(child.carried??0)
-  if(extra<=0)continue
-  child.nodes+=extra
+  include(child,prefix.outcomes)
+  child.nodes+=Math.max(0,extra)
   child.children??=new Map()
   mergeCounts(child.children,prefix.children,child.previousPrefix)
   child.previousPrefix=structuredClone(prefix.children)
-  child.carried=prefix.nodes
+  child.carried=Math.max(child.carried??0,prefix.nodes)
   if(prefix.depth)child.traceScore=winEstimate(prefix.value)
  }
 }
 function park(){
  if(!currentKey)return
- const rows=branches.map(({move,nodes,scores,samples,display,pv,hint,reply,backed,pendingPV,replies,replyIndex,completed,children,carried,traceScore,previousPrefix})=>({move,nodes,scores,samples,display,pv,hint,reply,backed,pendingPV,replies,replyIndex,completed,children,carried,traceScore,previousPrefix}))
+ const rows=branches.map(({move,nodes,scores,samples,display,pv,hint,reply,backed,pendingPV,replies,replyIndex,completed,children,carried,traceScore,outcomes,previousPrefix})=>({move,nodes,scores,samples,display,pv,hint,reply,backed,pendingPV,replies,replyIndex,completed,children,carried,traceScore,outcomes,previousPrefix}))
  history.delete(currentKey)
  history.set(currentKey,{rows,cursor,batch,reported,common,priorNodes,finished,link,inherit})
  if(active)hot.set(currentKey,{active,engine})
@@ -118,7 +140,7 @@ function switchTo(data){
   ;({cursor,batch,reported,common,priorNodes,finished,link,inherit}=saved)
   if(data.sameActor&&link?.key===parentKey){
    const prior=history.get(parentKey)?.rows[link.index]
-   if(prior&&prior.nodes>priorNodes){
+   if(prior){
     restorePrefixes(state,prior)
     priorNodes=prior.nodes
    }
@@ -160,7 +182,7 @@ function switchTo(data){
    }
   }
  }
- if(data.paused||priorNodes)publish()
+ if(data.paused||priorNodes||prior?.outcomes?.size)publish()
  else analyze()
 }
 function start(state){
@@ -171,15 +193,15 @@ function start(state){
   if(move.type==='end-reinforcement-phase'&&legal.length>1)continue;
   const r=applyIntent(state,move,'point-check',terrain,units,conditions);
   if(!r.accepted)continue;
-  if(r.state.result){branches.push({move,score:r.state.result.winningTeamIds.includes(state.players[state.turn.currentPlayerId].teamId)?1:-1});continue}
+  if(r.state.result){branches.push({move,outcomes:terminal(createRoamerSimulation(state,rules),state,move),score:r.state.result.winningTeamIds.includes(state.players[state.turn.currentPlayerId].teamId)?1:-1});continue}
   if(r.state.turn.currentPlayerId!==state.turn.currentPlayerId){
    const s=r.state,sim=createRoamerSimulation(s,rules)
    const replies=getLegalIntents(s,terrain,units).map(m=>{
     const t=applyIntent(s,m,'reply-check',terrain,units,conditions)
     const score=t.state.result?(t.state.result.winningTeamIds.includes(s.players[s.turn.currentPlayerId].teamId)?1:-1):undefined
-    return {move:m,nodes:0,samples:new Map(),scores:new Map(),score}
+    return {move:m,outcomes:t.state.result?terminal(sim,s,m):undefined,nodes:0,samples:new Map(),scores:new Map(),score}
    })
-   branches.push({move,s,sim,replies,replyIndex:0});continue
+   branches.push({move,s,sim,replies,replyIndex:0,outcomes:new Set([endpoint(sim.root,-1)])});continue
   }
   const after=move.type==='reinforce-unit';
   const s=after?r.state:state;
@@ -235,10 +257,34 @@ function propagate(){
  return updates
 }
 function publish(){
- const rows=branches.map(b=>({move:b.move,nodes:b.nodes,carried:b.carried??0,hint:!!inherit&&(b.hint!=null||b.traceScore!=null),score:b.score===undefined?(inherit?(b.hint??b.traceScore??null):(b.backed?.value??b.display??b.hint??b.traceScore??null)):winEstimate(b.score)}));
+ const union=new Set(),groups=new Map()
+ for(const b of branches){
+  const id=b.move.unitId
+  if(!groups.has(id))groups.set(id,new Set())
+  for(const outcome of b.outcomes??[]){
+   union.add(outcome)
+   groups.get(id).add(outcome)
+  }
+ }
+ // A descendant can discover new continuations after the parent was parked.
+ const changed=[],seen=new Set([currentKey])
+ for(let e=link;e&&!e.flip&&!seen.has(e.key);){
+  const parent=history.get(e.key),row=parent?.rows[e.index]
+  if(!row)break
+  seen.add(e.key)
+  include(row,union)
+  const all=new Set(),group=new Set()
+  for(const sibling of parent.rows)for(const id of sibling.outcomes??[]){
+   all.add(id)
+   if(sibling.move.unitId===row.move.unitId)group.add(id)
+  }
+  changed.push({key:e.key,index:e.index,unique:all.size,group:group.size,count:row.outcomes?.size??0})
+  e=parent.link
+ }
+ const rows=branches.map(b=>({move:b.move,ends:b.outcomes?.size??0,group:groups.get(b.move.unitId).size,nodes:b.nodes,carried:b.carried??0,hint:!!inherit&&(b.hint!=null||b.traceScore!=null),score:b.score===undefined?(inherit?(b.hint??b.traceScore??null):(b.backed?.value??b.display??b.hint??b.traceScore??null)):winEstimate(b.score)}));
  const visits=rows.reduce((sum,row)=>sum+row.nodes,0);
  const carried=rows.reduce((sum,r)=>sum+r.carried,0)
- self.postMessage({graph,valueHits,sharedHits,carried,updates:propagate(),inherited:inherit?.depth,key:currentKey,sessionNodes,priorNodes,depth:common,rows,total,visits,epoch,solved:finished,batch:batch+1,reported,cursor})
+ self.postMessage({unique:union.size,changed,graph,valueHits,sharedHits,carried,updates:propagate(),inherited:inherit?.depth,key:currentKey,sessionNodes,priorNodes,depth:common,rows,total,visits,epoch,solved:finished,batch:batch+1,reported,cursor})
 }
 function analyze(){
  if(finished){publish();return}

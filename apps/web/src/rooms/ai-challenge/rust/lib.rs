@@ -1916,7 +1916,9 @@ pub extern "C" fn search() -> usize {
                     g.actions.used as i32,
                 ])
             });
-            for (e, row) in engine.tree[0].kids.iter().zip(work) {
+            for (i, e) in engine.tree[0].kids.iter().enumerate() {
+                let empty = EdgeWork::default();
+                let row = work.get(i).unwrap_or(&empty);
                 // Keep zero-cost slots so indices stay stable across slices.
                 let bits = row.exact.to_bits();
                 buf.extend([
@@ -1928,6 +1930,27 @@ pub extern "C" fn search() -> usize {
                     e.buys.len() as i32,
                 ]);
                 buf.extend(e.moves.iter().chain(&e.buys).map(|&v| v as i32));
+                // Exact handoff identity across independent roots, batches and arenas.
+                // Side is always -1 and the map is fixed within a turn.
+                let n = &engine.tree[e.next];
+                buf.extend([n.winner, n.f as i32]);
+                let mut power = n.b.power;
+                if n.winner != 0 {
+                    for (i, &a) in n.b.a.iter().enumerate() {
+                        if a * n.winner < 0 {
+                            power &= !bit(i);
+                        }
+                    }
+                }
+                for shift in [0, 32, 64] {
+                    buf.push((power >> shift) as i32);
+                }
+                for (cell, &amount) in n.b.a.iter().enumerate() {
+                    if amount != 0 && amount * n.winner >= 0 {
+                        buf.extend([cell as i32, amount]);
+                    }
+                }
+                buf.push(-1);
             }
             buf[0] = buf.len() as i32;
         });

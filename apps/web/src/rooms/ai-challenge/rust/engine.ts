@@ -67,7 +67,7 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
       i += moves + buys;
     }
     previous = signature(state.turn.round + 1);
-    const work: { nodes: number; depth: number; value: number; moves: number[]; buys: number[] }[] = [];
+    const work: { outcome: string; nodes: number; depth: number; value: number; moves: number[]; buys: number[] }[] = [];
     let graph;
     if (options.trace) {
       const address = wasm.trace();
@@ -78,8 +78,12 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
         const nodes = words[i]!, depth = words[i+1]!, value = view.getFloat64((i+2)*4, true);
         const m = words[i+4]!, n = words[i+5]!;
         i += 6;
-        work.push({ nodes, depth, value, moves: Array.from(words.subarray(i,i+m)), buys: Array.from(words.subarray(i+m,i+m+n)) });
-        i += m+n;
+        const start = i + m + n;
+        let end = start + 5;
+        while (end < words.length && words[end] !== -1) end += 2;
+        const outcome = words.subarray(start,end).join(",");
+        work.push({ outcome, nodes, depth, value, moves: Array.from(words.subarray(i,i+m)), buys: Array.from(words.subarray(i+m,start)) });
+        i = end + 1;
       }
     }
     return { graph, work, settled: !!out[14], added: out[10]!, boundHits: out[11]!, firsts: out[12]!, plans: out[13]!, legalCount: allowed.size,

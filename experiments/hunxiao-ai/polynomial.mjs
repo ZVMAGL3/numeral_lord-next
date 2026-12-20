@@ -543,7 +543,7 @@ export function orbitGame(sim,start,commands,width=sim.cells.length**2,reduce=tr
 
 // All root actions share a depth-indexed table. Bounds are compared in
 // actor units. The threshold engine itself keeps the original root signs.
-export function certifyMove(sim,start,commands,budget=sim.cells.length**2*commands,ordered=false) {
+export function certifyMove(sim,start,commands,budget=sim.cells.length**2*commands,ordered=false,refine=false) {
   domain(start,commands);
   check(budget,"budget");
   // At most one unit can be added to a stack per command.
@@ -604,6 +604,16 @@ export function certifyMove(sim,start,commands,budget=sim.cells.length**2*comman
   rank();
   const best=roots[0];
   const second=roots.slice(1).reduce((v,n)=>Math.max(v,hi(n)),-limit);
+  // Optional value refinement after the move is proved. Keep the same
+  // table and edge budget. A failed probe leaves the move proof intact.
+  if (refine && second<=lo(best)) {
+    let first=true;
+    while (lo(best)<hi(best) && probes<maxProbes) {
+      const threshold=first && lo(best)>-limit ? lo(best)+1 : pivot(best);
+      first=false;
+      if (query(best,threshold)===undefined) break;
+    }
+  }
   const gap=Math.max(0,second-lo(best));
   const counts=stats();
   return {key:best.key,certified:gap===0,strict:roots.length===1 || second<lo(best),

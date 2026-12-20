@@ -163,18 +163,21 @@ if (process.argv.includes("--response")) {
   }
   process.exit(0);
 }
+const refine=process.argv.includes("--refine");
 const fourteen=process.argv.includes("--fourteen");
 const deep=process.argv.includes("--deep");
 function openingCertificate(sim,k) {
   const scale=fourteen?8:deep?6:1;
-  return certifyMove(sim,sim.root,k,scale*sim.cells.length**2*k,process.argv.includes("--ordered"));
+  return certifyMove(sim,sim.root,k,scale*sim.cells.length**2*k,process.argv.includes("--ordered"),refine);
 }
 if (process.argv.includes("--verify-move")) {
   const s=new PositionSpace().initial,sim=createRoamerSimulation(s,rules);
   for (const k of (fourteen?[14]:deep?[12]:[4,6,8,10])) {
     const r=openingCertificate(sim,k);
     assert.ok(r.certified);
-    const cut=r.alternatives.find(a=>a.key===r.key).lower;
+    const chosen=r.alternatives.find(a=>a.key===r.key);
+    const cut=chosen.lower;
+    if (refine) assert.equal(chosen.upper,cut);
     nativeEdges=0;
     for (const a of getLegalIntents(s,terrains,units)) {
       const selected=sim.key(s,a)===r.key;
@@ -183,7 +186,7 @@ if (process.argv.includes("--verify-move")) {
       const t=selected || r.strict ? cut : cut+1;
       const v=oracle(y.state,sim,k-1,false,t-1,t);
       assert.ok(selected ? v>=t : v<t);
-      if (selected && k===12) assert.ok(oracle(y.state,sim,k-1,false,cut,cut+1)<=cut);
+      if (selected && (k===12 || refine)) assert.ok(oracle(y.state,sim,k-1,false,cut,cut+1)<=cut);
     }
     console.log({k,cut,key:r.key,nativeEdges});
   }
@@ -223,6 +226,14 @@ function verifyBounds(s,sim,x,k) {
     assert.ok(x.side*(value-scores.get(plan.path[0]))<=plan.regret);
     const result=certifyMove(sim,x,k,plan.edges);
     const compressed=certifyMove(sim,x,k,plan.edges,true);
+    const refined=certifyMove(sim,x,k,plan.edges,true,true);
+    assert.ok(refined.edges<=plan.edges);
+    assert.equal(refined.key,compressed.key);
+    assert.equal(refined.certified,compressed.certified);
+    for (const a of refined.alternatives) {
+      const v=scores.get(a.key);
+      assert.ok(a.lower<=v && v<=a.upper);
+    }
     assert.ok(compressed.edges<=plan.edges);
     assert.equal(compressed.alternatives.length,scores.size);
     for (const a of compressed.alternatives) {

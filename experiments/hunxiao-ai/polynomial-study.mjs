@@ -99,6 +99,8 @@ if (process.argv.includes("--response")) {
     assert.equal(r.value,Math.max(...options));
     assert.equal(r.replies,6);
     assert.equal(r.line.length,6);
+    assert.equal(r.loggedCells,2*r.calls);
+    assert.ok(r.boards<=4);
     console.log("six sources",r);
     nativeEdges=0;
   }

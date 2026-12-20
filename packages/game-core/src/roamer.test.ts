@@ -23,7 +23,17 @@ it.each([2, 3, 5])("matches every command through counterattack, elimination and
   const before = structuredClone(root);
   const sim = createRoamerSimulation(root, rules);
   const seen = new Set<string>();
+  const cursor = sim.cursor();
+  const working = cursor.position.t;
+  function check(x: RoamerPosition) {
+    expect(cursor.position.t).toBe(working);
+    expect(cursor.position).toEqual(x);
+    const score = x.t.a.reduce((sum, v, i) => sum + v + Math.sign(v) * x.t.p[i]!,
+      x.funds[1]! - x.funds[-1]!);
+    expect(cursor.economy).toBe(x.winner ? x.winner * Number.MAX_SAFE_INTEGER : score);
+  }
   function visit(state: GameState, x: RoamerPosition, depth: number) {
+    check(x);
     const powered = getPoweredUnitIds(state, terrains);
     expect(x.phase).toBe(state.turn.phase);
     expect(x.side).toBe(sim.sign(state.turn.currentPlayerId));
@@ -48,7 +58,11 @@ it.each([2, 3, 5])("matches every command through counterattack, elimination and
       const result = applyIntent(state, m, "test-" + depth, terrains, units, conditions);
       if (!result.accepted) throw new Error(result.error.code);
       for (const e of result.events) seen.add(e.type);
-      visit(result.state, sim.step(x, edges.get(sim.key(state, m))!), depth - 1);
+      const edge = edges.get(sim.key(state, m))!;
+      cursor.push(edge);
+      visit(result.state, sim.step(x, edge), depth - 1);
+      cursor.pop();
+      check(x);
     }
   }
   visit(root, sim.root, 4);
@@ -90,6 +104,7 @@ it("matches native supply and casualties on branching maps without mutating sibl
       ...TEST_MAP_DEFINITION, columns: 5, terrain: terrain + "S", requiredTerrainModIds: [], soldiers
     });
     const sim = createRoamerSimulation(state, rules);
+    const cursor = sim.cursor();
     const before = structuredClone(sim.root.t);
     const legal = sim.legal(sim.root);
     for (const m of getLegalIntents(state, terrains, units)) {
@@ -98,7 +113,13 @@ it("matches native supply and casualties on branching maps without mutating sibl
       if (!r.accepted) throw new Error(r.error.code);
       const native = r.state;
       const powered = getPoweredUnitIds(native, terrains);
-      const { t } = sim.step(sim.root, legal.get(sim.key(state, m))!);
+      const edge = legal.get(sim.key(state, m))!;
+      const next = sim.step(sim.root, edge);
+      cursor.push(edge);
+      expect(cursor.position).toEqual(next);
+      cursor.pop();
+      expect(cursor.position).toEqual(sim.root);
+      const { t } = next;
       const expected = sim.cells.map(id => {
         const uid = native.cells[id]!.unitId;
         const u = uid && native.units[uid];
@@ -117,4 +138,15 @@ it("matches native supply and casualties on branching maps without mutating sibl
   expect(checked).toBeGreaterThan(500);
   expect(restored).toBeGreaterThan(0);
   expect(disconnected).toBeGreaterThan(0);
+});
+
+it("rewinds a rejected final purchase after the stack was changed", () => {
+  const sim = createRoamerSimulation(initial(4), rules);
+  const x = { ...sim.step(sim.root, { type: "end-action-phase" }),
+    funds: { 1: 1, [-1]: Number.MAX_SAFE_INTEGER } };
+  const cursor = sim.cursor(x);
+  expect(() => cursor.push({ type: "reinforce-unit", i: 0 })).toThrow(OutsideModel);
+  expect(cursor.position).toEqual(x);
+  expect(cursor.depth).toBe(0);
+  expect(() => cursor.pop()).toThrow(RangeError);
 });

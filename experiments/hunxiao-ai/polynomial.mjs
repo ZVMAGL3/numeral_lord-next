@@ -30,6 +30,16 @@ function identity(x) {
     x.t.a.join(),x.t.spent.join(),x.t.counter.join()].join("|");
 }
 
+// Omit only all-zero cells. Empty cells can retain counters. Explicit
+// indices and separators make this an exact key, without hash collisions.
+function sparseIdentity(x) {
+  const {a,spent,counter}=x.t;
+  let key=[x.side,x.round,x.phase,x.winner,x.funds[1],x.funds[-1]].join("|");
+  for (let i=0;i<a.length;i++) if (a[i] || spent[i] || counter[i])
+    key+="|"+i+","+a[i]+","+spent[i]+","+counter[i];
+  return key;
+}
+
 function domains(sim,start,commands) {
   // Blocked cells have outgoing entries in adj but cannot be entered.
   const reachable = new Set(sim.adj.flat());
@@ -375,13 +385,17 @@ function thresholdEngine(sim,start,commands,budget,reserve,ordered=false) {
   check(budget,"budget");
   const table=new Map();
   let edges=0, hits=0, skipped=0, tails=0;
-  const root = {x:start,lo:-limit,hi:limit};
+  // Store edges and proof intervals, never the borrowed board. Traversal
+  // replays only unresolved descendants; count these separately from expansion.
+  const cursor=sim.cursor(start);
+  let replays=0;
+  const root = {lo:-limit,hi:limit};
   function decide(node,left,t) {
     if (node.lo>=t) return true;
     if (node.hi<t) return false;
-    const x=node.x;
+    const x=cursor.position;
     if (!left || x.winner) {
-      node.lo=node.hi=economy(x);
+      node.lo=node.hi=cursor.economy;
       return node.lo>=t;
     }
     const max=x.side===1;
@@ -416,24 +430,34 @@ function thresholdEngine(sim,start,commands,budget,reserve,ordered=false) {
       if (edges+moves.size>budget) return;
       node.children=[];
       for (const [key,e] of moves) {
-        const y=sim.step(x,e);
+        cursor.push(e);
+        const y=cursor.position;
         edges++;
         const minimum=ordered && e.type==="reinforce-unit" && y.side===x.side ? e.i : 0;
-        const id=left+"#"+minimum+"#"+identity(y);
+        const id=left+"#"+minimum+"#"+sparseIdentity(y);
         let c=table.get(id);
         if (!c) {
-          const v=economy(y);
+          const v=cursor.economy;
           const leaf=y.winner || left===1;
-          c={x:y,v,minimum,lo:leaf?v:-limit,hi:leaf?v:limit};
+          c={v,minimum,lo:leaf?v:-limit,hi:leaf?v:limit};
           table.set(id,c);
         } else hits++;
-        node.children.push({key,c});
+        cursor.pop();
+        node.children.push({key,e,c});
       }
       node.children.sort((a,b)=>x.side*(b.c.v-a.c.v));
     }
     let resolved=true;
-    for (const {c} of node.children) {
-      const test=decide(c,left-1,t);
+    for (const {c,e} of node.children) {
+      let test;
+      if (c.lo>=t) test=true;
+      else if (c.hi<t) test=false;
+      else {
+        cursor.push(e);
+        replays++;
+        try { test=decide(c,left-1,t); }
+        finally { cursor.pop(); }
+      }
       if (test===undefined) {resolved=false;break;}
       if (test===max) break;
     }
@@ -450,7 +474,8 @@ function thresholdEngine(sim,start,commands,budget,reserve,ordered=false) {
     if (node.hi<t) return false;
     if (resolved) throw Error("inconsistent threshold");
   }
-  return {root,decide,stats:()=>({edges,hits,skipped,tails,states:table.size})};
+  return {root,decide,cursor,stats:()=>({edges,hits,skipped,tails,states:table.size,
+    replays,loggedCells:cursor.loggedCells})};
 }
 
 export function prove(sim,start,commands,budget=sim.cells.length**2*commands,reserve=false) {
@@ -585,20 +610,24 @@ export function certifyMove(sim,start,commands,budget=sim.cells.length**2*comman
   if (!commands || start.winner) throw RangeError("live decision required");
   const moves=sim.legal(start);
   if (budget<moves.size) return {certified:false,edges:0,regret:Infinity};
-  const {decide,stats}=thresholdEngine(sim,start,commands,budget-moves.size,true,ordered);
+  const {decide,stats,cursor}=thresholdEngine(sim,start,commands,budget-moves.size,true,ordered);
   const side=start.side;
   const lo=n=>side===1?n.lo:-n.hi, hi=n=>side===1?n.hi:-n.lo;
   const roots=[];
   for (const [key,edge] of moves) {
-    const x=sim.step(start,edge);
-    const value=economy(x);
-    const leaf=commands===1 || x.winner;
-    roots.push({key,x,lo:leaf?value:-limit,hi:leaf?value:limit,estimate:side*value});
+    cursor.push(edge);
+    const value=cursor.economy;
+    const leaf=commands===1 || cursor.position.winner;
+    cursor.pop();
+    roots.push({key,edge,lo:leaf?value:-limit,hi:leaf?value:limit,estimate:side*value});
   }
   let probes=0;
   const query=(n,t)=>{
     probes++;
-    const test=decide(n,commands-1,side===1?t:1-t);
+    cursor.push(n.edge);
+    let test;
+    try { test=decide(n,commands-1,side===1?t:1-t); }
+    finally { cursor.pop(); }
     if (n.hi < -cap) n.hi=-limit;
     if (n.lo > cap) n.lo=limit;
     return test===undefined?undefined:side===1?test:!test;
@@ -652,5 +681,5 @@ export function certifyMove(sim,start,commands,budget=sim.cells.length**2*comman
   return {key:best.key,certified:gap===0,strict:roots.length===1 || second<lo(best),
     regret:Number.isSafeInteger(gap)?gap:Infinity,
     alternatives:roots.map(({key,lo,hi})=>({key,lower:lo,upper:hi})),
-    probes,...counts,edges:counts.edges+moves.size};
+    probes,...counts,replays:counts.replays+probes,edges:counts.edges+moves.size};
 }

@@ -33,30 +33,45 @@ export function reserveResponse(sim,x,focus=false) {
   const replies=start.phase==="action" ? [...sim.legal(start)].filter(([,e])=>e.j!==undefined) : [];
   const groups=new Map();
   const fixed=[{line:[],score:side*economy(start)}];
-  let calls=0, prefixes=0;
-  const step=(position,e)=>{
+  let calls=0, prefixes=0, loggedCells=0, boards=0;
+  function workspace(y) {
+    boards++;
+    return sim.cursor(y);
+  }
+  const initial=workspace(start);
+  function push(cursor,e) {
     calls++;
-    return sim.step(position,e);
-  };
+    const before=cursor.loggedCells;
+    cursor.push(e);
+    loggedCells+=cursor.loggedCells-before;
+    return cursor.position;
+  }
+  function single(cursor,e) {
+    push(cursor,e);
+    const score=side*cursor.economy;
+    cursor.pop();
+    return score;
+  }
   const worst=values=>values.reduce((a,b)=>a.score<=b.score?a:b);
-  const attacks=(y,j)=>y.phase==="action" ? [...sim.legal(y)].filter(([,e])=>
+  const attacks=(y,j)=>y.phase==="action" ? [...sim.legal(y,sim.adj[j])].filter(([,e])=>
     e.type==="attack-unit" && e.j===j) : [];
-  function evaluate(y,j,edges,line=[]) {
+  function evaluate(cursor,j,edges,line=[]) {
     const values=[];
     for (const [key,e] of edges) {
-      const z=step(y,e);
+      const z=push(cursor,e);
       const path=[...line,key];
-      values.push({line:path,score:side*economy(z)});
+      values.push({line:path,score:side*cursor.economy});
       if (focus && z.phase==="action" && z.t.a[j]*side>0) {
         const more=attacks(z,j);
-        if (more.length) values.push(evaluate(z,j,more,path));
+        if (more.length) values.push(evaluate(cursor,j,more,path));
       }
+      cursor.pop();
     }
     return worst(values);
   }
   for (const [key,e] of replies) {
     if (e.type!=="attack-unit") {
-      fixed.push({line:[key],score:side*economy(step(start,e))});
+      fixed.push({line:[key],score:single(initial,e)});
       continue;
     }
     if (!groups.has(e.j)) groups.set(e.j,{choices:new Set([0]),edges:[]});
@@ -65,24 +80,26 @@ export function reserveResponse(sim,x,focus=false) {
   // Probe maximum reinforcement. Any failed prefix feasible at a smaller
   // purchase must still fail here. Source losses change subsequent forces,
   // so discover each threshold on the actual post-retaliation board.
-  function discover(y,j,edges,choices,k) {
+  function discover(cursor,j,edges,choices,k) {
+    const y=cursor.position;
     for (const [,e] of edges) {
       const tie=Math.abs(y.t.a[e.i])-y.t.p[e.i]-Math.abs(y.t.a[j])+k;
       for (const v of [tie,tie+1]) if (v>0 && v<=budget) choices.add(v);
       if (focus && tie<k) {
-        const z=step(y,e);
+        const z=push(cursor,e);
         prefixes++;
-        if (z.phase==="action") discover(z,j,attacks(z,j),choices,k);
+        if (z.phase==="action") discover(cursor,j,attacks(z,j),choices,k);
+        cursor.pop();
       }
     }
   }
   const ceiling=worst(fixed);
   const levels=new Set([ceiling.score]);
   for (const [j,g] of groups) {
-    if (x.t.p[j]) discover(allocate(sim,x,[[j,budget]]),j,g.edges,g.choices,budget);
+    if (x.t.p[j]) discover(workspace(allocate(sim,x,[[j,budget]])),j,g.edges,g.choices,budget);
     g.rows=[...g.choices].sort((a,b)=>a-b).map(k=>{
-      const y=k ? allocate(sim,x,[[j,k]]) : start;
-      const row=evaluate(y,j,g.edges);
+      const cursor=k ? workspace(allocate(sim,x,[[j,k]])) : initial;
+      const row=evaluate(cursor,j,g.edges);
       levels.add(row.score);
       return {...row,k};
     });
@@ -107,12 +124,13 @@ export function reserveResponse(sim,x,focus=false) {
   }
   const {vector,cost}=realize(sorted[l]);
   const after=allocate(sim,x,vector);
+  const final=workspace(after);
   const witnesses=[{line:[],score:side*economy(after)}];
   for (const [key,e] of replies) if (e.type!=="attack-unit")
-    witnesses.push({line:[key],score:side*economy(step(after,e))});
-  for (const [j,g] of groups) witnesses.push(evaluate(after,j,g.edges));
+    witnesses.push({line:[key],score:single(final,e)});
+  for (const [j,g] of groups) witnesses.push(evaluate(final,j,g.edges));
   const witness=worst(witnesses);
   if (witness.score!==sorted[l]) throw Error("nonseparable response");
-  return {value:side*witness.score,vector,cost,line:witness.line,calls,prefixes,
+  return {value:side*witness.score,vector,cost,line:witness.line,calls,prefixes,loggedCells,boards,
     targets:groups.size,levels:sorted.length,replies:replies.length};
 }

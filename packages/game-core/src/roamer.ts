@@ -1,4 +1,5 @@
 import { createSupplyNetwork } from "./roamer-supply.js";
+import { createCursor } from "./roamer-cursor.js";
 import { attackExchange, movingStrength } from "./combat.js";
 import { neighbourIds } from "./topology.js";
 import type { GameState, CellId, PlayerId, MatchPhase } from "./state.js";
@@ -14,6 +15,7 @@ export interface RoamerBoard {
   readonly counter: Uint8Array;
 }
 
+type Touch = (k: number) => void;
 type Rules = NonNullable<GameState["settings"]["modRuleSet"]>;
 const decay = { amount: 1, minimumStrength: 1 };
 const maxStack = 0x7fffffff;
@@ -25,6 +27,15 @@ const supported = new Set(["core/plain", "core/stronghold", "core/ocean", "core/
  * Each instance owns its scratch queue. No search budgets or scoring here.
  */
 export function createRoamerBoard(state: GameState, standardRules: Rules) {
+  const board = boardKernel(state, standardRules);
+  return {
+    ...board,
+    apply: (t: RoamerBoard, i: number, j: number) => board.apply(t, i, j),
+    charge: (t: RoamerBoard, i: number, add = 1) => board.charge(t, i, add)
+  };
+}
+
+function boardKernel(state: GameState, standardRules: Rules) {
   const team = state.players[state.turn.currentPlayerId]?.teamId;
   const players = Object.values(state.players);
   const cells = Object.values(state.cells);
@@ -75,22 +86,25 @@ export function createRoamerBoard(state: GameState, standardRules: Rules) {
     return connect(t);
   }
 
-  function charge(t: RoamerBoard, i: number, add = 1): RoamerBoard {
+  function charge(t: RoamerBoard, i: number, add = 1, touch?: Touch): RoamerBoard {
     const v = t.a[i]! + add;
     if (!Number.isSafeInteger(v) || Math.abs(v) > maxStack || !t.p[i] || add * t.a[i]! < 0)
       throw new OutsideModel("Invalid reinforcement");
-    const a = t.a.slice();
+    touch?.(i);
+    const a = touch ? t.a : t.a.slice();
     a[i] = v;
-    return { ...t, a };
+    return touch ? t : { ...t, a };
   }
 
   const renew = (t: RoamerBoard): RoamerBoard => ({ ...t, spent: fresh(), counter: fresh() });
 
   // Precondition: the caller chose a legal edge of this board.
-  function apply(t: RoamerBoard, i: number, j: number): RoamerBoard {
-    const a = t.a.slice(), side = Math.sign(a[i]!), strength = Math.abs(a[i]!);
+  function apply(t: RoamerBoard, i: number, j: number, touch?: Touch): RoamerBoard {
+    touch?.(i);
+    touch?.(j);
+    const a = touch ? t.a : t.a.slice(), side = Math.sign(a[i]!), strength = Math.abs(a[i]!);
     const guard = Math.abs(a[j]!), force = strength - t.p[i]!;
-    const out = { a, p: t.p.slice(), spent: t.spent.slice(), counter: t.counter.slice() };
+    const out = touch ? t : { a, p: t.p.slice(), spent: t.spent.slice(), counter: t.counter.slice() };
     if (guard) {
       const live = !t.spent[j] && t.counter[j]! < (base[j] ? 6 : 1);
       if (live) out.counter[j] = t.counter[j]! + 1;
@@ -107,7 +121,7 @@ export function createRoamerBoard(state: GameState, standardRules: Rules) {
       a[i] = side * t.p[i]!;
       a[j] = side * movingStrength(strength, !!t.p[i], decay);
     }
-    update(t, out, i, j);
+    update(out, i, j, side, touch);
     if (a[j]! * side > 0) {
       out.spent[j] = Number(strength <= 1 || (sea[i] && !sea[j]) || (guard > 0 && !out.p[j])
         || adj[j]!.some(k => base[k] && a[k]! * side < 0));
@@ -140,7 +154,7 @@ export interface RoamerPosition {
   readonly winner: number;
   readonly funds: Record<number, number>;
 }
-type Edge =
+export type RoamerEdge =
   | { type: "end-action-phase" | "end-reinforcement-phase"; i?: never; j?: never }
   | { type: "reinforce-unit"; i: number; j?: never }
   | { type: "move-unit" | "attack-unit"; i: number; j: number };
@@ -156,7 +170,7 @@ export function createRoamerSimulation(state: GameState, standardRules: Rules) {
       || Object.values(state.players).some(p => !Number.isSafeInteger(p.reinforcementPoints) || p.reinforcementPoints < 0)) {
     throw new OutsideModel("Unsupported turn");
   }
-  const sim = createRoamerBoard(state, standardRules);
+  const sim = boardKernel(state, standardRules);
   const cells = [...sim.idx.keys()];
   const rootId = state.turn.currentPlayerId;
   const sign = (id: PlayerId) => id === rootId ? 1 : -1;
@@ -175,7 +189,7 @@ export function createRoamerSimulation(state: GameState, standardRules: Rules) {
     return [m.type, s.units[m.unitId]!.cellId, m.type === "move-unit" ? m.destinationId : m.type === "attack-unit" ? m.targetId : ""].join("|");
   };
   function legal({ t, phase, funds, side }: RoamerPosition, actionSources?: readonly number[]) {
-    const out = new Map<string, Edge>();
+    const out = new Map<string, RoamerEdge>();
     if (phase === "action") {
       out.set("end-action-phase", { type: "end-action-phase" });
       for (const { i, j } of sim.actions(t, side, false, actionSources)) {
@@ -190,33 +204,46 @@ export function createRoamerSimulation(state: GameState, standardRules: Rules) {
     }
     return out;
   }
-  const stop = (x: RoamerPosition): RoamerPosition => ({ ...x, phase: "reinforcement", t: { ...x.t, spent: new Uint8Array(sim.n) } });
-  const auto = (x: RoamerPosition) => sim.actions(x.t, x.side, true).length ? x : stop(x);
-  function step(x: RoamerPosition, { type, i, j }: Edge): RoamerPosition {
+  function reset(t: RoamerBoard, counters: boolean, touch?: Touch): RoamerBoard {
+    if (!touch) return counters ? sim.renew(t) : { ...t, spent: new Uint8Array(sim.n) };
+    for (const k of indices) {
+      if (!t.spent[k] && !(counters && t.counter[k])) continue;
+      touch(k);
+      t.spent[k] = 0;
+      if (counters) t.counter[k] = 0;
+    }
+    return t;
+  }
+  const stop = (x: RoamerPosition, touch?: Touch): RoamerPosition =>
+    ({ ...x, phase: "reinforcement", t: reset(x.t, false, touch) });
+  const auto = (x: RoamerPosition, touch?: Touch) =>
+    sim.actions(x.t, x.side, true).length ? x : stop(x, touch);
+  function advance(x: RoamerPosition, { type, i, j }: RoamerEdge, touch?: Touch): RoamerPosition {
     const { side, t } = x;
     if (x.phase === "action") {
-      if (type === "end-action-phase" && i === undefined && j === undefined) return stop(x);
+      if (type === "end-action-phase" && i === undefined && j === undefined) return stop(x, touch);
       if (i === undefined || j === undefined || type !== (t.a[j] ? "attack-unit" : "move-unit")
           || !sim.adj[i]?.includes(j) || t.a[i]! * side <= t.p[i]!
           || t.spent[i] || t.a[j]! * side > 0) throw new OutsideModel("Illegal action");
-      const next = sim.apply(t, i, j);
+      const next = sim.apply(t, i, j, touch);
       for (const loser of [side, -side]) {
         if (owns(next, loser)) continue;
         const funds = { ...x.funds };
         for (const k of indices) if (next.a[k]! * loser > 0) {
+          touch?.(k);
           next.a[k] = next.p[k] = next.spent[k] = 0;
           funds[loser] = 0;
         }
         return { ...x, t: next, funds, winner: -loser, phase: "finished" };
       }
-      return auto({ ...x, t: next });
+      return auto({ ...x, t: next }, touch);
     }
     const funds = { ...x.funds };
     if (x.phase !== "reinforcement") throw new OutsideModel("Terminal state");
     if (j !== undefined || (i === undefined ? type !== "end-reinforcement-phase"
         : type !== "reinforce-unit" || !funds[side] || !(t.a[i]! * side > 0)))
       throw new OutsideModel("Illegal reinforcement");
-    const next = i === undefined ? t : sim.charge(t, i, side);
+    const next = i === undefined ? t : sim.charge(t, i, side, touch);
     if (i !== undefined) {
       funds[side] = funds[side]! - 1;
       if (funds[side]) return { ...x, t: next, funds };
@@ -225,9 +252,11 @@ export function createRoamerSimulation(state: GameState, standardRules: Rules) {
     if (!Number.isSafeInteger(funds[-side]) || x.round >= Number.MAX_SAFE_INTEGER) {
       throw new OutsideModel("Turn overflow");
     }
-    return auto({ ...x, t: sim.renew(next), funds, side: -side, phase: "action",
-      round: x.round + Number(seats[-side]! <= seats[side]!) });
+    return auto({ ...x, t: reset(next, true, touch), funds, side: -side, phase: "action",
+      round: x.round + Number(seats[-side]! <= seats[side]!) }, touch);
   }
-  return { root, legal, key, step, cells, sign, income, adj: sim.adj, base: sim.base,
+  const step = (x: RoamerPosition, edge: RoamerEdge) => advance(x, edge);
+  const cursor = (start = root) => createCursor(start, advance);
+  return { root, legal, key, step, cursor, cells, sign, income, adj: sim.adj, base: sim.base,
     land: sim.land, sea: sim.sea };
 }

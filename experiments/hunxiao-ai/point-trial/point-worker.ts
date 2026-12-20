@@ -274,8 +274,8 @@ function distinctCount(){
 function analyze(){
  if(finished){publish();return}
  if(!cursor&&!active&&!branches[0]?.replyIndex)baseline=distinctCount()
- const horizon=batch===0?4:10;
- const until=performance.now()+125;
+ const horizon=Math.min(10,4+batch*2);
+ const until=performance.now()+100;
  do{
   const root=branches[cursor]
   const b=root.replies?.[root.replyIndex]??root

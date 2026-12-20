@@ -121,7 +121,7 @@ export function choosePointTurn(state, options) {
   if (options.inspect) {
     const pv = [];
     for (let r = result; r?.edge; r = r.child) pv.push(r.edge.plan);
-    options.inspect({ ...stats, nodes: sim.nodes, positions: table.size, depth: result?.depth ?? 0,
+    options.inspect({ ...stats, commutations: sim.stats.commutations, nodes: sim.nodes, positions: table.size, depth: result?.depth ?? 0,
       score: result?.score, pv });
   }
   if (!plan) return moves.get(-1) ?? options.legal[0];

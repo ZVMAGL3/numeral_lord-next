@@ -11,7 +11,7 @@ interface PointOptions {
   onPlan?: (plan: TurnPlan, alternatives: TurnPlan[]) => void;
   inspect?: (result: {
     depth: number; nodes: number; positions: number; hits: number; merged: number; reused: number;
-    cutoffs: number; score?: number; pv: TurnPlan[];
+    commutations: number; cutoffs: number; score?: number; pv: TurnPlan[];
   }) => void;
 }
 

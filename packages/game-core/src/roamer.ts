@@ -29,8 +29,19 @@ const supported = new Set(["core/plain", "core/stronghold", "core/ocean", "core/
  */
 export function createRoamerBoard(state: GameState, standardRules: Rules) {
   const board = boardKernel(state, standardRules);
+  // A caller may supply an exclusively owned destination. Never modify
+  // the parent or expose the kernel's mutable cursor through this API.
+  function applyInto(t: RoamerBoard, i: number, j: number, out: RoamerBoard) {
+    if (out.a === t.a || out.p === t.p || out.spent === t.spent || out.counter === t.counter)
+      throw new RangeError("Transition destination aliases its parent");
+    out.a.set(t.a);
+    out.p.set(t.p);
+    out.spent.set(t.spent);
+    out.counter.set(t.counter);
+    return board.apply(out, i, j, undefined, true);
+  }
   return {
-    ...board,
+    ...board, applyInto,
     apply: (t: RoamerBoard, i: number, j: number) => board.apply(t, i, j),
     charge: (t: RoamerBoard, i: number, add = 1) => board.charge(t, i, add)
   };
@@ -100,12 +111,12 @@ function boardKernel(state: GameState, standardRules: Rules) {
   const renew = (t: RoamerBoard): RoamerBoard => ({ ...t, spent: fresh(), counter: fresh() });
 
   // Precondition: the caller chose a legal edge of this board.
-  function apply(t: RoamerBoard, i: number, j: number, touch?: Touch): RoamerBoard {
+  function apply(t: RoamerBoard, i: number, j: number, touch?: Touch, inPlace = !!touch): RoamerBoard {
     touch?.(i);
     touch?.(j);
-    const a = touch ? t.a : t.a.slice(), side = Math.sign(a[i]!), strength = Math.abs(a[i]!);
+    const a = inPlace ? t.a : t.a.slice(), side = Math.sign(a[i]!), strength = Math.abs(a[i]!);
     const guard = Math.abs(a[j]!);
-    const out = touch ? t : { a, p: t.p.slice(), spent: t.spent.slice(), counter: t.counter.slice() };
+    const out = inPlace ? t : { a, p: t.p.slice(), spent: t.spent.slice(), counter: t.counter.slice() };
     const live = guard > 0 && !t.spent[j] && t.counter[j]! < (base[j] ? 6 : 1);
     if (live) out.counter[j] = t.counter[j]! + 1;
     const result = resolveTransfer(strength, !!t.p[i], decay, guard, true, live);

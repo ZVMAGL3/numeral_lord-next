@@ -2,32 +2,55 @@
 // one choice per total allocation (including zero). Different purchase
 // orders of the same allocation are never expanded separately.
 export function topAllocations(rows, funds, k, valid = () => true) {
-  let dp = Array.from({ length: funds + 1 }, () => []);
-  dp[0].push({ value: 0 });
-  for (const { i, gain } of rows) {
+  if (!rows.length) return funds ? [] : [[]];
+  if (!k) return [];
+  // Rolling scores and packed predecessor indices. For tied scores keep
+  // the first k in ascending spend and previous-rank order.
+  const stride = (funds + 1) * k;
+  const take = new Uint32Array(rows.length * stride);
+  let prev = new Float64Array(stride), next = new Float64Array(stride);
+  prev.fill(-Infinity);
+  prev[0] = 0;
+  for (let r = 0; r < rows.length; r++) {
     if (!valid()) return [];
-    const next = Array.from({ length: funds + 1 }, () => []);
-    for (let b = 0; b <= funds; b++) {
-      const best = next[b];
-      for (let x = 0; x <= b; x++) {
-        for (const prev of dp[b - x]) {
-          const value = prev.value + gain[x];
-          if (best.length === k && best[k - 1].value >= value) break;
-          let j = best.length;
-          while (j && best[j - 1].value < value) j--;
-          best.splice(j, 0, { value, prev, i, x });
-          if (best.length > k) best.pop();
+    next.fill(-Infinity);
+    const gain = rows[r].gain, offset = r * stride;
+    const start = r === rows.length - 1 ? funds : 0;
+    for (let b = start; b <= funds; b++) {
+      const lo = b * k, hi = lo + k - 1;
+      for (let x = r ? 0 : b; x <= b; x++) {
+        const base = (b - x) * k;
+        for (let rank = 0; rank < k; rank++) {
+          const value = prev[base + rank] + gain[x];
+          if (value <= next[hi]) break;
+          let j = hi;
+          while (j > lo && next[j - 1] < value) {
+            next[j] = next[j - 1];
+            take[offset + j] = take[offset + j - 1];
+            j--;
+          }
+          next[j] = value;
+          take[offset + j] = base + rank;
         }
       }
     }
-    dp = next;
+    const tmp = prev;
+    prev = next;
+    next = tmp;
   }
-  return dp[funds].map(end => {
+  const plans = [];
+  for (let end = funds * k; end < stride && prev[end] > -Infinity; end++) {
     const plan = [];
-    for (let row = end; row.prev; row = row.prev)
-      for (let n = 0; n < row.x; n++) plan.push(row.i);
-    return plan;
-  });
+    let index = end;
+    for (let r = rows.length - 1; r >= 0; r--) {
+      const parent = take[r * stride + index];
+      const x = Math.floor(index / k) - Math.floor(parent / k);
+      for (let j = 0; j < x; j++) plan.push(rows[r].i);
+      index = parent;
+    }
+    plans.push(plan);
+  }
+  return plans;
 }
 
 // Approximate the next income boundary in soldier units. A stack can use

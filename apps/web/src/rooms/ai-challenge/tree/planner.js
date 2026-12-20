@@ -18,10 +18,17 @@ export function planner(state, options = {}) {
   const stats = { mergedPurchases: 0, chargeHits: 0, edgeHits: 0, transpositions: 0, scoreHits: 0, deployments: 0, deploymentHits: 0,
     cuts: 0, cutHits: 0, inferred: 0, inferenceHits: 0, expansionHits: 0 };
   let nodes = 0;
+  // Count logical edges, including commutations, so a fixed budget keeps
+  // identical beam boundaries and ordering across implementations.
+  stats.commutations = 0;
+  function commuted() {
+    nodes++;
+    stats.commutations++;
+  }
   function valid(limit) { return nodes < limit && performance.now() < deadline; }
   // Alternative allocations frequently share a purchase prefix.
   // Cache the immutable transition, not the preference or remaining balance.
-  const purchases = new WeakMap();
+  let purchases = new WeakMap();
   function charge(t, i, add = 1) {
     let row = purchases.get(t);
     if (!row) purchases.set(t, row = new Map());
@@ -35,12 +42,23 @@ export function planner(state, options = {}) {
     row.set(key, after);
     return after;
   }
-  function apply(t, i, j) {
+  function apply(t, i, j, out) {
     nodes++;
-    return board.apply(t, i, j);
+    if (!out) return board.apply(t, i, j);
+    replies.delete(out);
+    return board.applyInto(t, i, j, out);
   }
   const code = m => m.unitId ? idx.get(state.units[m.unitId].cellId) * n + (m.type === "reinforce-unit" ? idx.get(state.units[m.unitId].cellId) : idx.get(m.destinationId ?? m.targetId)) : -1;
   const actions = board.actions;
+  function alive(t) {
+    let own = false, rival = false;
+    for (const i of hubs) {
+      if (t.a[i] > 0) own = true;
+      if (t.a[i] < 0) rival = true;
+      if (own && rival) return true;
+    }
+    return false;
+  }
   // Forecast one payment and the observed probability of losing supply.
   function evaluate(t, side) {
     if (!hubs.some(i => t.a[i] > 0)) return -Infinity;
@@ -159,7 +177,7 @@ export function planner(state, options = {}) {
   // Charging and renewing preserve the same power array and occupancy.
   // Other transitions create a fresh array. Threats additionally depend on
   // enemy strengths, so only share them within one friendly buying phase.
-  const cutsByGrid = new WeakMap(), contexts = new WeakMap();
+  let cutsByGrid = new WeakMap(), contexts = new WeakMap();
   function cuts(t) {
     if (cutsByGrid.has(t.p)) {
       stats.cutHits++;
@@ -187,6 +205,15 @@ export function planner(state, options = {}) {
   // the search on the first capture, hiding attacks through vacated cells.
   // Only the force and path transfer to other allocations, never the score.
   const replies = new WeakMap();
+  // State and power arrays are recycled between expansions. Caches keyed
+  // by these identities must expire before the next graph writes a slot.
+  function beginGraph() {
+    purchases = new WeakMap();
+    cutsByGrid = new WeakMap();
+    contexts = new WeakMap();
+    return pool;
+  }
+  const pool = [];
   function defense(t, side, funds, limit, ctx) {
     if (ctx.guard?.t === t && ctx.guard.funds === funds) return ctx.guard;
     const force = fresh(), paths = [];
@@ -215,5 +242,5 @@ export function planner(state, options = {}) {
     }
     return guard;
   }
-  return { root, stats, cuts, deployment, defense, replies, valid, charge, renew, apply, code, actions, evaluate, finish, n, adj, land, base, sea, idx, budget, get nodes() { return nodes; } };
+  return { root, stats, commuted, beginGraph, alive, pointsOnly: options.pointsOnly, cuts, deployment, defense, replies, valid, charge, renew, apply, code, actions, evaluate, finish, n, adj, land, base, sea, idx, budget, get nodes() { return nodes; } };
 }

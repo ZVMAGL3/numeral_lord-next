@@ -40,7 +40,7 @@ function beamSearch(sim, t, side, limit, width, depth, rootFilter, order, graph 
       }
       const count = Math.min(moves.length, Math.ceil((limit - sim.nodes) / (active.length - h)));
       for (let k = 0; k < count && sim.valid(limit); k++) {
-        const m = moves[k], next = graph.step(row.t, m);
+        const m = moves[k], next = graph.step(row.t, m, row.parent?.t, row.code);
         if (seen.has(next))
           continue;
         seen.add(next);
@@ -77,7 +77,7 @@ export function plans(sim, t, side, funds, limit, width, root, capacity = width 
       return [{ t: after, first: win[0], moves: win, buys: [], winner: side }];
     }
   }
-  const graph = actionGraph(sim, side);
+  const graph = actionGraph(sim, side, sim.beginGraph());
   const lines = action
     ? beamSearch(sim, t, side, Math.floor(sim.nodes + (finishLimit - sim.nodes) * 0.65), width, sim.n, root?.moves, root?.hints, graph).lines
     : [{ t, score: 0, moves: [] }];
@@ -98,11 +98,19 @@ export function plans(sim, t, side, funds, limit, width, root, capacity = width 
     }
     lines.sort((a, b) => b.score - a.score);
   }
+  // Pooled snapshots expire on the next expansion. Keep only handoffs
+  // and their tactical witnesses in the persistent cross-turn graph.
+  function persist(t) {
+    const copy = { a: t.a.slice(), p: t.p.slice(), spent: t.spent.slice(), counter: t.counter.slice() };
+    const paths = sim.replies.get(t);
+    if (paths) sim.replies.set(copy, paths);
+    return copy;
+  }
   const distinct = new Map();
   for (const line of lines) {
     const first = line.moves[0] ?? -1;
     if (action && root && !root.moves.has(first)) continue;
-    if (line.score === Infinity) return [{ t: line.t, first, moves: line.moves, buys: [], winner: side }];
+    if (line.score === Infinity) return [{ t: persist(line.t), first, moves: line.moves, buys: [], winner: side }];
     if (!distinct.has(first)) distinct.set(first, line);
     if (distinct.size === width) break;
   }
@@ -124,7 +132,7 @@ export function plans(sim, t, side, funds, limit, width, root, capacity = width 
       if (!line.moves.length || !sim.valid(cap)) continue;
       const tail = beamSearch(sim, line.t, side, cap, 1, sim.n, undefined, undefined, graph).top;
       const moves = line.moves.concat(tail.moves);
-      if (tail.score === Infinity) return [{ t: tail.t, first: moves[0], moves, buys: [], winner: side }];
+      if (tail.score === Infinity) return [{ t: persist(tail.t), first: moves[0], moves, buys: [], winner: side }];
       distinct.set(key, { t: tail.t, moves });
     }
   }
@@ -133,7 +141,7 @@ export function plans(sim, t, side, funds, limit, width, root, capacity = width 
     const key = board.a.join(",");
     if (seen.has(key)) return;
     seen.add(key);
-    candidates.push({ t: board, first, moves, buys, winner: 0 });
+    candidates.push({ t: persist(board), first, moves, buys, winner: 0 });
   }
   // Interleave independent action lines before spending the remaining
   // budget on the next best allocations for each line.

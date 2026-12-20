@@ -72,54 +72,44 @@ export interface MatchStartResult {
 
 export interface Draft {
   readonly state: GameState;
-  units: Record<UnitId, UnitState>;
-  cells: GameState["cells"] extends Readonly<Record<CellId, infer Cell>>
-    ? Record<CellId, Cell>
-    : never;
-  players: Record<PlayerId, PlayerState>;
+  units: GameState["units"];
+  cells: GameState["cells"];
+  players: GameState["players"];
   turn: GameState["turn"];
   result?: MatchResult | undefined;
 }
 
-// Settlement reads the committed snapshot until a penalty or elimination
-// writes a table. Turn and result are always replaced as whole values.
-export function settlementDraft(state: GameState): Draft {
+// Only the table being changed detaches from the immutable parent.
+// Rows and turn metadata are immutable values: replace, never mutate.
+export function createDraft(state: GameState): Draft {
   return { state, units: state.units, cells: state.cells, players: state.players,
     turn: state.turn, result: state.result };
 }
 
-export function detachUnits(draft: Draft): void {
+export function writeUnits(draft: Draft): Record<UnitId, UnitState> {
   if (draft.units === draft.state.units) draft.units = { ...draft.units };
+  return draft.units;
+}
+
+export function writeCells(draft: Draft): Record<CellId, MapCell> {
+  if (draft.cells === draft.state.cells) draft.cells = { ...draft.cells };
+  return draft.cells;
+}
+
+export function writePlayers(draft: Draft): Record<PlayerId, PlayerState> {
+  if (draft.players === draft.state.players) draft.players = { ...draft.players };
+  return draft.players;
 }
 
 export function removeUnit(draft: Draft, unitId: UnitId): void {
   const unit = draft.units[unitId];
   if (!unit) return;
-  detachUnits(draft);
-  if (draft.cells === draft.state.cells) draft.cells = { ...draft.cells };
   const cell = draft.cells[unit.cellId];
-  if (cell?.unitId === unitId) draft.cells[unit.cellId] = withCellUnit(cell, undefined);
-  delete draft.units[unitId];
+  if (cell?.unitId === unitId) writeCells(draft)[unit.cellId] = withCellUnit(cell, undefined);
+  delete writeUnits(draft)[unitId];
   draft.turn = {
     ...draft.turn,
     exhaustedUnitIds: draft.turn.exhaustedUnitIds.filter((id) => id !== unitId)
-  };
-}
-
-export function createDraft(state: GameState): Draft {
-  return {
-    state,
-    units: { ...state.units },
-    cells: { ...state.cells },
-    players: { ...state.players },
-    turn: {
-      ...state.turn,
-      exhaustedUnitIds: [...state.turn.exhaustedUnitIds],
-      counterattacksUsed: { ...state.turn.counterattacksUsed }
-    },
-    result: state.result
-      ? { ...state.result, winningTeamIds: [...state.result.winningTeamIds] }
-      : undefined
   };
 }
 

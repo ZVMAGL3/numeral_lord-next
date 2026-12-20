@@ -1,6 +1,7 @@
+import { executeTransition, type CommandAdapter, nextRound, purchasePoint } from "./turn-rules.js";
 import { createSupplyNetwork } from "./roamer-supply.js";
 import { createCursor } from "./roamer-cursor.js";
-import { attackExchange, movingStrength } from "./combat.js";
+import { resolveTransfer } from "./combat.js";
 import { neighbourIds } from "./topology.js";
 import type { GameState, CellId, PlayerId, MatchPhase } from "./state.js";
 import type { GameIntent } from "./simulation.js";
@@ -103,24 +104,14 @@ function boardKernel(state: GameState, standardRules: Rules) {
     touch?.(i);
     touch?.(j);
     const a = touch ? t.a : t.a.slice(), side = Math.sign(a[i]!), strength = Math.abs(a[i]!);
-    const guard = Math.abs(a[j]!), force = strength - t.p[i]!;
+    const guard = Math.abs(a[j]!);
     const out = touch ? t : { a, p: t.p.slice(), spent: t.spent.slice(), counter: t.counter.slice() };
-    if (guard) {
-      const live = !t.spent[j] && t.counter[j]! < (base[j] ? 6 : 1);
-      if (live) out.counter[j] = t.counter[j]! + 1;
-      const hit = attackExchange(force, guard, live);
-      if (hit.captured) {
-        a[i] = side * t.p[i]!;
-        a[j] = side * hit.arrival;
-      } else {
-        a[j] = -side * hit.remaining;
-        if (hit.retaliates) a[i] = 0;
-        else out.spent[i] = 1;
-      }
-    } else {
-      a[i] = side * t.p[i]!;
-      a[j] = side * movingStrength(strength, !!t.p[i], decay);
-    }
+    const live = guard > 0 && !t.spent[j] && t.counter[j]! < (base[j] ? 6 : 1);
+    if (live) out.counter[j] = t.counter[j]! + 1;
+    const result = resolveTransfer(strength, !!t.p[i], decay, guard, true, live);
+    a[i] = side * result.source;
+    a[j] = side * (result.arrival - result.remaining);
+    if (result.remaining && !result.retaliates) out.spent[i] = 1;
     update(out, i, j, side, touch);
     if (a[j]! * side > 0) {
       out.spent[j] = Number(strength <= 1 || (sea[i] && !sea[j]) || (guard > 0 && !out.p[j])
@@ -218,42 +209,62 @@ export function createRoamerSimulation(state: GameState, standardRules: Rules) {
     ({ ...x, phase: "reinforcement", t: reset(x.t, false, touch) });
   const auto = (x: RoamerPosition, touch?: Touch) =>
     sim.actions(x.t, x.side, true).length ? x : stop(x, touch);
-  function advance(x: RoamerPosition, { type, i, j }: RoamerEdge, touch?: Touch): RoamerPosition {
+  type Context = { x: RoamerPosition; touch: Touch | undefined };
+  function handoff(x: RoamerPosition, touch?: Touch): RoamerPosition {
     const { side, t } = x;
-    if (x.phase === "action") {
-      if (type === "end-action-phase" && i === undefined && j === undefined) return stop(x, touch);
+    const funds = { ...x.funds };
+    funds[-side] = funds[-side]! + income(t, -side);
+    if (!Number.isSafeInteger(funds[-side]) || x.round >= Number.MAX_SAFE_INTEGER)
+      throw new OutsideModel("Turn overflow");
+    return { ...x, t: reset(t, true, touch), funds, side: -side, phase: "action",
+      round: nextRound(x.round, seats[side]!, seats[-side]!) };
+  }
+
+  const compact: CommandAdapter<Context, RoamerEdge, RoamerPosition> = {
+    invalid() { throw new OutsideModel("Wrong phase"); },
+    stop({ x, touch }, edge) {
+      if (edge.i !== undefined || edge.j !== undefined) throw new OutsideModel("Illegal stop");
+      return stop(x, touch);
+    },
+    action({ x, touch }, { type, i, j }) {
+      const { t, side } = x;
       if (i === undefined || j === undefined || type !== (t.a[j] ? "attack-unit" : "move-unit")
           || !sim.adj[i]?.includes(j) || t.a[i]! * side <= t.p[i]!
           || t.spent[i] || t.a[j]! * side > 0) throw new OutsideModel("Illegal action");
-      const next = sim.apply(t, i, j, touch);
-      for (const loser of [side, -side]) {
-        if (owns(next, loser)) continue;
-        const funds = { ...x.funds };
-        for (const k of indices) if (next.a[k]! * loser > 0) {
+      return { ...x, t: sim.apply(t, i, j, touch) };
+    },
+    purchase({ x, touch }, { i, j }, changeSeat) {
+      const { t, side } = x;
+      if (j !== undefined || i === undefined || !x.funds[side] || !(t.a[i]! * side > 0))
+        throw new OutsideModel("Illegal reinforcement");
+      const strength = side * t.a[i]!;
+      const purchase = purchasePoint(strength, x.funds[side]!);
+      const next = sim.charge(t, i, side * (purchase.strength - strength), touch);
+      const bought = { ...x, t: next, funds: { ...x.funds, [side]: purchase.points } };
+      return changeSeat ? handoff(bought, touch) : bought;
+    },
+    handoff({ x, touch }, edge) {
+      if (edge.i !== undefined || edge.j !== undefined) throw new OutsideModel("Illegal handoff");
+      return handoff(x, touch);
+    },
+    settle({ touch }, edge, result) {
+      if (result.phase !== "action") return result;
+      const { side, t } = result;
+      if (edge.type === "attack-unit") for (const loser of [side, -side]) {
+        if (owns(t, loser)) continue;
+        const funds = { ...result.funds };
+        for (const k of indices) if (t.a[k]! * loser > 0) {
           touch?.(k);
-          next.a[k] = next.p[k] = next.spent[k] = 0;
+          t.a[k] = t.p[k] = t.spent[k] = 0;
           funds[loser] = 0;
         }
-        return { ...x, t: next, funds, winner: -loser, phase: "finished" };
+        return { ...result, funds, winner: -loser, phase: "finished" };
       }
-      return auto({ ...x, t: next }, touch);
+      return auto(result, touch);
     }
-    const funds = { ...x.funds };
-    if (x.phase !== "reinforcement") throw new OutsideModel("Terminal state");
-    if (j !== undefined || (i === undefined ? type !== "end-reinforcement-phase"
-        : type !== "reinforce-unit" || !funds[side] || !(t.a[i]! * side > 0)))
-      throw new OutsideModel("Illegal reinforcement");
-    const next = i === undefined ? t : sim.charge(t, i, side, touch);
-    if (i !== undefined) {
-      funds[side] = funds[side]! - 1;
-      if (funds[side]) return { ...x, t: next, funds };
-    }
-    funds[-side] = funds[-side]! + income(next, -side);
-    if (!Number.isSafeInteger(funds[-side]) || x.round >= Number.MAX_SAFE_INTEGER) {
-      throw new OutsideModel("Turn overflow");
-    }
-    return auto({ ...x, t: reset(next, true, touch), funds, side: -side, phase: "action",
-      round: x.round + Number(seats[-side]! <= seats[side]!) }, touch);
+  };
+  function advance(x: RoamerPosition, edge: RoamerEdge, touch?: Touch) {
+    return executeTransition(compact, { x, touch }, edge, x.phase, x.funds[x.side]!);
   }
   const step = (x: RoamerPosition, edge: RoamerEdge) => advance(x, edge);
   const cursor = (start = root) => createCursor(start, advance);

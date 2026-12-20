@@ -1,5 +1,5 @@
 import { coreTerrainCatalog, coreTerrainMod, coreMatchConditionCatalog, coreUnitCatalog } from "@numeral-lord/core-content";
-import { createRoamerSimulation, OutsideModel, applyIntent, getLegalIntents, type GameState, type TerrainCatalog } from "@numeral-lord/game-core";
+import { createRoamerSimulation, OutsideModel, createCommandCursor, type GameState, type TerrainCatalog } from "@numeral-lord/game-core";
 import { chooseAiIntent as genericSearch } from "./search";
 import weightsUrl from "./web-policy.bin?url";
 import { BOARD_COLUMNS, BOARD_ROWS, encodePosition } from "./encode-position";
@@ -24,13 +24,15 @@ function loadPolicy() {
 
 export async function chooseChallengeMove(state: GameState, terrains: TerrainCatalog) {
   let started = performance.now();
-  const legal = getLegalIntents(state, terrains, coreUnitCatalog);
+  const branch = createCommandCursor(state, terrains, coreUnitCatalog, coreMatchConditionCatalog);
+  const legal = branch.legal();
   if (legal.length <= 1) return legal[0];
 
   const team = state.players[state.turn.currentPlayerId]?.teamId;
   const safe = legal.filter((intent) => {
-    const result = applyIntent(state, intent, "ai-challenge-root", terrains, coreUnitCatalog, coreMatchConditionCatalog);
+    const result = branch.pushIntent(intent, "ai-challenge-root");
     if (!result.accepted) return false;
+    branch.pop();
     const winners = result.state.result?.winningTeamIds;
     return result.state.turn.phase !== "finished" || !winners?.length || winners.some((winner) => winner === team);
   });

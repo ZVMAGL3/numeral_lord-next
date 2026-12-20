@@ -1,8 +1,11 @@
+import { nextRound, purchasePoint } from "./turn-rules.js";
 import { getMatchTerrainCapability, type MatchConditionCatalog, type TerrainCatalog } from "./content.js";
 import { getPoweredUnitIds } from "./power.js";
 import { matchesSpatialPredicate, type SpatialPredicate } from "./spatial-pattern.js";
+import type { GameCommand } from "./commands.js";
+import { getReinforceableUnitIds } from "./action-rules.js";
 import type { GameState, PlayerId, PlayerState, TeamId } from "./state.js";
-import { asDraftState, removeUnit, requireTerrain, type Draft, type GameEvent } from "./transition.js";
+import { createDraft, writeUnits, fail, succeed, type CommandResult, asDraftState, writePlayers, removeUnit, requireTerrain, type Draft, type GameEvent } from "./transition.js";
 
 /** Built-in fallback keeps existing maps playable without a content package. */
 const DEFAULT_MATCH_CONDITIONS: MatchConditionCatalog = {
@@ -70,7 +73,7 @@ export function grantReinforcementIncome(
 ): void {
   const income = calculateReinforcementIncome(asDraftState(draft), player.id, terrains);
   if (income > 0) {
-    draft.players[player.id] = {
+    writePlayers(draft)[player.id] = {
       ...(draft.players[player.id] ?? player),
       reinforcementPoints: (draft.players[player.id] ?? player).reinforcementPoints + income
     };
@@ -117,7 +120,7 @@ export function startNextActionPhase(
   draft.turn = {
     phase: "action",
     currentPlayerId: next.id,
-    round: next.seat <= current.seat ? draft.turn.round + 1 : draft.turn.round,
+    round: nextRound(draft.turn.round, current.seat, next.seat),
     exhaustedUnitIds: [],
     counterattacksUsed: {}
   };
@@ -148,8 +151,7 @@ export function resolveMatchConditions(
         .map((unit) => unit.id);
       if (!player || ownedUnitIds.length === 0) continue;
       for (const unitId of ownedUnitIds) removeUnit(draft, unitId);
-      if (draft.players === draft.state.players) draft.players = { ...draft.players };
-      draft.players[playerId] = { ...player, reinforcementPoints: 0 };
+      writePlayers(draft)[playerId] = { ...player, reinforcementPoints: 0 };
       events.push({ type: "player-eliminated", message: `${player.displayName} 失去全部据点，其余单位阵亡。` });
     }
   }
@@ -170,4 +172,55 @@ export function resolveMatchConditions(
         ?? `队伍 ${effect.finish.winningTeamIds[0] ?? "无"} 获胜。`
     });
   }
+}
+
+export function reinforceUnit(
+  state: GameState,
+  command: Extract<GameCommand, { type: "reinforce-unit" }>,
+  terrains: TerrainCatalog,
+  handoff: boolean
+): CommandResult {
+  const unit = state.units[command.unitId];
+  if (!unit) return fail(state, "unknown-unit", "找不到要强化的单位。");
+  if (unit.ownerId !== command.actorId) return fail(state, "not-unit-owner", "只能给自己的单位投入点数。");
+  const player = state.players[command.actorId];
+  if (!player || player.reinforcementPoints < 1) {
+    return fail(state, "insufficient-points", "没有可用点数。");
+  }
+  if (!getReinforceableUnitIds(state, terrains).has(unit.id)) {
+    return fail(state, "unit-not-powered", "游兵不能投入点数；请先连接到据点。");
+  }
+
+  const draft = createDraft(state);
+  const purchase = purchasePoint(unit.strength, player.reinforcementPoints);
+  writeUnits(draft)[unit.id] = { ...unit, strength: purchase.strength };
+  writePlayers(draft)[player.id] = { ...player, reinforcementPoints: purchase.points };
+  const events: GameEvent[] = [{
+    type: "unit-reinforced",
+    message: `${player.displayName} 为单位投入了 1 点。`
+  }];
+  if (handoff) advanceTurnIfNoReinforcementPoints(draft, terrains, events);
+  return succeed(draft, events);
+}
+
+export function endActionPhase(state: GameState): CommandResult {
+  const current = state.players[state.turn.currentPlayerId];
+  if (!current) return fail(state, "not-current-player", "找不到当前行动玩家。");
+
+  const draft = createDraft(state);
+  const events: GameEvent[] = [
+    { type: "action-phase-ended", message: `${current.displayName} 结束了行动回合。` }
+  ];
+  enterReinforcementPhase(draft, events);
+  return succeed(draft, events);
+}
+
+export function endReinforcementPhase(state: GameState, terrains: TerrainCatalog): CommandResult {
+  const current = state.players[state.turn.currentPlayerId];
+  if (!current) return fail(state, "not-current-player", "找不到当前行动玩家。");
+
+  const draft = createDraft(state);
+  const events: GameEvent[] = [{ type: "reinforcement-phase-ended", message: `${current.displayName} 结束了加点回合。` }];
+  startNextActionPhase(draft, terrains, events);
+  return succeed(draft, events);
 }

@@ -5,8 +5,8 @@ import { TEST_MAP_CODE } from "../../core-content/test-fixtures/maps.js";
 import { coreTerrainCatalog, coreTerrainMod } from "../../core-content/src/terrains.js";
 import { desertTerrainCatalog, DESERT_TERRAIN_ID } from "../../desert-terrain-mod/src/index.js";
 import { oilFieldMod, oilFieldTerrainCatalog } from "../../oil-field-mod/src/index.js";
-import { applyCommand, calculateReinforcementIncome, canCounterattack, finishMatch, getActionableUnitIds, getLegalActionDestinationIds, getPotentiallyActionableUnitIds, getPoweredUnitIds, getReinforceableUnitIds, startMatch } from "./engine.js";
-import { applyIntent, getLegalIntents } from "./simulation.js";
+import { POWER_NETWORK_PATTERN, applyCommand, calculateReinforcementIncome, canCounterattack, finishMatch, getActionableUnitIds, getLegalActionDestinationIds, getPotentiallyActionableUnitIds, getPoweredUnitIds, getReinforceableUnitIds, startMatch } from "./engine.js";
+import { applyIntent, createCommandCursor, getLegalIntents } from "./simulation.js";
 import { applyModRules } from "./mod-rules.js";
 import * as spatialPatterns from "./spatial-pattern.js";
 import type { ModRuleDefinition } from "./mod-rules.js";
@@ -2019,4 +2019,65 @@ describe("core turn rules", () => {
     expect(finished.result).toEqual({ winningTeamIds: [], message: "局时耗尽，本局结束。" });
     expect(finishMatch(finished, "不能覆盖")).toBe(finished);
   });
+});
+
+describe("authoritative command branches", () => {
+  it("shares untouched tables and restores exact parents on undo and rejection", () => {
+    const root = startMatch(fixture(), terrains, unitCatalog).state;
+    const before = structuredClone(root);
+    const powered = getPoweredUnitIds(root, terrains);
+    const branch = createCommandCursor(root, terrains, unitCatalog);
+    const result = branch.pushIntent({ type: "end-action-phase" }, "phase");
+    expect(result.accepted).toBe(true);
+    const phase = branch.state;
+    expect(getPoweredUnitIds(phase, terrains)).toBe(powered);
+    expect(phase.cells).toBe(root.cells);
+    expect(phase.players).toBe(root.players);
+    expect(phase.units).toBe(root.units);
+    expect(branch.push({}).accepted).toBe(false);
+    expect(branch.state).toBe(phase);
+    expect(branch.depth).toBe(1);
+    const buy = branch.legal().find(a => a.type === "reinforce-unit")!;
+    expect(branch.pushIntent(buy, "buy").accepted).toBe(true);
+    expect(getPoweredUnitIds(branch.state, terrains)).toBe(powered);
+    expect(branch.state.cells).toBe(phase.cells);
+    expect(branch.state.players).not.toBe(phase.players);
+    expect(branch.state.units).not.toBe(phase.units);
+    expect(branch.pop()).toBe(phase);
+    expect(branch.pop()).toBe(root);
+    expect(() => branch.pop()).toThrow(RangeError);
+    expect(root).toEqual(before);
+  });
+
+  it("replays all legal siblings after a phase change including Mod reactions", () => {
+    const root = withCoreTerrainRules(fixture());
+    const branch = createCommandCursor(root, terrains, unitCatalog);
+    function visit(left: number) {
+      const prior = branch.state;
+      const snapshot = structuredClone(prior);
+      for (const intent of branch.legal()) {
+        const result = branch.pushIntent(intent, "branch");
+        expect(result).toEqual(applyIntent(prior, intent, "branch", terrains, unitCatalog));
+        expect(result.accepted).toBe(true);
+        if (left > 1) visit(left - 1);
+        expect(branch.pop()).toBe(prior);
+        expect(prior).toEqual(snapshot);
+      }
+    }
+    visit(2);
+  });
+});
+
+it("does not inherit power across a custom network or a changed terrain catalog", () => {
+  const root = fixture();
+  const custom = { ...root, settings: { ...root.settings, modRuleSet: {
+    patterns: [{ ...POWER_NETWORK_PATTERN, id: "test/network" }], rules: []
+  } } };
+  const initial = getPoweredUnitIds(custom, terrains);
+  const branch = createCommandCursor(custom, terrains, unitCatalog);
+  expect(branch.pushIntent({ type: "end-action-phase" }, "stop").accepted).toBe(true);
+  expect(getPoweredUnitIds(branch.state, terrains)).toEqual(initial);
+  expect(getPoweredUnitIds(branch.state, terrains)).not.toBe(initial);
+  const alternative = { ...terrains, stronghold: terrains.plain! };
+  expect(getPoweredUnitIds(branch.state, alternative).size).toBe(0);
 });

@@ -1,3 +1,4 @@
+import { supplyComponent } from "./supply-graph.js";
 import type { RoamerBoard } from "./roamer.js";
 
 /** Per-simulation scratch space. No mutable traversal state lives on a position. */
@@ -35,24 +36,18 @@ export function createSupplyNetwork(
     const { a, p, spent } = out;
     p[removed] = 0;
     let end = 0;
+    const claim = (k: number) => {
+      if (!p[k] || visited[k] || a[k]! * side <= 0) return false;
+      visited[k] = 1;
+      return true;
+    };
     for (const seed of adj[removed]!) {
-      if (!p[seed] || visited[seed] || a[seed]! * side <= 0) continue;
       const start = end;
-      queue[end++] = seed;
-      visited[seed] = 1;
-      let anchored = false;
-      for (let h = start; h < end; h++) {
-        const k = queue[h]!;
-        if (base[k]) anchored = true;
-        for (const next of adj[k]!) {
-          if (visited[next] || !p[next] || a[next]! * side <= 0) continue;
-          visited[next] = 1;
-          queue[end++] = next;
-        }
-      }
+      const component = supplyComponent(seed, queue, start, claim, k => adj[k]!, k => base[k]!);
+      end = component.end;
       // All members of an isolated component lose one simultaneously.
       // Removing its zero stacks cannot break another powered component.
-      if (!anchored) for (let h = start; h < end; h++) {
+      if (!component.anchored) for (let h = start; h < end; h++) {
         const k = queue[h]!;
         touch?.(k);
         p[k] = 0;

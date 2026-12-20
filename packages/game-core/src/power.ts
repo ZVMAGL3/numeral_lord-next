@@ -1,8 +1,9 @@
+import { supplyComponent } from "./supply-graph.js";
 import { hasTerrainCapability, type TerrainCatalog } from "./content.js";
 import type { GameState, UnitId } from "./state.js";
 import { selectSpatialPatternUnits, type SpatialPatternDefinition } from "./spatial-pattern.js";
 import { neighbourIds } from "./topology.js";
-import { detachUnits, removeUnit, requireTerrain, asDraftState, type Draft, type GameEvent } from "./transition.js";
+import { writeUnits, removeUnit, requireTerrain, asDraftState, type Draft, type GameEvent } from "./transition.js";
 
 const CAPABILITY = {
   conductor: "core/power-conductor",
@@ -81,6 +82,19 @@ export function getPoweredUnitIds(
   return powered;
 }
 
+/** Only native phase and reinforcement commands may reuse this result.
+ * A custom spatial predicate can depend on markers, turn or player state.
+ * Changed occupancy also invalidates it, including settlement eliminations. */
+export function inheritPower(previous: GameState, next: GameState, terrains: TerrainCatalog) {
+  if (previous.cells !== next.cells || previous.settings !== next.settings ||
+      next.settings.modRuleSet?.patterns.some(pattern => pattern.role === "core/powered-units")) return;
+  const prior = poweredCache.get(previous)?.get(terrains);
+  if (!prior) return;
+  const cache = poweredCache.get(next) ?? new WeakMap<TerrainCatalog, ReadonlySet<UnitId>>();
+  cache.set(terrains, prior);
+  poweredCache.set(next, cache);
+}
+
 interface PowerComponent {
   readonly unitIds: ReadonlySet<UnitId>;
   readonly hasSource: boolean;
@@ -98,36 +112,27 @@ function getPowerComponent(
   terrains: TerrainCatalog
 ): PowerComponent {
   const start = state.units[startUnitId];
-  const startCell = start ? state.cells[start.cellId] : undefined;
-  if (!start || !startCell) return { unitIds: new Set(), hasSource: false };
-  const startTerrain = requireTerrain(terrains, startCell.terrainId);
-  if (!hasTerrainCapability(startTerrain, CAPABILITY.conductor)) {
-    return { unitIds: new Set(), hasSource: false };
-  }
-
   const unitIds = new Set<UnitId>();
-  const queue: UnitId[] = [startUnitId];
-  let hasSource = false;
-  for (let head = 0; head < queue.length; head++) {
-    const currentId = queue[head];
-    if (!currentId || unitIds.has(currentId)) continue;
-    const current = state.units[currentId];
-    const currentCell = current ? state.cells[current.cellId] : undefined;
-    if (!current || !currentCell) continue;
-    const currentTerrain = requireTerrain(terrains, currentCell.terrainId);
-    if (!hasTerrainCapability(currentTerrain, CAPABILITY.conductor)) continue;
-
-    unitIds.add(currentId);
-    if (hasTerrainCapability(currentTerrain, CAPABILITY.source)) hasSource = true;
-    for (const id of neighbourIds(currentCell.coordinate, state.board)) {
-      const neighbourCell = state.cells[id];
-      const neighbourUnit = neighbourCell?.unitId ? state.units[neighbourCell.unitId] : undefined;
-      if (neighbourUnit && neighbourUnit.ownerId === current.ownerId && !unitIds.has(neighbourUnit.id)) {
-        queue.push(neighbourUnit.id);
-      }
+  if (!start) return { unitIds, hasSource: false };
+  const cellOf = (id: UnitId) => state.cells[state.units[id]!.cellId]!;
+  const queue: UnitId[] = [];
+  const { anchored } = supplyComponent<UnitId>(startUnitId, queue, 0, id => {
+    if (unitIds.has(id)) return false;
+    const unit = state.units[id];
+    if (!unit || unit.ownerId !== start.ownerId) return false;
+    const cell = cellOf(id);
+    if (!cell || !hasTerrainCapability(requireTerrain(terrains, cell.terrainId), CAPABILITY.conductor)) return false;
+    unitIds.add(id);
+    return true;
+  }, id => {
+    const neighbours: UnitId[] = [];
+    for (const k of neighbourIds(cellOf(id).coordinate, state.board)) {
+      const other = state.cells[k]?.unitId;
+      if (other) neighbours.push(other);
     }
-  }
-  return { unitIds, hasSource };
+    return neighbours;
+  }, id => hasTerrainCapability(requireTerrain(terrains, cellOf(id).terrainId), CAPABILITY.source));
+  return { unitIds, hasSource: anchored };
 }
 
 /** Applies the legacy -1 / destroy-at-1 rule only to components split by a death. */
@@ -197,8 +202,7 @@ export function applyPowerLossAfterTransition(
       removeUnit(draft, unitId);
       events.push({ type: "unit-destroyed", message: "单位失去电力时仅剩 1 点，已阵亡。" });
     } else {
-      detachUnits(draft);
-      draft.units[unitId] = { ...unit, strength: unit.strength - 1 };
+      writeUnits(draft)[unitId] = { ...unit, strength: unit.strength - 1 };
       events.push({ type: "unit-depowered", message: "单位失去电力，兵力减少 1 点。" });
     }
   }

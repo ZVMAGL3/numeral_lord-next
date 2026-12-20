@@ -8,6 +8,7 @@ let engine=createPointEngine(bytes);
 let epoch,branches,finished,total,graph;
 let valueHits=0,sharedHits=0;
 const rules={patterns:coreTerrainMod.spatialPatterns,rules:coreTerrainMod.rules};
+const exactMode=false
 // Even horizons end just after the opponent reinforces. Compare the
 // opponent/actor ratio to sqrt(phi), then invert to actor log odds.
 const sqrtPhi=Math.sqrt((1+Math.sqrt(5))/2);

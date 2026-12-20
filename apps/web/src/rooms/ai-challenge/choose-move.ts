@@ -121,7 +121,7 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
           engine = createPointEngine(bytes);
         }
         const result = engine(state, sim, {
-          ...options(), legal: intents, width: 3, maxDepth: 24, maxNodes: WASM_NODES - tacticalNodes,
+          ...options(), legal: intents, shared: true, width: 3, maxDepth: 24, maxNodes: WASM_NODES - tacticalNodes,
           continuation: prior?.code ?? -2
         });
         const plan = result?.pv[0];

@@ -5,7 +5,8 @@ import {createPointEngine} from "../../../apps/web/src/rooms/ai-challenge/rust/e
 import url from "../../../apps/web/src/rooms/ai-challenge/rust/point.wasm?url&inline";
 const bytes=Uint8Array.from(atob(url.split(",")[1]),c=>c.charCodeAt(0));
 let engine=createPointEngine(bytes);
-let epoch,branches,finished,total;
+let epoch,branches,finished,total,graph;
+let valueHits=0,sharedHits=0;
 const rules={patterns:coreTerrainMod.spatialPatterns,rules:coreTerrainMod.rules};
 // Even horizons end just after the opponent reinforces. Compare the
 // opponent/actor ratio to sqrt(phi), then invert to actor log odds.
@@ -17,7 +18,7 @@ function winEstimate(diff){
  return 1/(1+Math.exp(-logOdds))
 }
 // Keep compact per-position totals independently of the two resident Wasm arenas.
-const history=new Map(),hot=new Map()
+const history=new Map(),hot=new Map(),statistics=new WeakMap()
 let currentKey,priorNodes=0,sessionNodes=0,link,inherit
 // The Rust counters are cumulative within one arena. Charge each delta
 // once to a command prefix tree. Never split shared root work by weight.
@@ -110,6 +111,7 @@ function switchTo(data){
    engine=hot.get(oldest).engine;hot.delete(oldest)
   }else engine=createPointEngine(bytes)
  }
+ graph=statistics.get(engine)
  priorNodes=0;link=null;inherit=null
  if(saved){
   for(const [i,row] of saved.rows.entries())Object.assign(branches[i],row)
@@ -236,7 +238,7 @@ function publish(){
  const rows=branches.map(b=>({move:b.move,nodes:b.nodes,carried:b.carried??0,hint:!!inherit&&(b.hint!=null||b.traceScore!=null),score:b.score===undefined?(inherit?(b.hint??b.traceScore??null):(b.backed?.value??b.display??b.hint??b.traceScore??null)):winEstimate(b.score)}));
  const visits=rows.reduce((sum,row)=>sum+row.nodes,0);
  const carried=rows.reduce((sum,r)=>sum+r.carried,0)
- self.postMessage({carried,updates:propagate(),inherited:inherit?.depth,key:currentKey,sessionNodes,priorNodes,depth:common,rows,total,visits,epoch,solved:finished,batch:batch+1,reported,cursor})
+ self.postMessage({graph,valueHits,sharedHits,carried,updates:propagate(),inherited:inherit?.depth,key:currentKey,sessionNodes,priorNodes,depth:common,rows,total,visits,epoch,solved:finished,batch:batch+1,reported,cursor})
 }
 function analyze(){
  if(finished){publish();return}
@@ -247,10 +249,15 @@ function analyze(){
   const b=root.replies?.[root.replyIndex]??root
   if(b.score===undefined){
    if(!active)active={sim:traversal(root.sim,batch),nodes:0,started:false};
-   const r=engine(root.s,active.sim,{legal:root.replies?[b.move]:b.legal,trace:true,width:3,maxDepth:horizon,
+   const r=engine(root.s,active.sim,{legal:root.replies?[b.move]:b.legal,trace:true,shared:true,width:3,maxDepth:horizon,
     maxTimeMs:active.retried?500:Math.max(90,Math.ceil(until-performance.now())),maxNodes:20000000,
     continuation:active.started?-4:-2});
    if(!r){if(active.retried)throw Error("当前局面不支持深搜");active.retried=true;break}
+   graph=r.graph;statistics.set(engine,graph)
+   const hits=r.hits+r.boundHits
+   valueHits+=Math.max(0,hits-(active.hits??0))
+   sharedHits+=Math.max(0,graph.sharedHits-(active.sharedHits??0))
+   active.hits=hits;active.sharedHits=graph.sharedHits
    recordWork(b,root,r);
    const delta=r.nodes-active.nodes;
    b.nodes+=Math.max(0,delta);sessionNodes+=Math.max(0,delta);

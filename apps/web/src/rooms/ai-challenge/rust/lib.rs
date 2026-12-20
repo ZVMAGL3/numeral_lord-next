@@ -36,7 +36,7 @@ impl Board {
         d as f64 / total.max(1) as f64
     }
 }
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Map {
     adj: [Vec<usize>; N],
     land: u128,
@@ -168,7 +168,12 @@ impl Map {
         t
     }
     fn moves(&self, b: &Board, s: i32) -> Path {
-        let mut moves = vec![];
+        let mut moves = Vec::new();
+        self.moves_into(b, s, &mut moves);
+        moves
+    }
+    fn moves_into(&self, b: &Board, s: i32, moves: &mut Path) {
+        moves.clear();
         for i in 0..N {
             if b.live(i, s) {
                 for &j in &self.adj[i] {
@@ -178,7 +183,6 @@ impl Map {
                 }
             }
         }
-        moves
     }
 }
 // A win requires an executable sequence, never projected damage.
@@ -307,6 +311,7 @@ impl Map {
         limit: usize,
         cap: usize,
         root: Option<&Root>,
+        shared: bool,
     ) -> Vec<Plan> {
         let action = root.is_none_or(|r| r.action);
         let pass = !action || root.is_none_or(|r| r.pass);
@@ -333,6 +338,9 @@ impl Map {
         if count == 0 {
             return vec![];
         }
+        // Reuse scratch buffers for the whole expansion, including rejected paths.
+        let mut row = Vec::with_capacity(first.len());
+        let mut slots = Vec::new();
         let mut out: Vec<Plan> = Vec::with_capacity(cap);
         let mut seed = b.a.iter().fold(1u32, |h, &v| {
             h.wrapping_mul(31).wrapping_add((v * s) as u32)
@@ -358,7 +366,11 @@ impl Map {
                     _ => 2 + draw(&mut seed, first.len()),
                 };
                 loop {
-                    t = self.step(&t, m);
+                    t = if shared && root.is_some() {
+                        self.cached_step(&t, m)
+                    } else {
+                        self.step(&t, m)
+                    };
                     *nodes += 1;
                     moves.push(m);
                     if !self.owns(&t, s) {
@@ -370,7 +382,7 @@ impl Map {
                     if moves.len() >= length || *nodes + f >= limit {
                         break;
                     }
-                    let row = self.moves(&t, s);
+                    self.moves_into(&t, s, &mut row);
                     if row.is_empty() {
                         break;
                     }
@@ -380,7 +392,8 @@ impl Map {
                     continue;
                 }
             }
-            let slots: Path = bits(t.power).filter(|&i| t.a[i] * s > 0).collect();
+            slots.clear();
+            slots.extend(bits(t.power).filter(|&i| t.a[i] * s > 0));
             if f > 0 && slots.is_empty() {
                 continue;
             }
@@ -761,13 +774,109 @@ struct EdgeWork {
     depth: usize,
     exact: f64,
 }
+// Separate physical handoffs from search policy. A shuffled neighbour
+// order changes sampled children, never the identity or material of a board.
+#[derive(Default)]
+struct Registry {
+    topology: Option<Map>,
+    states: Index,
+    records: Vec<(usize, usize, f64)>,
+    bytes: Vec<u8>,
+    steps: HashMap<(Board, usize), Board>,
+    step_hits: usize,
+    lookups: usize,
+    resets: usize,
+}
+thread_local! {static REGISTRY:std::cell::RefCell<Registry>=Default::default();}
+impl Registry {
+    fn prepare(&mut self, map: &Map, roll: bool) -> bool {
+        let mut topology = map.clone();
+        for row in &mut topology.adj {
+            row.sort_unstable()
+        }
+        if self.topology.as_ref() != Some(&topology) || (roll && self.records.len() >= 300000) {
+            let resets = self.resets + 1;
+            *self = Self {
+                topology: Some(topology),
+                resets,
+                ..Default::default()
+            };
+            return true;
+        }
+        false
+    }
+    fn intern(&mut self, b: &Board, side: i32, funds: usize, winner: i32) -> f64 {
+        // Encode relative to the player about to move, including the supply mask.
+        // Sparse nonzero cells, signed varints. Vec equality resolves hash collisions.
+        let start = self.bytes.len();
+        self.bytes.extend((funds as u32).to_le_bytes());
+        self.bytes.push((winner * side) as u8);
+        self.bytes.extend(b.power.to_le_bytes());
+        let mut h = funds as u64;
+        let mut total = 0;
+        let mut diff = 0;
+        for (i, &v) in b.a.iter().enumerate() {
+            if v == 0 {
+                continue;
+            }
+            let x = v * side;
+            total += x.abs();
+            diff += x;
+            h = (h ^ (((i as u64) << 32) | x as u32 as u64))
+                .rotate_left(23)
+                .wrapping_mul(0x9e3779b97f4a7c15);
+            self.bytes.push(i as u8);
+            let mut z = ((x << 1) ^ (x >> 31)) as u32;
+            while z >= 128 {
+                self.bytes.push(z as u8 | 128);
+                z >>= 7
+            }
+            self.bytes.push(z as u8);
+        }
+        self.lookups += 1;
+        let head = self.states.entry(h ^ (h >> 29)).or_default();
+        let mut id = *head;
+        while id != 0 {
+            let (offset, next, value) = self.records[id - 1];
+            let end = self.records.get(id).map_or(start, |r| r.0);
+            if self.bytes[offset..end] == self.bytes[start..] {
+                self.bytes.truncate(start);
+                return value * side as f64;
+            }
+            id = next;
+        }
+        let value = diff as f64 / total.max(1) as f64;
+        self.records.push((start, *head, value));
+        *head = self.records.len();
+        value * side as f64
+    }
+}
+impl Map {
+    fn cached_step(&self, b: &Board, m: usize) -> Board {
+        REGISTRY.with_borrow_mut(|g| {
+            if let Some(&t) = g.steps.get(&(*b, m)) {
+                g.step_hits += 1;
+                return t;
+            }
+            let t = self.step(b, m);
+            if g.steps.len() >= 4096 {
+                g.steps.clear()
+            }
+            g.steps.insert((*b, m), t);
+            t
+        })
+    }
+}
 struct Search {
+    shared: bool,
+    retained: usize,
+    shared_hits: usize,
     work: Option<Vec<EdgeWork>>,
     map: Map,
     root: Root,
     bank: usize,
     tree: Vec<Box<Node>>,
-    index: HashMap<u64, usize>,
+    index: Index,
     nodes: usize,
     budget: usize,
     end: f64,
@@ -788,15 +897,37 @@ struct Search {
 // Retain only handoffs reachable through the executed command. A handoff
 // has the same remaining horizon after a command within the same turn.
 thread_local! {static ACTIVE:std::cell::RefCell<Option<Search>>=const{std::cell::RefCell::new(None)};}
+// Local table only. Full equality is always checked after this bucket lookup.
+#[derive(Default)]
+struct Bucket(u64);
+impl std::hash::Hasher for Bucket {
+    fn write_u64(&mut self, v: u64) {
+        self.0 = v
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!()
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+type Index = HashMap<u64, usize, std::hash::BuildHasherDefault<Bucket>>;
 fn digest(key: &Key) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    key.hash(&mut h);
-    h.finish()
+    let mut h =
+        (key.2 as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ key.1 as u64 ^ ((key.3 as u64) << 32);
+    for (i, &v) in key.0.iter().enumerate() {
+        if v != 0 {
+            h = (h ^ (((i as u64) << 32) | v as u32 as u64))
+                .rotate_left(23)
+                .wrapping_mul(0x9e3779b97f4a7c15);
+        }
+    }
+    h ^ (h >> 29)
 }
 impl Search {
     fn resume(&mut self, mut old: Search, code: i32) {
         if self.bank != old.bank
+            || self.shared != old.shared
             || self.map != old.map
             || old.progressive != self.progressive
             || old.fast != self.fast
@@ -845,6 +976,50 @@ impl Search {
         if edges.is_empty() {
             return;
         }
+        self.reused = edges.len();
+        self.compact(old, edges);
+        self.expand(0);
+    }
+    // Restricted roots never share values. Retain a bounded union of
+    // complete subgraphs, so every cached PV and bound stays usable.
+    fn share_graph(&mut self, mut old: Search) {
+        if old.tree.len() > 20000 {
+            let mut roots = std::mem::take(&mut old.tree[0].kids);
+            let preferred = old.tree[0].preferred;
+            if preferred < roots.len() {
+                roots.swap(0, preferred)
+            }
+            let mut seen = vec![false; old.tree.len()];
+            let mut count = 0;
+            roots.retain(|e| {
+                if count >= 12000 {
+                    return false;
+                }
+                let mut ids = vec![e.next];
+                let mut j = 0;
+                while j < ids.len() && count <= 20000 {
+                    let at = ids[j];
+                    j += 1;
+                    if seen[at] {
+                        continue;
+                    }
+                    seen[at] = true;
+                    count += 1;
+                    ids.extend(old.tree[at].kids.iter().map(|v| v.next));
+                }
+                count <= 20000
+            });
+            self.compact(old, roots);
+            self.tree[0].kids.clear();
+        } else {
+            std::mem::swap(&mut self.tree[0], &mut old.tree[0]);
+            self.tree = old.tree;
+            self.index = old.index;
+        }
+        self.retained = self.tree.len() - 1;
+    }
+
+    fn compact(&mut self, mut old: Search, mut edges: Vec<Edge>) {
         // Compact the arena without cloning boards or changing local PV indices.
         let mut ids = vec![0usize; old.tree.len()];
         let mut work = vec![];
@@ -875,9 +1050,7 @@ impl Search {
             *head = self.tree.len();
             self.tree.push(n);
         }
-        self.reused = edges.len();
         self.tree[0].kids = edges;
-        self.expand(0);
     }
 
     fn expand(&mut self, id: usize) {
@@ -904,6 +1077,7 @@ impl Search {
             limit,
             cap,
             (id == 0).then_some(&self.root),
+            self.shared && self.work.is_some(),
         );
         if id == 0 && self.reuse && plans.first().is_none_or(|p| p.winner == 0) {
             if let Some(previous) = LAST.with_borrow_mut(|m| m.remove(&(b.a, s, f, 0))) {
@@ -944,7 +1118,10 @@ impl Search {
         let mut next = *head;
         while next != 0 {
             let n = &self.tree[next];
-            if (n.b.a, n.s, n.f, n.winner) == key {
+            if (n.b.a, n.s, n.f, n.winner) == key
+                && n.b.power == plan.b.power
+                && (!self.shared || n.reply == (id == 0))
+            {
                 break;
             }
             next = n.collision;
@@ -954,9 +1131,16 @@ impl Search {
             let mut n = Box::new(Node::new(plan.b, -s, funds, id == 0));
             n.collision = *head;
             n.winner = plan.winner;
+            if self.shared && self.work.is_some() {
+                let value = REGISTRY.with_borrow_mut(|g| g.intern(&n.b, n.s, n.f, n.winner));
+                let _ = n.points.set(value);
+            }
             *head = next;
             self.tree.push(n);
         } else {
+            if next <= self.retained {
+                self.shared_hits += 1
+            }
             self.merged += 1
         }
         self.tree[id].kids.push(Edge {
@@ -1387,7 +1571,11 @@ pub extern "C" fn search() -> usize {
             .map(|&x| x as usize)
             .collect(),
     };
+    let shared = data[9] & 16 != 0;
     let mut engine = Search {
+        shared,
+        retained: 0,
+        shared_hits: 0,
         work: (data[9] & 8 != 0).then(Vec::new),
         map,
         root,
@@ -1398,7 +1586,7 @@ pub extern "C" fn search() -> usize {
         bound_hits: 0,
         bank: data[3] as usize,
         tree: vec![Box::new(Node::new(b, 1, data[2] as usize, false))],
-        index: HashMap::new(),
+        index: Index::default(),
         nodes: 0,
         budget: data[4] as usize,
         end: time() + data[5] as f64,
@@ -1410,8 +1598,13 @@ pub extern "C" fn search() -> usize {
         width: data[7].clamp(2, 6) as usize,
         max_depth: data[8].clamp(2, DEPTH as i32) as usize,
     };
+    // Initialise the rule cache before resume(), which can expand a root.
+    let reset_registry = shared
+        && engine.work.is_some()
+        && REGISTRY.with_borrow_mut(|g| g.prepare(&engine.map, data[10] != -4));
     if let Some(old) = ACTIVE.with_borrow_mut(Option::take) {
         if data[10] == -4
+            && old.shared == engine.shared
             && old.work.is_some() == engine.work.is_some()
             && old.map == engine.map
             && old.root == engine.root
@@ -1430,15 +1623,41 @@ pub extern "C" fn search() -> usize {
             retained.budget = retained.nodes.saturating_add(engine.budget);
             retained.max_depth = engine.max_depth;
             engine = retained;
+        } else if shared
+            && old.shared
+            && data[10] == -2
+            && old.map == engine.map
+            && old.width == engine.width
+            && old.fast == engine.fast
+            && old.progressive == engine.progressive
+        {
+            engine.share_graph(old)
         } else if data[10] >= -1 {
             engine.resume(old, data[10])
         }
+    }
+    if reset_registry {
+        REGISTRY.with_borrow_mut(|g| {
+            for n in engine.tree.iter().skip(1) {
+                g.intern(&n.b, n.s, n.f, n.winner);
+            }
+        });
     }
     let out = engine.solve();
     if let Some(work) = &engine.work {
         TRACE.with_borrow_mut(|buf| {
             buf.clear();
             buf.push(0);
+            REGISTRY.with_borrow(|g| {
+                buf.extend([
+                    g.records.len() as i32,
+                    g.resets as i32,
+                    g.step_hits as i32,
+                    (g.lookups - g.records.len()) as i32,
+                    engine.shared_hits as i32,
+                    engine.retained as i32,
+                ])
+            });
             for (e, row) in engine.tree[0].kids.iter().zip(work) {
                 // Keep zero-cost slots so indices stay stable across slices.
                 let bits = row.exact.to_bits();

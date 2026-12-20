@@ -8,6 +8,7 @@ type Options = {
   width?: number;
   continuation?: number;
   trace?: boolean;
+  shared?: boolean;
   rescue?: boolean;
   progressive?: boolean;
   fast?: boolean;
@@ -36,7 +37,7 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
     // Header, then variable-length rows [stack, flags, counter, degree, ...neighbors], then legal roots.
     const input = view();
     input.set([phase === "action" ? (reuse ? 2 : 1) : 0, +pass, funds[1]!, funds[-1]!,
-      options.maxNodes, Math.ceil(options.maxTimeMs), order.length, options.width ?? 2, options.maxDepth ?? 12, Number(options.rescue ?? true) | (Number(options.progressive ?? true) << 1) | (Number(options.fast ?? true) << 2) | (Number(!!options.trace) << 3), options.continuation ?? -3]);
+      options.maxNodes, Math.ceil(options.maxTimeMs), order.length, options.width ?? 2, options.maxDepth ?? 12, Number(options.rescue ?? true) | (Number(options.progressive ?? true) << 1) | (Number(options.fast ?? true) << 2) | (Number(!!options.trace) << 3) | (Number(!!options.shared) << 4), options.continuation ?? -3]);
     let pos = 11;
     for (let i = 0; i < n; i++) {
       const adj = sim.adj[i]!;
@@ -67,11 +68,13 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
     }
     previous = signature(state.turn.round + 1);
     const work: { nodes: number; depth: number; value: number; moves: number[]; buys: number[] }[] = [];
+    let graph;
     if (options.trace) {
       const address = wasm.trace();
       const view = new DataView(out.buffer, address);
       const words = new Int32Array(out.buffer, address, view.getInt32(0, true));
-      for (let i = 1; i < words.length;) {
+      graph = { unique: words[1]!, generation: words[2]!, stepHits: words[3]!, stateHits: words[4]!, sharedHits: words[5]!, retained: words[6]! };
+      for (let i = 7; i < words.length;) {
         const nodes = words[i]!, depth = words[i+1]!, value = view.getFloat64((i+2)*4, true);
         const m = words[i+4]!, n = words[i+5]!;
         i += 6;
@@ -79,7 +82,7 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
         i += m+n;
       }
     }
-    return { work, settled: !!out[14], added: out[10]!, boundHits: out[11]!, firsts: out[12]!, plans: out[13]!, legalCount: allowed.size,
+    return { graph, work, settled: !!out[14], added: out[10]!, boundHits: out[11]!, firsts: out[12]!, plans: out[13]!, legalCount: allowed.size,
       rescued: !!out[9], iterations, memoryBytes: out.buffer.byteLength, nodes: out[0]!, depth: out[1]!, positions: out[2]!, hits: out[3]!, cutoffs: out[4]!, reused: out[5]!,
       merged: out[6]!, score: out[1] ? new DataView(out.buffer, out.byteOffset).getFloat64(28, true) : undefined, pv };
   };

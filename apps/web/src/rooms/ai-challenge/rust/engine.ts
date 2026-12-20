@@ -73,8 +73,8 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
       const address = wasm.trace();
       const view = new DataView(out.buffer, address);
       const words = new Int32Array(out.buffer, address, view.getInt32(0, true));
-      graph = { unique: words[1]!, generation: words[2]!, stepHits: words[3]!, stateHits: words[4]!, sharedHits: words[5]!, retained: words[6]! };
-      for (let i = 7; i < words.length;) {
+      graph = { unique: words[1]!, generation: words[2]!, stepHits: words[3]!, stateHits: words[4]!, sharedHits: words[5]!, retained: words[6]!, actionJoins: words[7]!, actionStates: words[8]! };
+      for (let i = 9; i < words.length;) {
         const nodes = words[i]!, depth = words[i+1]!, value = view.getFloat64((i+2)*4, true);
         const m = words[i+4]!, n = words[i+5]!;
         i += 6;

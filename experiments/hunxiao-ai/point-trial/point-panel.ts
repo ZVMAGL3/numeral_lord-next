@@ -137,11 +137,11 @@ export class AnalysisPanel{
   const progress=data.inherited!=null?'继承分支 · 剩余 '+data.inherited+' 层':data.depth?data.depth+' 层 · '+data.reported+' 批均值':'初算中'
   const line1=side+'方候选 · '+progress+' · 第 '+data.batch+' 批 '+data.cursor+'/'+data.total+' · '+status
   const graph=data.graph
-  const line2='计算 '+data.visits.toLocaleString()+(graph?' · 去重局面 '+graph.unique.toLocaleString()+' · 跨分支复用 '+data.sharedHits.toLocaleString():'')+' · 累计 '+Math.max(data.sessionNodes,this.sessionNodes).toLocaleString()
-  if(graph)details.unshift('当前引擎第 '+graph.generation+' 个缓存周期，换手状态命中 '+graph.stateHits+'，行动复用 '+graph.stepHits+'。本页精确值及剪枝界命中 '+data.valueHits+'。')
+  const line2='计算 '+data.visits.toLocaleString()+(graph?' · 换手 '+count(graph.unique)+' · 行动状态 '+count(graph.actionStates)+' · 汇合 '+count(graph.actionJoins)+' · 复用 '+count(data.sharedHits):'')+' · 累计 '+Math.max(data.sessionNodes,this.sessionNodes).toLocaleString()
+  if(graph)details.unshift('当前引擎第 '+graph.generation+' 个缓存周期，不同换手局面 '+graph.unique+'，换手命中 '+graph.stateHits+'。当前根行动图 '+graph.actionStates+' 个状态，本周期新边汇合 '+graph.actionJoins+' 次，已算行动边命中 '+graph.stepHits+'。本页精确值及剪枝界命中 '+data.valueHits+'。')
   details.unshift('父分支 '+(data.priorNodes??0).toLocaleString()+' 节点，继承 '+(data.carried??0).toLocaleString()+' 节点。')
   const summary=line1+'\n'+line2
   if(label.textContent!==summary)label.textContent=summary
-  label.title='去重局面为当前引擎缓存周期中不同换手状态的数量。跨分支复用为本页新边指向先前保留节点的次数。换手时对手最佳应手继承上一步的互补胜率。各落点对应不同走法，不能相加。↗ 为继承的路线估计，子局面算完后替换。— 表示没有独立搜索计数。公共展开开销不分摊。上排为行动方估计胜率，未经实战校准。对手刚增援，兵力为己方的 √φ 倍时按 50% 计算。每批用 ln(√φ × 己方兵力 ÷ 对方兵力) 作为对数赔率，再转成概率并按同深度平均。0% 和 100% 仅代表已搜索分支。下排为累计搜索节点数，含未完成层。起点汇总各落点，选中后分开显示。k 为千，M 为百万。\n'+details.join('\n')
+  label.title='换手按当前引擎缓存周期去重。行动状态包含当前根行动图的起点，汇合统计本周期新行动边连到已有状态的次数。复用为本页新边指向先前保留节点的次数。换手时对手最佳应手继承上一步的互补胜率。各落点对应不同走法，不能相加。↗ 为继承的路线估计，子局面算完后替换。— 表示没有独立搜索计数。公共展开开销不分摊。上排为行动方估计胜率，未经实战校准。对手刚增援，兵力为己方的 √φ 倍时按 50% 计算。每批用 ln(√φ × 己方兵力 ÷ 对方兵力) 作为对数赔率，再转成概率并按同深度平均。0% 和 100% 仅代表已搜索分支。下排为累计搜索节点数，含未完成层。起点汇总各落点，选中后分开显示。k 为千，M 为百万。\n'+details.join('\n')
  }
 }

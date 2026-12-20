@@ -311,14 +311,32 @@ impl Map {
         limit: usize,
         cap: usize,
         root: Option<&Root>,
-        shared: bool,
+        graph: &mut ActionGraph,
     ) -> Vec<Plan> {
         let action = root.is_none_or(|r| r.action);
         let pass = !action || root.is_none_or(|r| r.pass);
-        let mut first = if action { self.moves(&b, s) } else { vec![] };
-        if let Some(r) = root {
-            first.retain(|m| r.order.contains(m));
+        let start = graph.intern(b);
+        // Only a restricted root needs a filtered copy. The small
+        // continuation graph can read its cached command list in place.
+        if action {
+            graph.commands(self, start);
         }
+        let restricted = root.map(|r| {
+            graph.vertices[start]
+                .commands
+                .iter()
+                .copied()
+                .filter(|m| r.order.contains(m))
+                .collect::<Path>()
+        });
+        let first = if !action {
+            &[][..]
+        } else {
+            restricted
+                .as_deref()
+                .unwrap_or(&graph.vertices[start].commands)
+        };
+        let first_len = first.len();
         if action {
             let mut bases = bits(self.hubs).filter(|&i| b.a[i] * s < 0);
             if let Some(i) = bases.next() {
@@ -334,66 +352,88 @@ impl Map {
                 }
             }
         }
-        let count = first.len() + pass as usize;
+        let count = first_len + pass as usize;
         if count == 0 {
             return vec![];
         }
-        // Reuse scratch buffers for the whole expansion, including rejected paths.
-        let mut row = Vec::with_capacity(first.len());
-        let mut slots = Vec::new();
+        let mut frontier =
+            (cap > 7 && first_len > 0).then(|| (Frontier::new(start), first.to_vec()));
+
         let mut out: Vec<Plan> = Vec::with_capacity(cap);
         let mut seed = b.a.iter().fold(1u32, |h, &v| {
             h.wrapping_mul(31).wrapping_add((v * s) as u32)
         });
-        let offset = draw(&mut seed, first.len());
+        let offset = draw(&mut seed, first_len);
         // Stratify the first cycle over legal commands. Subsequent cycles
         // fill gaps and vary the continuation and the allocation.
-        let span = first.len().min(cap - pass as usize).max(1);
+        let span = first_len.min(cap - pass as usize).max(1);
+
         for k in 0..cap * 3 {
             if out.len() == cap || *nodes + f >= limit {
                 break;
             }
-            let mut t = b;
+            let mut at = start;
             let mut moves = vec![];
             let rank = k % (span + pass as usize);
-            if !first.is_empty() && rank >= pass as usize {
+            if let Some((queue, commands)) = &mut frontier {
+                if k > 0 || !pass {
+                    let i =
+                        queue.advance(self, graph, commands, offset, nodes, limit - f, &mut seed);
+                    if i == 0 && !pass {
+                        continue;
+                    }
+                    at = queue.rows[i].0;
+                    moves = queue.witness(i);
+                    let t = &graph.vertices[at].board;
+                    if !self.owns(t, -s) {
+                        return vec![Plan::win(*t, moves, s)];
+                    }
+                }
+            } else if first_len > 0 && rank >= pass as usize {
                 let j = rank - pass as usize;
-                let slot = j * first.len() / span;
-                let mut m = first[(slot + offset) % first.len()];
+                let slot = j * first_len / span;
+                let mut m = restricted
+                    .as_deref()
+                    .unwrap_or(&graph.vertices[start].commands)[(slot + offset) % first_len];
                 let length = match (k - pass as usize) % 3 {
                     0 => N,
                     1 => 1,
-                    _ => 2 + draw(&mut seed, first.len()),
+                    _ => 2 + draw(&mut seed, first_len),
                 };
                 loop {
-                    t = if shared && root.is_some() {
-                        self.cached_step(&t, m)
-                    } else {
-                        self.step(&t, m)
-                    };
+                    at = graph.follow(self, at, m);
+                    let t = &graph.vertices[at].board;
                     *nodes += 1;
                     moves.push(m);
-                    if !self.owns(&t, s) {
+                    if !self.owns(t, s) {
                         break;
                     }
-                    if !self.owns(&t, -s) {
-                        return vec![Plan::win(t, moves, s)];
+                    if !self.owns(t, -s) {
+                        return vec![Plan::win(*t, moves, s)];
                     }
                     if moves.len() >= length || *nodes + f >= limit {
                         break;
                     }
-                    self.moves_into(&t, s, &mut row);
+                    let row = graph.commands(self, at);
                     if row.is_empty() {
                         break;
                     }
                     m = row[draw(&mut seed, row.len())];
                 }
-                if !self.owns(&t, s) {
+                if !self.owns(&graph.vertices[at].board, s) {
                     continue;
                 }
             }
-            slots.clear();
-            slots.extend(bits(t.power).filter(|&i| t.a[i] * s > 0));
+            // The path is a witness only. Identical endpoints use the same
+            // legal purchase slots, even if reached by a different ordering.
+            let mut t = graph.vertices[at].board;
+            let v = &mut graph.vertices[at];
+            if !v.stocked {
+                v.slots.clear();
+                v.slots.extend(bits(t.power).filter(|&i| t.a[i] * s > 0));
+                v.stocked = true;
+            }
+            let slots = &v.slots;
             if f > 0 && slots.is_empty() {
                 continue;
             }
@@ -436,7 +476,7 @@ impl Map {
                     winner: 0,
                 })
             }
-            if first.is_empty() && (f == 0 || slots.len() == 1) {
+            if first_len == 0 && (f == 0 || slots.len() == 1) {
                 break;
             }
         }
@@ -544,6 +584,7 @@ impl Alternatives {
         f: usize,
         nodes: &mut usize,
         limit: usize,
+        root: bool,
     ) -> Option<Plan> {
         while *nodes < limit {
             self.turn += 1;
@@ -555,7 +596,15 @@ impl Alternatives {
                 let mut path = row.path.clone();
                 path.push(m);
                 *nodes += 1;
-                let b = map.step(&row.b, m);
+                let b = if root {
+                    REGISTRY.with_borrow_mut(|g| {
+                        let id = g.actions.intern(row.b);
+                        let next = g.actions.follow(map, id, m);
+                        g.actions.vertices[next].board
+                    })
+                } else {
+                    map.step(&row.b, m)
+                };
                 if row.cursor == row.moves.len() {
                     self.queue.pop_front();
                 }
@@ -564,6 +613,9 @@ impl Alternatives {
                 }
                 if !map.owns(&b, -s) {
                     return Some(Plan::win(b, path, s));
+                }
+                if self.seen.contains(&b) {
+                    continue;
                 }
                 let moves = map.moves(&b, s);
                 let count = self.purchases.len();
@@ -782,8 +834,8 @@ struct Registry {
     states: Index,
     records: Vec<(usize, usize, f64)>,
     bytes: Vec<u8>,
-    steps: HashMap<(Board, usize), Board>,
-    step_hits: usize,
+    actions: ActionGraph,
+    order: Option<Map>,
     lookups: usize,
     resets: usize,
 }
@@ -851,23 +903,208 @@ impl Registry {
         value * side as f64
     }
 }
-impl Map {
-    fn cached_step(&self, b: &Board, m: usize) -> Board {
-        REGISTRY.with_borrow_mut(|g| {
-            if let Some(&t) = g.steps.get(&(*b, m)) {
-                g.step_hits += 1;
-                return t;
+// One canonical vertex per action state. The caller fixes map and actor.
+// Money never changes inside the action phase. Allocation and legal-root
+// restrictions belong to the traversal, never to a canonical vertex.
+#[derive(Default)]
+struct ActionGraph {
+    vertices: Vec<Vertex>,
+    used: usize,
+    heads: Index,
+    side: i32,
+    joins: usize,
+    hits: usize,
+}
+struct Vertex {
+    board: Board,
+    collision: usize,
+    commands: Path,
+    slots: Path,
+    ready: bool,
+    stocked: bool,
+    edges: Vec<(usize, usize)>,
+}
+impl ActionGraph {
+    fn reset(&mut self, side: i32) {
+        self.used = 0;
+        self.heads.clear();
+        self.side = side;
+    }
+    fn intern(&mut self, b: Board) -> usize {
+        // Only a bucket selector. Verify all stacks, supply, fatigue and counters.
+        // Small local graphs avoid hashing 81 stacks for each edge.
+        let small = self.used < 16;
+        if small {
+            if let Some(i) = self.vertices[..self.used]
+                .iter()
+                .position(|v| v.board.power == b.power && v.board.spent == b.spent && v.board == b)
+            {
+                return i;
             }
-            let t = self.step(b, m);
-            if g.steps.len() >= 4096 {
-                g.steps.clear()
+        } else if self.used == 16 && self.heads.is_empty() {
+            for (i, v) in self.vertices[..self.used].iter_mut().enumerate() {
+                let key = digest(&(v.board.a, self.side, v.board.spent as usize, 0));
+                v.collision = self.heads.insert(key, i + 1).unwrap_or(0);
             }
-            g.steps.insert((*b, m), t);
-            t
-        })
+        }
+        let mut dummy = 0;
+        let head = if small {
+            &mut dummy
+        } else {
+            let hash = digest(&(b.a, self.side, b.spent as usize, 0));
+            self.heads.entry(hash).or_default()
+        };
+        let mut id = *head;
+        while id != 0 {
+            let v = &self.vertices[id - 1];
+            if v.board == b {
+                return id - 1;
+            }
+            id = v.collision;
+        }
+        let id = self.used;
+        self.used += 1;
+        if id == self.vertices.len() {
+            self.vertices.push(Vertex {
+                board: b,
+                collision: *head,
+                commands: vec![],
+                slots: vec![],
+                ready: false,
+                stocked: false,
+                edges: vec![],
+            });
+        } else {
+            let v = &mut self.vertices[id];
+            v.board = b;
+            v.collision = *head;
+            v.ready = false;
+            v.stocked = false;
+            v.edges.clear();
+        }
+        *head = id + 1;
+        id
+    }
+    fn commands(&mut self, map: &Map, id: usize) -> &[usize] {
+        let v = &mut self.vertices[id];
+        if !v.ready {
+            map.moves_into(&v.board, self.side, &mut v.commands);
+            v.ready = true
+        }
+        &v.commands
+    }
+    fn follow(&mut self, map: &Map, id: usize, m: usize) -> usize {
+        if let Some(&(_, child)) = self.vertices[id].edges.iter().find(|e| e.0 == m) {
+            self.hits += 1;
+            return child;
+        }
+        let b = map.step(&self.vertices[id].board, m);
+        let before = self.used;
+        let child = self.intern(b);
+        if child < before {
+            self.joins += 1
+        }
+        self.vertices[id].edges.push((m, child));
+        child
+    }
+}
+// Each expansion owns its cursor. Sharing a vertex between two restricted
+// roots must not let the first root consume the second root's moves.
+struct Frontier {
+    // Vertex, incoming command and parent witness, next command, offset, path length.
+    rows: Vec<(usize, usize, usize, usize, usize, usize)>,
+    seen: HashSet<usize>,
+    pending: std::collections::VecDeque<usize>,
+    endpoint: usize,
+}
+impl Frontier {
+    fn new(start: usize) -> Self {
+        Self {
+            rows: vec![(start, 0, 0, 0, 0, 0)],
+            seen: HashSet::from([start]),
+            pending: Default::default(),
+            endpoint: 0,
+        }
+    }
+    fn witness(&self, mut i: usize) -> Path {
+        let mut path = vec![];
+        while i != 0 {
+            let (_, m, parent, ..) = self.rows[i];
+            path.push(m);
+            i = parent;
+        }
+        path.reverse();
+        path
+    }
+    fn advance(
+        &mut self,
+        map: &Map,
+        g: &mut ActionGraph,
+        first: &[usize],
+        offset: usize,
+        nodes: &mut usize,
+        limit: usize,
+        seed: &mut u32,
+    ) -> usize {
+        // Alternate deep continuations with breadth. All first commands
+        // receive a turn before any continuation is expanded twice.
+        let mut current = if self.rows[0].3 < first.len() {
+            0
+        } else if let Some(i) = self.pending.pop_front() {
+            i
+        } else {
+            self.endpoint = (self.endpoint + 1) % self.rows.len();
+            return self.endpoint;
+        };
+        let length = match self.rows.len() % 3 {
+            1 => N,
+            2 => 1,
+            _ => 2 + draw(seed, first.len()),
+        };
+        let mut steps = 0;
+        while *nodes < limit && steps < length {
+            let (at, _, _, cursor, rotation, depth) = self.rows[current];
+            let commands = if current == 0 {
+                first
+            } else {
+                g.commands(map, at)
+            };
+            if cursor >= commands.len() {
+                break;
+            }
+            let m =
+                commands[(cursor + if current == 0 { offset } else { rotation }) % commands.len()];
+            let more = cursor + 1 < commands.len();
+            self.rows[current].3 += 1;
+            let child = g.follow(map, at, m);
+            *nodes += 1;
+            if !self.seen.insert(child) || !map.owns(&g.vertices[child].board, g.side) {
+                if more {
+                    continue;
+                }
+                break;
+            }
+            if more && current != 0 {
+                self.pending.push_back(current)
+            }
+            let size = g.commands(map, child).len();
+            let next = self.rows.len();
+            self.rows
+                .push((child, m, current, 0, draw(seed, size), depth + 1));
+            current = next;
+            steps += 1;
+            if depth + 1 >= N || size == 0 || !map.owns(&g.vertices[child].board, -g.side) {
+                return current;
+            }
+            if steps == length || *nodes >= limit {
+                self.pending.push_back(current);
+            }
+        }
+        current
     }
 }
 struct Search {
+    scratch: ActionGraph,
     shared: bool,
     retained: usize,
     shared_hits: usize,
@@ -1069,16 +1306,33 @@ impl Search {
             return;
         }
         let limit = self.budget.min(self.nodes + budget);
-        let mut plans = self.map.plans(
-            b,
-            s,
-            f,
-            &mut self.nodes,
-            limit,
-            cap,
-            (id == 0).then_some(&self.root),
-            self.shared && self.work.is_some(),
-        );
+        let mut generate = |graph: &mut ActionGraph| {
+            self.map.plans(
+                b,
+                s,
+                f,
+                &mut self.nodes,
+                limit,
+                cap,
+                (id == 0).then_some(&self.root),
+                graph,
+            )
+        };
+        let mut plans = if id == 0 {
+            REGISTRY.with_borrow_mut(|g| {
+                if g.order.as_ref() != Some(&self.map)
+                    || g.actions.side != s
+                    || g.actions.used >= 8192
+                {
+                    g.actions.reset(s);
+                    g.order = Some(self.map.clone());
+                }
+                generate(&mut g.actions)
+            })
+        } else {
+            self.scratch.reset(s);
+            generate(&mut self.scratch)
+        };
         if id == 0 && self.reuse && plans.first().is_none_or(|p| p.winner == 0) {
             if let Some(previous) = LAST.with_borrow_mut(|m| m.remove(&(b.a, s, f, 0))) {
                 for p in previous {
@@ -1205,7 +1459,7 @@ impl Search {
                 break;
             }
             while self.tree[id].added < need {
-                let Some(p) = stream.next(&self.map, s, f, &mut self.nodes, cap) else {
+                let Some(p) = stream.next(&self.map, s, f, &mut self.nodes, cap, id == 0) else {
                     break;
                 };
                 if !action
@@ -1519,6 +1773,7 @@ pub extern "C" fn trace() -> usize {
     TRACE.with_borrow(|v| v.as_ptr() as usize)
 }
 const SIZE: usize = 8192;
+
 static mut IO: [i32; SIZE] = [0; SIZE];
 #[no_mangle]
 pub extern "C" fn io() -> *mut i32 {
@@ -1573,6 +1828,7 @@ pub extern "C" fn search() -> usize {
     };
     let shared = data[9] & 16 != 0;
     let mut engine = Search {
+        scratch: Default::default(),
         shared,
         retained: 0,
         shared_hits: 0,
@@ -1652,10 +1908,12 @@ pub extern "C" fn search() -> usize {
                 buf.extend([
                     g.records.len() as i32,
                     g.resets as i32,
-                    g.step_hits as i32,
+                    g.actions.hits as i32,
                     (g.lookups - g.records.len()) as i32,
                     engine.shared_hits as i32,
                     engine.retained as i32,
+                    g.actions.joins as i32,
+                    g.actions.used as i32,
                 ])
             });
             for (e, row) in engine.tree[0].kids.iter().zip(work) {

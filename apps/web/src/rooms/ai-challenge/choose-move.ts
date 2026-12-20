@@ -2,16 +2,18 @@ import { coreTerrainCatalog, coreTerrainMod, coreMatchConditionCatalog, coreUnit
 import { createRoamerSimulation, OutsideModel, createCommandCursor, type GameState, type TerrainCatalog } from "@numeral-lord/game-core";
 import { createTurnQueue, type TurnPlan } from "./turn-queue";
 import { findFinish } from "./finish-turn";
-import { chooseAiIntent as genericSearch } from "./search";
+import { aiIntentKey, chooseAiIntent as genericSearch } from "./search";
 import weightsUrl from "./web-policy.bin?url";
 import { BOARD_COLUMNS, BOARD_ROWS, encodePosition } from "./encode-position";
 import { createHexPolicy } from "./policy";
-import { aiIntentKey, chooseAiIntent } from "./tree/choose.js";
+import { chooseAiIntent } from "./tree/choose.js";
+import { choosePointTurn } from "./tree/point-search.js";
 
 const queue = createTurnQueue();
 const memory = new Map<string, unknown>();
-const MAX_NODES = 12_000;
-const MAX_TIME_MS = 750;
+const legacyMemory = new Map<string, unknown>();
+const MAX_NODES = 120_000;
+const MAX_TIME_MS = 1800;
 let policyPromise: Promise<ReturnType<typeof createHexPolicy>> | undefined;
 
 function loadPolicy() {
@@ -25,9 +27,10 @@ function loadPolicy() {
   return policyPromise;
 }
 
-export async function chooseChallengeMove(state: GameState, terrains: TerrainCatalog) {
+export async function chooseChallengeMove(state: GameState, terrains: TerrainCatalog, points = true) {
   const queued = queue.take(state, terrains);
   if (queued) return queued;
+  const maxTime = points ? MAX_TIME_MS : 750;
   let started = performance.now();
   const branch = createCommandCursor(state, terrains, coreUnitCatalog, coreMatchConditionCatalog);
   const legal = branch.legal();
@@ -52,8 +55,8 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
   const allowedRootKeys = restrict ? new Set(intents.map(aiIntentKey)) : undefined;
   const rootHints = new Map<string, number>();
   const options = () => ({
-    maxNodes: MAX_NODES - tacticalNodes,
-    maxTimeMs: Math.max(1, MAX_TIME_MS - (performance.now() - started)),
+    maxNodes: (points ? MAX_NODES : 12_000) - tacticalNodes,
+    maxTimeMs: Math.max(1, maxTime - (performance.now() - started)),
     ...(allowedRootKeys ? { allowedRootKeys } : {}),
     rootHints
   });
@@ -67,7 +70,7 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
   try {
     const sim = createRoamerSimulation(state, { patterns: coreTerrainMod.spatialPatterns ?? [], rules: coreTerrainMod.rules ?? [] });
     if (state.turn.phase === "action") {
-      const result = findFinish(sim, Math.min(started + MAX_TIME_MS, performance.now() + 24), 320);
+      const result = findFinish(sim, Math.min(started + maxTime, performance.now() + 24), 320);
       tacticalNodes = result.nodes;
       if (result.line && team) {
         const codes = result.line.map(key => {
@@ -96,9 +99,12 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
     }
   }
   try {
-    const first = chooseAiIntent(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, {
-      ...options(), memory, legal: intents, onPlan: (plan: TurnPlan, alternatives) => queue.prepare(state, terrains, plan, alternatives, checked)
-    });
+    const params = {
+      ...options(), memory: points ? memory : legacyMemory, legal: intents,
+      onPlan: (plan: TurnPlan, alternatives: TurnPlan[]) => queue.prepare(state, terrains, plan, alternatives, checked)
+    };
+    const first = points ? choosePointTurn(state, params) :
+      chooseAiIntent(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, params);
     return queue.take(state, terrains) ?? first;
   } catch (error) {
     if (!(error instanceof OutsideModel)) throw error;

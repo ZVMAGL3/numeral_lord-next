@@ -45,6 +45,13 @@ export function planner(state, options = {}) {
   function evaluate(t, side) {
     if (!hubs.some(i => t.a[i] > 0)) return -Infinity;
     if (!hubs.some(i => t.a[i] < 0)) return Infinity;
+    if (options.pointsOnly) {
+      let diff = 0;
+      // Order prefixes by the material swing if both players stop.
+      // This preserves expansion moves that only affect the next payment.
+      for (let i = 0; i < n; i++) diff += t.a[i] + Math.sign(t.a[i]) * t.p[i];
+      return diff;
+    }
     return side * actionFeatures({ n, adj, base, cuts }, t, side, model.risk).score;
   }
 

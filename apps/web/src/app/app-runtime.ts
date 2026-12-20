@@ -348,7 +348,7 @@ export function useAppRuntime(): AppRuntime {
   // 页面类别来自路由元信息，只供跨页连接副作用判断，不负责选择页面组件。
   const activeRouteSection = computed(() => route.meta.page ?? "home");
   const isAiPage = computed(() => activeRouteSection.value === "ai");
-  const aiMatch = shallowRef<{ humanId: PlayerId; catalogs: MapCatalogs; challenge: boolean } | null>(null);
+  const aiMatch = shallowRef<{ humanId: PlayerId; catalogs: MapCatalogs; challenge: boolean; pointSearch: boolean } | null>(null);
   const aiSetupError = ref("");
   const aiTurnFailed = ref(false);
   const aiMaps = computed(() => [aiChallengeMap, ...configuredMaps.value.filter((map) => canPlayAgainstAi(map.definition))]);
@@ -784,7 +784,7 @@ export function useAppRuntime(): AppRuntime {
     void router.push({ path: "/ai", query: withoutRoomInvite(route.query) });
   }
 
-  function startAiMatch(map: ConfiguredMap, seat: 1 | 2): void {
+  function startAiMatch(map: ConfiguredMap, seat: 1 | 2, pointSearch = true): void {
     aiSetupError.value = "";
     if (!isAiPage.value || relayRoom || !canPlayAgainstAi(map.definition)) return;
     try {
@@ -801,7 +801,7 @@ export function useAppRuntime(): AppRuntime {
         ...catalogs,
         playerDisplayNames: {
           [humanId]: playerName.value.trim() || "玩家",
-          [`player-${seat === 1 ? 2 : 1}`]: challenge ? "数字领主 AI · 强力版" : "数字领主 AI"
+          [`player-${seat === 1 ? 2 : 1}`]: challenge ? (pointSearch ? "数字领主 AI · 点数深搜" : "数字领主 AI · 强力版") : "数字领主 AI"
         },
         friendlyFire: false
       });
@@ -812,7 +812,7 @@ export function useAppRuntime(): AppRuntime {
       notation.value = [];
       matchClock.value = startMatchClocks(next, aiLobbySettings, Date.now());
       matchStore.setGame(next);
-      aiMatch.value = { humanId, catalogs, challenge };
+      aiMatch.value = { humanId, catalogs, challenge, pointSearch };
       saveRecording(startRecording(next, {
         id: `ai-${createCommandId()}`, mode: "ai", mapCode: map.code, mapName: map.definition.name,
         playerId: humanId, startedAt: Date.now(), initialSequence: next.sequence, roomModSettings: {}
@@ -866,7 +866,7 @@ export function useAppRuntime(): AppRuntime {
         const result = executeLocalCommand(createCommandFromIntent(state, data.intent, createCommandId()), true);
         if (!result.accepted) fail();
       };
-      const request: AiTurnRequest = { state, terrains, challenge: match.challenge };
+      const request: AiTurnRequest = { state, terrains, challenge: match.challenge, pointSearch: match.pointSearch };
       aiTurnTimeout = setTimeout(fail, 8_000);
       worker.postMessage(request);
     } catch {

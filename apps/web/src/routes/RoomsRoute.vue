@@ -10,6 +10,7 @@ if (!runtime) throw new Error("房间页未连接应用运行时");
 const page = proxyRefs(runtime.rooms);
 const boardRef = ref<InstanceType<typeof HexBoard> | null>(null);
 const aiMapIndex = ref(0);
+const pointSearch = ref(true);
 const aiHumanSeat = ref<1 | 2>(1);
 const aiMaps = computed(() => page.aiMaps as readonly ConfiguredMap[]);
 const selectedAiMap = computed(() => aiMaps.value[aiMapIndex.value] ?? aiMaps.value[0]!);
@@ -22,7 +23,7 @@ onBeforeUnmount(() => page.registerGameBoard(null));
 <template>
   <section v-if="page.isAiPage && !page.showGame" class="ai-setup">
     <h2>挑战数字领主 AI</h2>
-    <form class="ai-setup-form" @submit.prevent="page.startAiMatch(selectedAiMap, aiHumanSeat)">
+    <form class="ai-setup-form" @submit.prevent="page.startAiMatch(selectedAiMap, aiHumanSeat, pointSearch)">
       <label>地图
         <select v-model.number="aiMapIndex">
           <option v-for="(map, index) in aiMaps" :key="`${index}-${map.definition.id}`" :value="index">{{ map.definition.name }}</option>
@@ -32,6 +33,12 @@ onBeforeUnmount(() => page.registerGameBoard(null));
         <select v-model.number="aiHumanSeat">
           <option :value="1">1 号位 · 先手</option>
           <option :value="2">2 号位 · 后手</option>
+        </select>
+      </label>
+      <label v-if="aiMapIndex === 0" class="ai-engine">AI 搜索方式
+        <select v-model="pointSearch">
+          <option :value="true">点数深搜 · 实验版</option>
+          <option :value="false">蒙特卡洛 · 原强力版</option>
         </select>
       </label>
       <p v-if="page.aiSetupError" class="entry-error" role="alert">{{ page.aiSetupError }}</p>
@@ -229,7 +236,7 @@ onBeforeUnmount(() => page.registerGameBoard(null));
 .ai-setup-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .ai-setup-form label { display: grid; gap: 6px; color: #c5d7e8; }
 .ai-setup-form select { width: 100%; min-height: 44px; padding: 8px; border: 1px solid #3f6079; border-radius: 8px; color: #eef4ff; background: #101b29; font: inherit; color-scheme: dark; }
-.ai-setup-form p, .ai-setup-form button { grid-column: 1 / -1; }
+.ai-setup-form .ai-engine, .ai-setup-form p, .ai-setup-form button { grid-column: 1 / -1; }
 .ai-setup-form button { min-height: 44px; margin: 0; }
 .battle-match-pane > .battle-ai-entry { grid-area: auto / 1 / auto / -1; color: #a1e7da; }
 @media (max-width: 620px) {

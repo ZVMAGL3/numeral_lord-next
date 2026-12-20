@@ -62,7 +62,7 @@ function beamSearch(sim, t, side, limit, width, depth, rootFilter, order, graph 
 }
 // Generate complete turns. The caller compares them after opponent play.
 // An incomplete allocation at the deadline must not look like a handoff.
-export function plans(sim, t, side, funds, limit, width, root) {
+export function plans(sim, t, side, funds, limit, width, root, capacity = width * 2) {
   const action = root?.action ?? true;
   const candidates = [], seen = new Set();
   const reserve = Math.min(Math.floor((limit - sim.nodes) / 2), funds * width * 2);
@@ -145,13 +145,13 @@ export function plans(sim, t, side, funds, limit, width, root) {
     if (!unique.has(key)) unique.set(key, line);
     else sim.stats.mergedPurchases++;
   }
-  const count = Math.ceil(width * 2 / Math.max(1, unique.size));
+  const count = Math.ceil(capacity / Math.max(1, unique.size));
   // Share tactical work across lines, reserving at least one purchase per line.
   const guardShare = Math.max(0, Math.floor((limit - sim.nodes) / Math.max(1, unique.size)) - funds);
   for (let rank = 0; rank < count; rank++) {
     let any = false;
     for (const line of unique.values()) {
-      if (candidates.length >= width * 2 || !sim.valid(limit)) return candidates;
+      if (candidates.length >= capacity || !sim.valid(limit)) return candidates;
       const { t: next, plan } = allocate(line.t, sim, side, funds, rank, limit, count, sim.nodes + guardShare);
       if (plan.length !== funds) continue;
       any = true;

@@ -19,7 +19,15 @@ function allocate(t, sim, side, points, rank, limit, count, guardLimit) {
 }
 
 function beamSearch(sim, t, side, limit, width, depth, rootFilter, order, graph = actionGraph(sim, side)) {
-  let top = { t, score: graph.score(t), moves: [] };
+  // One parent link per branch. Do not copy complete paths for states
+  // that will be discarded at the end of the layer.
+  const materialize = line => {
+    if (line.path) return line.path;
+    const moves = [];
+    for (let node = line; node.parent; node = node.parent) moves.push(node.code);
+    return line.path = { t: line.t, score: line.score, moves: moves.reverse() };
+  };
+  let top = { t, score: graph.score(t) };
   let active = [top];
   const lines = [top], seen = new Set();
   for (let d = 0; d < depth && active.length && sim.valid(limit); d++) {
@@ -37,12 +45,12 @@ function beamSearch(sim, t, side, limit, width, depth, rootFilter, order, graph 
           continue;
         seen.add(next);
         const score = graph.score(next);
-        const line = { t: next, score, moves: row.moves.concat(m.code) };
+        const line = { t: next, score, parent: row, code: m.code };
         if (score === -Infinity) continue;
         if (score > top.score)
           top = line;
         if (score === Infinity)
-          return { top, lines: [top] };
+          return { top: materialize(top), lines: [materialize(top)] };
         layer.push(line);
       }
     }
@@ -50,7 +58,7 @@ function beamSearch(sim, t, side, limit, width, depth, rootFilter, order, graph 
     active = layer.slice(0, width);
     lines.push(...active);
   }
-  return { top, lines: lines.sort((a, b) => b.score - a.score) };
+  return { top: materialize(top), lines: lines.sort((a, b) => b.score - a.score).map(materialize) };
 }
 // Generate complete turns. The caller compares them after opponent play.
 // An incomplete allocation at the deadline must not look like a handoff.
@@ -129,12 +137,20 @@ export function plans(sim, t, side, funds, limit, width, root) {
   }
   // Interleave independent action lines before spending the remaining
   // budget on the next best allocations for each line.
-  const count = Math.ceil(width * 2 / Math.max(1, distinct.size));
+  // A common suffix can leave several prefixes at the same position.
+  // The handoff clears fatigue and counters, so purchase only once.
+  const unique = new Map();
+  for (const line of distinct.values()) {
+    const key = line.t.a.join(",");
+    if (!unique.has(key)) unique.set(key, line);
+    else sim.stats.mergedPurchases++;
+  }
+  const count = Math.ceil(width * 2 / Math.max(1, unique.size));
   // Share tactical work across lines, reserving at least one purchase per line.
-  const guardShare = Math.max(0, Math.floor((limit - sim.nodes) / Math.max(1, distinct.size)) - funds);
+  const guardShare = Math.max(0, Math.floor((limit - sim.nodes) / Math.max(1, unique.size)) - funds);
   for (let rank = 0; rank < count; rank++) {
     let any = false;
-    for (const line of distinct.values()) {
+    for (const line of unique.values()) {
       if (candidates.length >= width * 2 || !sim.valid(limit)) return candidates;
       const { t: next, plan } = allocate(line.t, sim, side, funds, rank, limit, count, sim.nodes + guardShare);
       if (plan.length !== funds) continue;

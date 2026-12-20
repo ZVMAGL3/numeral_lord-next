@@ -117,8 +117,18 @@ it("shares action edges and reinforcement analysis across competing turn plans",
   const state = createMatchFromMapCode(aiChallengeMap.code);
   const totals: Record<string, number> = {};
   chooseAiIntent(state, coreTerrainCatalog, coreUnitCatalog, coreMatchConditionCatalog, {
-    maxNodes: 12000, metrics: counts => Object.assign(totals, counts)
+    maxNodes: 12000, metrics: counts => Object.assign(totals, counts),
+    inspect: turns => {
+      expect(turns.length).toBeGreaterThan(1);
+      for (const turn of turns) {
+        expect(turn.winProbability).toBeCloseTo((turn.score + 1) / 2);
+        expect(turn.winProbability).toBeGreaterThanOrEqual(0);
+        expect(turn.winProbability).toBeLessThanOrEqual(1);
+        expect(turn.visits).toBeGreaterThanOrEqual(0);
+      }
+    }
   });
+  expect(totals.mergedPurchases).toBeGreaterThan(0);
   expect(totals.deploymentHits).toBeGreaterThan(0);
   expect(totals.cutHits).toBeGreaterThan(0);
   expect(totals.scoreHits).toBeGreaterThan(0);

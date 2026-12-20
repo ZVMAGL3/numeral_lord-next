@@ -7,10 +7,7 @@ games = json.load(open(sys.argv[1], encoding="utf8"))
 rows = [row for g in games for row in g["rows"]]
 groups = np.array([g["opening"] for g in games for _ in g["rows"]])
 y = np.array([r["y"] for r in rows])
-own, rival = [np.array([r[k] for r in rows]) for k in ("own", "rival")]
-delta = own - rival
 weights = np.array([1 / len(g["rows"]) for g in games for _ in g["rows"]])
-heads = np.array([[r["value"], r["turn"]] for r in rows])
 # Fit only on other openings. The optimizer's tolerance has no game meaning.
 def logistic(x, train, export=False):
     x = np.column_stack([np.ones(len(y)), x])
@@ -41,6 +38,19 @@ def report(label, p):
         round(float(np.average(errors[fold == f], weights=weights[fold == f])), 4)
         for f in range(5)])
 
+if "lost" in rows[0]:
+    # Bernoulli maximum likelihood on observed ownership after the attacker's turn.
+    events = [[r["lost"][i] for r in rows if r["lost"][i] is not None] for i in range(2)]
+    risk = [sum(group) / len(group) for group in events]
+    print(list(map(len, events)), "observations, estimated risk", risk)
+    if len(sys.argv) > 2:
+        with open(sys.argv[2], "w", encoding="utf8") as output:
+            print(json.dumps({"risk": risk}), file=output)
+    sys.exit()
+
+own, rival = [np.array([r[k] for r in rows]) for k in ("own", "rival")]
+delta = own - rival
+heads = np.array([[r["value"], r["turn"]] for r in rows])
 for label, p in zip(["value", "turn", "average"], [*heads.T, heads.mean(axis=1)]):
     report(label, p)
 # Current economic formula on a handoff with both purchase balances zeroed.

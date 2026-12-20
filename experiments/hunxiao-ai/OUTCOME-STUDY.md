@@ -35,3 +35,16 @@ python experiments/hunxiao-ai/outcome-study.py node_modules/.cache/outcome.json 
 ```
 
 与 bd50cf7 在默认种子的 20 个开局同预算换边对战，先手 6 胜 14 负，后手 17 胜 3 负。样本量有限，尤其不能推断先手强度已改善。
+
+## 行动前缀与整回合树
+
+用 outcome-data.mjs 的 --actions 选项重放同一批历史对局。每个行动局面分别选出双方当下能被单击攻破且断电范围最大的通电格，观察攻击方行动结束后原阵营是否仍占有该格。当前行动方的目标观察到对手回合结束，未完成观察的样本不计。统计按局面计数，同一目标可能在多个连续局面出现。此处估计分组频率，不能当作单个格子的精确失守率。
+
+```powershell
+node apps/server/node_modules/tsx/dist/cli.mjs --tsconfig experiments/hunxiao-ai/tsconfig.json experiments/hunxiao-ai/outcome-data.mjs experiments/hunxiao-ai/runs/dec13-pressure node_modules/.cache/risk.json --actions
+python experiments/hunxiao-ai/outcome-study.py node_modules/.cache/risk.json apps/web/src/rooms/ai-challenge/tree/action-value.json
+```
+
+行动前缀按兵力、一次收入以及按上述概率折算的断电损失排序。增援动态规划仍用可投送路线与防守阈值近似生成组合。只在同一方、同一余额、结束行动后合并兵力相同的增援起点。完整回合交给换手模型，再由 PUCT 回传。inspect 返回完整候选路径、访问数和根玩家视角的估计胜率。未访问分支仅有模型预测。深度、时间与节点预算有限，搜索均值不保证收敛或校准。
+
+与 8ee0e49 的开发组 12 个开局换边为 13 胜 11 负，另用 ARENA_SEED=179387 的 16 个开局换边为 19 胜 13 负。两批可能共享初始局面，不宜当作完全独立的试验。

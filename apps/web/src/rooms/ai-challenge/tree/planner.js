@@ -1,8 +1,10 @@
 // Hunxiao planner for the standard two-seat, one-step roamer rules.
 // Signed stacks are relative to the root actor. Only the shared game engine
 // advances the actual match. A hypothetical turn has fresh per-cell counters.
-import { createRoamerBoard, createRoamerSimulation, createAssaultAnalyzer, positionValue, powerCuts } from "@numeral-lord/game-core";
+import { createRoamerBoard, createRoamerSimulation, createAssaultAnalyzer, powerCuts } from "@numeral-lord/game-core";
 import { coreTerrainMod } from "@numeral-lord/core-content";
+import { actionFeatures } from "./action-value.js";
+import model from "./action-value.json";
 import { aiIntentKey } from "../search.js";
 export { aiIntentKey };
 export function planner(state, options = {}) {
@@ -13,7 +15,7 @@ export function planner(state, options = {}) {
   const q = new Int32Array(n);
   const fresh = () => new Int32Array(n);
   const budget = options.maxNodes ?? 2400, deadline = performance.now() + (options.maxTimeMs ?? Infinity);
-  const stats = { chargeHits: 0, edgeHits: 0, transpositions: 0, scoreHits: 0, deployments: 0, deploymentHits: 0,
+  const stats = { mergedPurchases: 0, chargeHits: 0, edgeHits: 0, transpositions: 0, scoreHits: 0, deployments: 0, deploymentHits: 0,
     cuts: 0, cutHits: 0, inferred: 0, inferenceHits: 0, expansionHits: 0 };
   let nodes = 0;
   function valid(limit) { return nodes < limit && performance.now() < deadline; }
@@ -39,15 +41,11 @@ export function planner(state, options = {}) {
   }
   const code = m => m.unitId ? idx.get(state.units[m.unitId].cellId) * n + (m.type === "reinforce-unit" ? idx.get(state.units[m.unitId].cellId) : idx.get(m.destinationId ?? m.targetId)) : -1;
   const actions = board.actions;
-  // All candidates at this boundary have the same unspent funds. The
-  // economic model compares them in troops, including income and cut risk.
+  // Forecast one payment and the observed probability of losing supply.
   function evaluate(t, side) {
     if (!hubs.some(i => t.a[i] > 0)) return -Infinity;
     if (!hubs.some(i => t.a[i] < 0)) return Infinity;
-    const x = { ...engine.root, t, side, phase: "action", funds: { 1: 0, "-1": 0 } };
-    const value = positionValue(engine, x);
-    cutsByGrid.set(t.p, value.cuts);
-    return value.score;
+    return side * actionFeatures({ n, adj, base, cuts }, t, side, model.risk).score;
   }
 
   // Search for an executable assault, including a sacrificial first strike.

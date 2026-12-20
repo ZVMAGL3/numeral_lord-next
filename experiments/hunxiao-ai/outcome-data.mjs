@@ -1,3 +1,4 @@
+import { actionFeatures } from "../../apps/web/src/rooms/ai-challenge/tree/action-value.js";
 import { outcomeFeatures } from "../../apps/web/src/rooms/ai-challenge/tree/outcome.js";
 import { readFileSync, readdirSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -26,18 +27,38 @@ function replay(moves) {
   if (seen.has(key)) return;
   seen.add(key);
   let state = env.initialState(), opening;
+  const actions = [];
+  let pending = [];
   const rows = [];
   for (const m of moves) {
     const before = state;
+    if (process.argv[4] === "--actions" && state.turn.round >= 2 && state.turn.phase === "action") {
+      const sim = planner(state);
+      const x = actionFeatures(sim, sim.root, 1);
+      const targets = x.targets.map(i => i < 0 ? null : Object.values(state.cells)[i].id);
+      const row = { team: env.team(state), targets, lost: [null, null] };
+      actions.push(row);
+      pending.push(row);
+    }
     state = env.step(state, m);
-    if (state.result || state.turn.currentPlayerId === before.turn.currentPlayerId) continue;
+    if (!state.result && state.turn.currentPlayerId === before.turn.currentPlayerId) continue;
+    for (const row of pending) {
+      const ownTurn = env.team(before) === row.team;
+      const cell = row.targets[ownTurn ? 1 : 0];
+      if (cell) {
+        const unit = state.units[state.cells[cell].unitId];
+        row.lost[ownTurn ? 1 : 0] = Number(!unit || (state.players[unit.ownerId].teamId === row.team) === ownTurn);
+      }
+    }
+    pending = pending.filter(row => env.team(before) === row.team);
+    if (state.result) continue;
     if (state.turn.round < 2) continue;
     opening ??= planner(state).root.a.join(",");
-    rows.push(snapshot(state));
+    if (process.argv[4] !== "--actions") rows.push(snapshot(state));
   }
   const winners = state.result?.winningTeamIds;
-  if (winners?.length === 1 && rows.length)
-    games.push({ opening, rows: rows.map(({ team, ...r }) => ({ ...r, y: +(team === winners[0]) })) });
+  if (winners?.length === 1 && (rows.length || actions.length))
+    games.push({ opening, rows: (actions.length ? actions : rows).map(({ team, targets, ...r }) => ({ ...r, y: +(team === winners[0]) })) });
 }
 for (const run of readdirSync(source).sort()) {
   if (process.argv[4] === "--arena") {

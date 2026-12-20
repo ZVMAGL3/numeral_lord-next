@@ -12,7 +12,7 @@ export { aiIntentKey };
 // supply. No counter or exhaustion survives, and model inputs exclude cash.
 // Path-dependent visits, root policy hints and exploration stay on edges.
 function assessment(sim, plan, mover, net) {
-  if (plan.winner) return { x: [], value: plan.winner, policy: 0, estimate: plan.winner };
+  if (plan.winner) return { x: [], value: plan.winner, policy: 0 };
   const key = mover + "/" + plan.t.a.join(",");
   const prior = sim.assessments.get(key);
   if (prior) {
@@ -26,7 +26,7 @@ function assessment(sim, plan, mover, net) {
   // for the root player, reserving exact +/-1 for proven terminal outcomes.
   const prediction = -mover * outcomeValue(sim, plan.t, -mover);
   const value = Math.max(-1 + Number.EPSILON, Math.min(1 - Number.EPSILON, prediction));
-  const result = { x, value, estimate: value, policy: model.policy };
+  const result = { x, value, policy: model.policy };
   if (sim.assessments.size >= 1024) sim.assessments.delete(sim.assessments.keys().next().value);
   sim.assessments.set(key, result);
   return result;
@@ -43,8 +43,8 @@ function income(t, side) {
 // A child represents a handoff, so its side is the next decision maker.
 function children(sim, candidates, mover, net, hints) {
   const kids = candidates.map(plan => {
-    const { x, value, policy, estimate } = assessment(sim, plan, mover, net);
-    const prior = policy + mover * estimate + (hints?.get(plan.first) ?? 0);
+    const { x, value, policy } = assessment(sim, plan, mover, net);
+    const prior = policy + mover * value + (hints?.get(plan.first) ?? 0);
     return { ...plan, x, value, prior, side: -mover, n: 0, sum: 0, kids: null };
   });
   const peak = Math.max(...kids.map(k => k.prior));
@@ -126,8 +126,11 @@ export function chooseAiIntent(state, terrains, units, conditions, options = {})
       !k.winner && k.t.a.every((v, i) => v === sim.root.a[i]));
   sim.stats.reusedVisits = reused?.n ?? 0;
   sim.stats.similarHints = fresh && !reused ? suggest(sim, prior.replies, moves, hints) : 0;
+  // Grow branch capacity with available work and legal alternatives.
+  // Square-root widening leaves budget for both coverage and revisits.
+  const width = Math.max(1, Math.ceil(Math.sqrt(Math.min(moves.size + funds, Math.sqrt(budget)))));
   const roots = plans(sim, sim.root, 1, funds, Math.floor(budget * (action ? 0.31 : 0.22)),
-    5, { action, moves, hints });
+    width, { action, moves, hints });
   if (!roots.length) {
     const fallback = [...moves.keys()].sort((a, b) => hints.get(b) - hints.get(a))[0];
     options.metrics?.(sim.stats);
@@ -172,9 +175,11 @@ export function chooseAiIntent(state, terrains, units, conditions, options = {})
     root.kids.forEach((k, i) => { k.prior = 0.75 * k.prior + 0.25 * noise[i] / sum; });
   }
   const cache = new Map();
-  for (let pass = 0; pass < 128 && sim.valid(budget); pass++) {
+  let stalled = 0;
+  for (let pass = 0; pass < budget && sim.valid(budget); pass++) {
     if (root.kids.every(k => k.winner === -1)) break;
     const path = [root], prefixes = [];
+    const before = sim.nodes;
     let leaf = root;
     while (leaf.kids?.length && !leaf.winner && path.length <= 7) {
       leaf = select(leaf, prefixes);
@@ -190,7 +195,7 @@ export function chooseAiIntent(state, terrains, units, conditions, options = {})
         const share = Math.floor(remaining / Math.max(1, root.kids.length - pass));
         const cap = Math.min(budget, sim.nodes + Math.min(share, Math.max(
           Math.floor(budget / 32), sim.actions(t, side).length * Math.max(1, points))));
-        variants = plans(sim, t, side, points, cap, 5);
+        variants = plans(sim, t, side, points, cap, Math.max(1, Math.ceil((cap - sim.nodes) ** 0.25)));
         // A partial expansion at a budget boundary is not authoritative.
         if (variants.length && sim.valid(cap)) cache.set(key, variants);
       } else sim.stats.expansionHits++;
@@ -201,6 +206,9 @@ export function chooseAiIntent(state, terrains, units, conditions, options = {})
         path.push(leaf);
       }
     }
+    // Stop after repeated visits without new engine transitions.
+    stalled = before === sim.nodes ? stalled + 1 : 0;
+    if (stalled > root.kids.length) break;
     const result = leaf.winner || leaf.value;
     for (const node of [...path, ...prefixes]) {
       node.n++;
@@ -210,7 +218,10 @@ export function chooseAiIntent(state, terrains, units, conditions, options = {})
   const score = k => k.winner || (k.n ? k.sum / k.n : k.value);
   const ranked = root.kids.sort((a, b) =>
     Number(a.winner === -1) - Number(b.winner === -1) || b.n - a.n || score(b) - score(a));
-  options.inspect?.(ranked.map(k => ({ intent: moves.get(k.first), score: score(k) })), sim.nodes);
+  options.inspect?.(ranked.map(k => ({
+    intent: moves.get(k.first), score: score(k), visits: k.n,
+    winProbability: (1 + score(k)) / 2, moves: k.moves, buys: k.buys
+  })), sim.nodes);
   let chosen = ranked[0];
   if (options.random) {
     const mass = ranked.map(k => k.winner === -1 ? 0 : k.n);

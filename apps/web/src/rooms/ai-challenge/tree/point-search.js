@@ -71,7 +71,7 @@ export function choosePointTurn(state, options) {
   const moves = new Map(options.legal.map(m => [sim.code(m), m]));
   const hints = new Map(options.legal.map(m => [sim.code(m), options.rootHints?.get(aiIntentKey(m)) ?? 0]));
   const bank = Object.values(state.players).find(p => p.id !== actor).reinforcementPoints;
-  const root = { t: sim.root, side: 1, funds: state.players[actor].reinforcementPoints };
+  const root = { t: sim.root, phase: state.turn.phase, side: 1, funds: state.players[actor].reinforcementPoints };
   // Re-root only a fresh, exact handoff, never reuse a prior depth's value.
   // Retain plain plan lists, not old nodes or their parents.
   const previous = options.memory?.get(actor);
@@ -89,7 +89,7 @@ export function choosePointTurn(state, options) {
     const limit = Math.min(sim.budget, sim.nodes + (initial ? 3200 : node.reply ? 1600 : Math.max(240, funds * 20)));
     const capacity = initial ? 7 : node.reply ? 3 : 2;
     const lines = plans(sim, t, side, funds, limit, initial || node.reply ? 5 : 2,
-      initial ? { action: state.turn.phase === "action", moves, hints } : undefined, capacity);
+      initial ? { action: node.phase === "action", moves, hints } : undefined, capacity);
     // An interrupted expansion may omit the opponent's strongest reply.
     // Discard that iteration instead of backing up a partial candidate set.
     if (!initial && !sim.valid(sim.budget)) return [];
@@ -104,12 +104,12 @@ export function choosePointTurn(state, options) {
     }
     const edges = [];
     for (const plan of lines) {
-      let income = initial ? bank : 0;
-      for (let i = 0; i < sim.n; i++) if (side * plan.t.a[i] < 0) income += plan.t.p[i];
-      const key = keyOf(plan.t, -side, income);
+      const child = sim.machine.successor(plan, side, initial ? bank : 0);
+      const key = child.phase + "/" + keyOf(child.t, child.side, child.funds);
       let next = table.get(key);
       if (!next) {
-        next = { reply: initial, side: -side, funds: income, t: plan.t, winner: plan.winner, points: balance(plan.t) };
+        next = child;
+        next.reply = initial;
         table.set(key, next);
       } else stats.merged++;
       edges.push({ plan, next });
@@ -121,7 +121,7 @@ export function choosePointTurn(state, options) {
   if (options.inspect) {
     const pv = [];
     for (let r = result; r?.edge; r = r.child) pv.push(r.edge.plan);
-    options.inspect({ ...stats, commutations: sim.stats.commutations, nodes: sim.nodes, positions: table.size, depth: result?.depth ?? 0,
+    options.inspect({ ...stats, machine: sim.machine.metrics(), commutations: sim.stats.commutations, nodes: sim.nodes, positions: table.size, depth: result?.depth ?? 0,
       score: result?.score, pv });
   }
   if (!plan) return moves.get(-1) ?? options.legal[0];

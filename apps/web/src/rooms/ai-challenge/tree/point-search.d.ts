@@ -10,6 +10,7 @@ interface PointOptions {
   rootHints?: ReadonlyMap<string, number>;
   onPlan?: (plan: TurnPlan, alternatives: TurnPlan[]) => void;
   inspect?: (result: {
+    machine: Readonly<Record<string, number>>;
     depth: number; nodes: number; positions: number; hits: number; merged: number; reused: number;
     commutations: number; cutoffs: number; score?: number; pv: TurnPlan[];
   }) => void;

@@ -17,7 +17,7 @@ function equal(a, b) {
   return true;
 }
 
-export function actionGraph(sim, side, pool = []) {
+export function actionGraph(sim, side, pool = null) {
   // One arena per search. A slot belongs to its graph until the caller
   // copies the surviving handoffs. Discarded siblings never reach the tree.
   let used = 0;
@@ -55,8 +55,7 @@ export function actionGraph(sim, side, pool = []) {
           return move.next = existing;
         }
       }
-      const out = pool[used] ??= { a: new Int32Array(sim.n), p: new Uint8Array(sim.n),
-        spent: new Uint8Array(sim.n), counter: new Uint8Array(sim.n), swing: 0 };
+      const out = pool ? sim.machine.slot(used) : undefined;
       const next = sim.apply(t, move.i, move.j, out);
       const key = bucket(next, side);
       const head = states.get(key);

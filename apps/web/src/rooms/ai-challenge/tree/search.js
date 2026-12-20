@@ -4,18 +4,8 @@ import { allocations } from "./allocations.js";
 function allocate(t, sim, side, points, rank, limit, count, guardLimit) {
   const options = allocations(sim, t, side, points, limit, count, guardLimit);
   const plan = options[rank] ?? [];
-  let next = t;
-  for (let k = 0; k < plan.length;) {
-    let end = k + 1;
-    while (end < plan.length && plan[end] === plan[k]) end++;
-    if (!sim.valid(limit) || sim.nodes + end - k > limit) return { t, plan: [] };
-    next = sim.charge(next, plan[k], side * (end - k));
-    k = end;
-  }
-  next = sim.renew(next);
-  const paths = sim.replies.get(t);
-  if (paths) sim.replies.set(next, paths);
-  return { t: next, plan };
+  const next = sim.machine.reinforce(t, side, points, plan, limit);
+  return next ? { t: next, plan } : { t, plan: [] };
 }
 
 function beamSearch(sim, t, side, limit, width, depth, rootFilter, order, graph = actionGraph(sim, side)) {
@@ -64,6 +54,7 @@ function beamSearch(sim, t, side, limit, width, depth, rootFilter, order, graph 
 // An incomplete allocation at the deadline must not look like a handoff.
 export function plans(sim, t, side, funds, limit, width, root, capacity = width * 2) {
   const action = root?.action ?? true;
+  const turn = sim.machine.start(t, side, funds, action);
   const candidates = [], seen = new Set();
   const reserve = Math.min(Math.floor((limit - sim.nodes) / 2), funds * width * 2);
   // Finish a promising prefix even when the wide beam runs out of
@@ -74,7 +65,7 @@ export function plans(sim, t, side, funds, limit, width, root, capacity = width 
     if (win && (!root || root.moves.has(win[0]))) {
       let after = t;
       for (const code of win) after = sim.apply(after, Math.floor(code / sim.n), code % sim.n);
-      return [{ t: after, first: win[0], moves: win, buys: [], winner: side }];
+      return [{ t: sim.machine.finish(turn, after), first: win[0], moves: win, buys: [], winner: side }];
     }
   }
   const graph = actionGraph(sim, side, sim.beginGraph());
@@ -98,19 +89,11 @@ export function plans(sim, t, side, funds, limit, width, root, capacity = width 
     }
     lines.sort((a, b) => b.score - a.score);
   }
-  // Pooled snapshots expire on the next expansion. Keep only handoffs
-  // and their tactical witnesses in the persistent cross-turn graph.
-  function persist(t) {
-    const copy = { a: t.a.slice(), p: t.p.slice(), spent: t.spent.slice(), counter: t.counter.slice() };
-    const paths = sim.replies.get(t);
-    if (paths) sim.replies.set(copy, paths);
-    return copy;
-  }
   const distinct = new Map();
   for (const line of lines) {
     const first = line.moves[0] ?? -1;
     if (action && root && !root.moves.has(first)) continue;
-    if (line.score === Infinity) return [{ t: persist(line.t), first, moves: line.moves, buys: [], winner: side }];
+    if (line.score === Infinity) return [{ t: sim.machine.finish(turn, line.t), first, moves: line.moves, buys: [], winner: side }];
     if (!distinct.has(first)) distinct.set(first, line);
     if (distinct.size === width) break;
   }
@@ -132,7 +115,7 @@ export function plans(sim, t, side, funds, limit, width, root, capacity = width 
       if (!line.moves.length || !sim.valid(cap)) continue;
       const tail = beamSearch(sim, line.t, side, cap, 1, sim.n, undefined, undefined, graph).top;
       const moves = line.moves.concat(tail.moves);
-      if (tail.score === Infinity) return [{ t: persist(tail.t), first: moves[0], moves, buys: [], winner: side }];
+      if (tail.score === Infinity) return [{ t: sim.machine.finish(turn, tail.t), first: moves[0], moves, buys: [], winner: side }];
       distinct.set(key, { t: tail.t, moves });
     }
   }
@@ -141,12 +124,13 @@ export function plans(sim, t, side, funds, limit, width, root, capacity = width 
     const key = board.a.join(",");
     if (seen.has(key)) return;
     seen.add(key);
-    candidates.push({ t: persist(board), first, moves, buys, winner: 0 });
+    candidates.push({ t: sim.machine.handoff(turn, board, buys.length), first, moves, buys, winner: 0 });
   }
   // Interleave independent action lines before spending the remaining
   // budget on the next best allocations for each line.
   // A common suffix can leave several prefixes at the same position.
   // The handoff clears fatigue and counters, so purchase only once.
+  sim.machine.stop(turn);
   const unique = new Map();
   for (const line of distinct.values()) {
     const key = line.t.a.join(",");

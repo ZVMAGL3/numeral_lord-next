@@ -29,19 +29,32 @@ const supported = new Set(["core/plain", "core/stronghold", "core/ocean", "core/
  */
 export function createRoamerBoard(state: GameState, standardRules: Rules) {
   const board = boardKernel(state, standardRules);
+  const packed = new WeakMap<RoamerBoard, Uint8Array>();
+  function allocate(): RoamerBoard {
+    const n = board.n, buffer = new ArrayBuffer(n * 7);
+    const t = { a: new Int32Array(buffer, 0, n), p: new Uint8Array(buffer, 4 * n, n),
+      spent: new Uint8Array(buffer, 5 * n, n), counter: new Uint8Array(buffer, 6 * n, n) };
+    packed.set(t, new Uint8Array(buffer));
+    return t;
+  }
   // A caller may supply an exclusively owned destination. Never modify
   // the parent or expose the kernel's mutable cursor through this API.
   function applyInto(t: RoamerBoard, i: number, j: number, out: RoamerBoard) {
     if (out.a === t.a || out.p === t.p || out.spent === t.spent || out.counter === t.counter)
       throw new RangeError("Transition destination aliases its parent");
-    out.a.set(t.a);
-    out.p.set(t.p);
-    out.spent.set(t.spent);
-    out.counter.set(t.counter);
+    const source = packed.get(t), dest = packed.get(out);
+    if (source && dest) {
+      dest.set(source);
+    } else {
+      out.a.set(t.a);
+      out.p.set(t.p);
+      out.spent.set(t.spent);
+      out.counter.set(t.counter);
+    }
     return board.apply(out, i, j, undefined, true);
   }
   return {
-    ...board, applyInto,
+    ...board, applyInto, allocate,
     apply: (t: RoamerBoard, i: number, j: number) => board.apply(t, i, j),
     charge: (t: RoamerBoard, i: number, add = 1) => board.charge(t, i, add)
   };

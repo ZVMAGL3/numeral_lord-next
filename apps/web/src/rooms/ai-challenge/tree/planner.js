@@ -1,3 +1,4 @@
+import { turnMachine } from "./turn-machine.js";
 // Hunxiao planner for the standard two-seat, one-step roamer rules.
 // Signed stacks are relative to the root actor. Only the shared game engine
 // advances the actual match. A hypothetical turn has fresh per-cell counters.
@@ -14,40 +15,11 @@ export function planner(state, options = {}) {
   const { root, renew, n, idx, base, sea, land, adj, hubs } = board;
   const q = new Int32Array(n);
   const fresh = () => new Int32Array(n);
-  const budget = options.maxNodes ?? 2400, deadline = performance.now() + (options.maxTimeMs ?? Infinity);
+  const budget = options.maxNodes ?? 2400;
   const stats = { mergedPurchases: 0, chargeHits: 0, edgeHits: 0, transpositions: 0, scoreHits: 0, deployments: 0, deploymentHits: 0,
     cuts: 0, cutHits: 0, inferred: 0, inferenceHits: 0, expansionHits: 0 };
-  let nodes = 0;
-  // Count logical edges, including commutations, so a fixed budget keeps
-  // identical beam boundaries and ordering across implementations.
-  stats.commutations = 0;
-  function commuted() {
-    nodes++;
-    stats.commutations++;
-  }
-  function valid(limit) { return nodes < limit && performance.now() < deadline; }
-  // Alternative allocations frequently share a purchase prefix.
-  // Cache the immutable transition, not the preference or remaining balance.
-  let purchases = new WeakMap();
-  function charge(t, i, add = 1) {
-    let row = purchases.get(t);
-    if (!row) purchases.set(t, row = new Map());
-    const key = add * n + i;
-    if (row.has(key)) {
-      stats.chargeHits += Math.abs(add);
-      return row.get(key);
-    }
-    nodes += Math.abs(add);
-    const after = board.charge(t, i, add);
-    row.set(key, after);
-    return after;
-  }
-  function apply(t, i, j, out) {
-    nodes++;
-    if (!out) return board.apply(t, i, j);
-    replies.delete(out);
-    return board.applyInto(t, i, j, out);
-  }
+  const machine = turnMachine(board, stats, options);
+  const { apply, charge, commuted, valid, replies } = machine;
   const code = m => m.unitId ? idx.get(state.units[m.unitId].cellId) * n + (m.type === "reinforce-unit" ? idx.get(state.units[m.unitId].cellId) : idx.get(m.destinationId ?? m.targetId)) : -1;
   const actions = board.actions;
   function alive(t) {
@@ -81,8 +53,8 @@ export function planner(state, options = {}) {
     const target = anchors[0];
     if (!adj[target].some(i => t.a[i] * side > t.p[i] && !t.spent[i])) return;
     const x = { ...engine.root, t, phase: "action", side };
-    const analysis = createAssaultAnalyzer(engine, x)(target, { commands: 7, transitions: limit - nodes });
-    nodes += analysis.edges;
+    const analysis = createAssaultAnalyzer(engine, x)(target, { commands: 7, transitions: limit - machine.nodes });
+    machine.tactical(analysis.edges);
     if (analysis.best?.value !== Number.MAX_SAFE_INTEGER) return;
     return encodePath(analysis.best.path);
   }
@@ -204,16 +176,13 @@ export function planner(state, options = {}) {
   // Test one fully reinforced target at a time. A weak guard would end
   // the search on the first capture, hiding attacks through vacated cells.
   // Only the force and path transfer to other allocations, never the score.
-  const replies = new WeakMap();
   // State and power arrays are recycled between expansions. Caches keyed
   // by these identities must expire before the next graph writes a slot.
   function beginGraph() {
-    purchases = new WeakMap();
     cutsByGrid = new WeakMap();
     contexts = new WeakMap();
-    return pool;
+    return machine.beginGraph();
   }
-  const pool = [];
   function defense(t, side, funds, limit, ctx) {
     if (ctx.guard?.t === t && ctx.guard.funds === funds) return ctx.guard;
     const force = fresh(), paths = [];
@@ -232,9 +201,9 @@ export function planner(state, options = {}) {
     for (const { i } of targets) {
       if (!valid(limit)) break;
       const x = { ...engine.root, phase: "action", side: -side, t: board.charge(freshTurn, i, side * funds) };
-      const transitions = Math.min(48, Math.ceil((limit - nodes) / left--));
+      const transitions = Math.min(48, Math.ceil((limit - machine.nodes) / left--));
       const result = createAssaultAnalyzer(engine, x)(i, { commands: 7, transitions });
-      nodes += result.edges;
+      machine.tactical(result.edges);
       // A bounded search proves a lower bound even when truncated.
       force[i] = result.peakForce;
       if (result.strongest && force[i] > Math.max(ctx.pressure[i], ctx.exposure[i]))
@@ -242,5 +211,5 @@ export function planner(state, options = {}) {
     }
     return guard;
   }
-  return { root, stats, commuted, beginGraph, alive, pointsOnly: options.pointsOnly, cuts, deployment, defense, replies, valid, charge, renew, apply, code, actions, evaluate, finish, n, adj, land, base, sea, idx, budget, get nodes() { return nodes; } };
+  return { root, machine, stats, commuted, beginGraph, alive, pointsOnly: options.pointsOnly, cuts, deployment, defense, replies, valid, charge, renew, apply, code, actions, evaluate, finish, n, adj, land, base, sea, idx, budget, get nodes() { return machine.nodes; } };
 }

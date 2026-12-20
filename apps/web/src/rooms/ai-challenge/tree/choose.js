@@ -1,85 +1,96 @@
-// Spend the late reinforcement budget where it can change an immediate
-// trade. Preserve a garrison if dismantling it forfeits an affordable defense.
-import { planner, aiIntentKey } from "./planner.js";
-import { chooseAiIntent as search } from "./search.js";
 import { getLegalIntents } from "@numeral-lord/game-core";
+import { planner, aiIntentKey } from "./planner.js";
+import { plans } from "./search.js";
+import { features } from "./features.js";
+import { predict } from "./predict.js";
+import models from "./value.json";
+
 export { aiIntentKey };
+
+// Values are always from the starting player's perspective. Keep terminal
+// outcomes outside the range of both the model and the material estimate.
+function evaluate(sim, plan, actor) {
+  if (plan.winner) return plan.winner;
+  const learned = actor * (2 * predict(models, features(sim, plan.t, actor)) - 1);
+  const material = Math.tanh(sim.evaluate(plan.t, actor) / 55);
+  return 0.99 * (0.55 * learned + 0.45 * material);
+}
+
+function income(t, side) {
+  let points = 0;
+  for (let i = 0; i < t.a.length; i++)
+    if (side * t.a[i] > 0) points += t.p[i];
+  return points;
+}
+
 export function chooseAiIntent(state, terrains, units, conditions, options = {}) {
-  const start = performance.now();
-  const legal = getLegalIntents(state, terrains, units).filter(m => !options.allowedRootKeys || options.allowedRootKeys.has(aiIntentKey(m)));
-  if (legal.length < 2)
-    return legal[0];
+  const sim = planner(state, options);
+  const legal = getLegalIntents(state, terrains, units)
+    .filter(m => !options.allowedRootKeys || options.allowedRootKeys.has(aiIntentKey(m)));
+  if (legal.length < 2) return legal[0];
+  const moves = new Map(legal.map(m => [sim.code(m), m]));
+  const hints = new Map(legal.map(m => [sim.code(m), options.rootHints?.get(aiIntentKey(m)) ?? 0]));
+  const action = state.turn.phase === "action";
   const actor = state.turn.currentPlayerId;
   const funds = state.players[actor].reinforcementPoints;
-  const sim = planner(state, options), t = sim.root;
-  const { adj, base, idx, exposure, pressure } = sim;
-  sim.threats(t, 1);
-  const locked = new Set();
-  let defend = -1, priority = 0;
-  for (let i = 0; i < t.a.length; i++) {
-    const hold = t.a[i];
-    if (!base[i] || hold <= 0)
-      continue;
-    let strike = 0;
-    for (const j of adj[i])
-      strike = Math.max(strike, -t.a[j] - t.p[j]);
-    const need = strike - hold;
-    if (strike < 2 || need > funds)
-      continue;
-    if (hold >= 2 && strike >= funds + 1)
-      locked.add(i);
-    if (need >= 0 && need + 1 >= funds && strike > priority) {
-      defend = i;
-      priority = strike;
+  const bank = Object.values(state.players).find(p => p.id !== actor).reinforcementPoints;
+  const budget = sim.budget;
+  const roots = plans(sim, sim.root, 1, funds, Math.floor(budget * (action ? 0.39 : 0.23)),
+    5, { action, moves, hints });
+  if (!roots.length) {
+    const fallback = [...moves.keys()].sort((a, b) => hints.get(b) - hints.get(a))[0];
+    return moves.get(fallback);
+  }
+  if (roots[0].winner) return moves.get(roots[0].first);
+
+  // Policy affects ordering. The value after the worst sampled response
+  // decides between deployments, even when both begin with the same move.
+  for (const r of roots) r.score = evaluate(sim, r, -1);
+  roots.sort((a, b) => b.score - a.score || hints.get(b.first) - hints.get(a.first));
+  // Reserve a place for a different first command before filling remaining
+  // slots with alternative deployments of the same action line.
+  const firsts = new Set();
+  const shortlist = [];
+  for (const r of roots) {
+    if (firsts.has(r.first)) continue;
+    firsts.add(r.first);
+    shortlist.push(r);
+    if (shortlist.length === 5) break;
+  }
+  for (const r of roots) {
+    if (shortlist.length === 5) break;
+    if (!shortlist.includes(r)) shortlist.push(r);
+  }
+  const replyLimit = Math.floor(budget * 0.77);
+  for (const [index, r] of shortlist.entries()) {
+    const limit = sim.nodes + Math.floor((replyLimit - sim.nodes) / (shortlist.length - index));
+    const replies = plans(sim, r.t, -1, bank + income(r.t, -1), limit, 3);
+    if (!replies.length) break;
+    for (const reply of replies) reply.score = evaluate(sim, reply, 1);
+    replies.sort((a, b) => a.score - b.score);
+    r.replies = replies;
+    r.score = replies[0].score;
+  }
+  // Extend the two strongest refutations. Only back up a deeper layer when
+  // all surviving candidates have had an equal chance to answer.
+  const continuations = shortlist.flatMap(r => r.replies?.slice(0, 2) ?? []).filter(r => !r.winner);
+  if (shortlist.every(r => r.replies)) {
+    for (const [index, reply] of continuations.entries()) {
+      const limit = sim.nodes + Math.floor((budget - sim.nodes) / (continuations.length - index));
+      const answers = plans(sim, reply.t, 1, income(reply.t, 1), limit, 2);
+      if (!answers.length) break;
+      reply.next = Math.max(...answers.map(a => evaluate(sim, a, -1)));
     }
-  }
-  let allowed = options.allowedRootKeys;
-  const origin = m => m.unitId ? idx.get(state.units[m.unitId].cellId) : -1;
-  if (state.turn.phase === "action" && locked.size) {
-    const alternatives = legal.filter(m => !locked.has(origin(m)) || (m.type === "attack-unit" && base[idx.get(m.targetId)]));
-    if (alternatives.length)
-      allowed = new Set(alternatives.map(aiIntentKey));
-  }
-  if (state.turn.phase === "reinforcement") {
-    // Six available counters suffice for all six neighbouring cells.
-    // An empty last anchor also loses: survive the combined hits with >=1.
-    let last = -1;
-    for (let i = 0; i < t.a.length; i++)
-      if (base[i] && t.a[i] > 0) {
-        if (last >= 0) {
-          last = -1;
-          break;
-        }
-        last = i;
+    if (continuations.every(r => r.next !== undefined)) {
+      for (const r of shortlist) {
+        r.score = Math.min(...r.replies.slice(0, 2).map(reply =>
+          reply.winner ? reply.score : 0.35 * reply.score + 0.65 * reply.next));
       }
-    if (last >= 0 && pressure[last] >= t.a[last] && pressure[last] + 1 - t.a[last] === funds) {
-      const save = legal.find(m => origin(m) === last);
-      if (save)
-        return save;
-    }
-    if (defend !== -1) {
-      const urgent = legal.find(m => origin(m) === defend);
-      if (urgent)
-        return urgent;
-    }
-    if (funds <= 3) {
-      let high = 0, protect;
-      for (const move of legal) {
-        const i = origin(move);
-        if (i < 0 || t.a[i] !== 1 || !exposure[i])
-          continue;
-        // A single-point strike on a supply bridge also loses all downstream
-        // income. Distinguish it from dispersed pressure on isolated cells.
-        const downstream = adj[i].filter(j => t.p[j] && t.a[j] > 0 && !base[j] && adj[j].every(k => k === i || !t.p[k] || t.a[k] <= 0)).length;
-        const worth = exposure[i] === 1 && downstream ? 6 + downstream : pressure[i] === 1 ? 4 : 0;
-        if (worth > high) {
-          high = worth;
-          protect = move;
-        }
-      }
-      if (protect)
-        return protect;
     }
   }
-  return search(state, terrains, units, conditions, { ...options, allowedRootKeys: allowed, maxTimeMs: Math.max(1, (options.maxTimeMs ?? Infinity) - (performance.now() - start)) });
+  const examined = shortlist.filter(r => r.replies);
+  const pool = examined.length && examined[0].score > -1 ? examined : shortlist;
+  const ranked = pool.sort((a, b) => b.score - a.score);
+  options.inspect?.(ranked.map(r => ({ intent: moves.get(r.first), score: r.score })), sim.nodes);
+  return moves.get(ranked[0].first);
 }

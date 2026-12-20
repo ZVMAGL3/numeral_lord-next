@@ -1,9 +1,4 @@
-import { features } from "./features.js";
-import { predict } from "./predict.js";
-import models from "./value.json";
-import { getLegalIntents, powerCuts } from "@numeral-lord/game-core";
-import { planner, aiIntentKey } from "./planner.js";
-export { aiIntentKey };
+import { powerCuts } from "@numeral-lord/game-core";
 function generate(t, sim, side, points, style, routes, cuts) {
   const { a, p } = t;
   const { base, exposure, pressure } = sim;
@@ -141,6 +136,7 @@ function beamSearch(sim, t, side, limit, width, depth, rootFilter, order) {
         seen.add(key);
         const score = sim.evaluate(next, side) * side - 0.018 * (d + 1);
         const line = { t: next, score, moves: row.moves.concat(m.code) };
+        if (score < -900000) continue;
         if (score > top.score)
           top = line;
         if (score > 900000)
@@ -154,147 +150,53 @@ function beamSearch(sim, t, side, limit, width, depth, rootFilter, order) {
   }
   return { top, lines: lines.sort((a, b) => b.score - a.score) };
 }
-export function chooseAiIntent(state, terrains, units, conditions, options = {}) {
-  const sim = planner(state, options);
-  const { root, n, budget } = sim, actor = state.turn.currentPlayerId;
-  const legal = getLegalIntents(state, terrains, units).filter(m => !options.allowedRootKeys || options.allowedRootKeys.has(aiIntentKey(m)));
-  if (legal.length < 2)
-    return legal[0];
-  const intents = new Map(legal.map(m => [sim.code(m), m]));
-  const hints = new Map(legal.map(m => [sim.code(m), options.rootHints?.get(aiIntentKey(m)) ?? 0]));
-  const action = state.turn.phase === "action";
-  const count = state.players[actor].reinforcementPoints;
-  const pending = [];
-  if (action) {
-    const result = beamSearch(sim, root, 1, Math.floor(budget * 0.50), budget >= 1000 ? 7 : 4, 18, intents, hints);
-    if (result.top.score > 900000)
-      return intents.get(result.top.moves[0]);
-    const distinct = new Set();
-    for (const line of result.lines) {
-      const key = line.moves[0] ?? -1;
-      if (distinct.has(key) || line.score < result.top.score - 13)
-        continue;
-      pending.push({ line, key });
-      distinct.add(key);
-      if (pending.length >= (budget >= 1000 ? 5 : 3))
-        break;
+// Generate complete turns. The caller compares them after opponent play.
+// An incomplete allocation at the deadline must not look like a handoff.
+export function plans(sim, t, side, funds, limit, width, root) {
+  const action = root?.action ?? true;
+  const candidates = [], seen = new Set();
+  const reserve = Math.min(Math.floor((limit - sim.nodes) / 2), funds * width * 2);
+  const lines = action
+    ? beamSearch(sim, t, side, limit - reserve, width, root ? 18 : 10, root?.moves, root?.hints).lines
+    : [{ t, score: 0, moves: [] }];
+  const distinct = new Map();
+  for (const line of lines) {
+    const first = line.moves[0] ?? -1;
+    if (action && root && !root.moves.has(first)) continue;
+    if (line.score > 900000) return [{ t: line.t, first, winner: side }];
+    if (!distinct.has(first)) distinct.set(first, line);
+    if (distinct.size === width) break;
+  }
+  const bias = !action ? new Map([...root.hints].map(([k, v]) => [Math.floor(k / sim.n), v])) : undefined;
+  function add(board, first) {
+    if (root && !root.moves.has(first)) return;
+    const key = board.a.join(",");
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ t: board, first, winner: 0 });
+  }
+  // Compare different deployments even when the action sequence is identical.
+  for (const style of profiles) {
+    for (const [key, line] of distinct) {
+      if (candidates.length >= width * 2 || !sim.valid(limit)) return candidates;
+      const { t: next, plan } = allocate(line.t, sim, side, funds, style, limit, bias);
+      if (plan.length !== funds) continue;
+      add(next, action ? key : plan.length ? plan[0] * (sim.n + 1) : -1);
+    }
+    if (!funds) break;
+  }
+  // Include first purchases missed by all greedy profiles, including saving a
+  // threatened anchor. Search decides whether the investment pays off.
+  if (!action && funds) {
+    const keys = [...root.moves.keys()].filter(k => k >= 0);
+    keys.sort((a, b) => root.hints.get(b) - root.hints.get(a));
+    for (const first of keys) {
+      if (!sim.valid(limit) || candidates.length >= width * 2) break;
+      if (candidates.some(c => c.first === first)) continue;
+      const board = sim.charge(t, first / (sim.n + 1), side);
+      const alloc = allocate(board, sim, side, funds - 1, profiles[0], limit);
+      if (alloc.plan.length === funds - 1) add(alloc.t, first);
     }
   }
-  else {
-    for (let i = 0; i < profiles.length; i++)
-      pending.push({ line: { t: root, score: 0 }, key: undefined });
-  }
-  const finalists = [], unique = new Set();
-  for (let i = 0; i < pending.length; i++) {
-    const { line, key } = pending[i];
-    const bias = action ? undefined : new Map([...hints].map(([k, v]) => [Math.floor(k / n), v]));
-    const alloc = allocate(line.t, sim, 1, count, action ? profiles[0] : profiles[i], budget, bias);
-    if (!action && !alloc.plan.length)
-      continue;
-    const choice = key ?? alloc.plan[0] * (n + 1);
-    const fp = fingerprint(alloc.t);
-    if (unique.has(fp) || !intents.has(choice))
-      continue;
-    unique.add(fp);
-    finalists.push({ t: alloc.t, choice, immediate: sim.evaluate(alloc.t, -1) });
-  }
-  if (finalists.length > 1 && budget - sim.nodes > finalists.length * 165 && state.turn.round <= 9) {
-    const pick = turnTree(sim, finalists, hints, budget);
-    if (pick != null)
-      return intents.get(pick);
-  }
-  let best = -Infinity, selected;
-  const decisions = [];
-  for (let i = 0; i < finalists.length; i++) {
-    const { t, choice, immediate } = finalists[i];
-    const cap = sim.nodes + Math.floor((budget - sim.nodes) / (finalists.length - i));
-    const limit = sim.nodes + Math.floor((cap - sim.nodes) * 0.78);
-    const reply = beamSearch(sim, t, -1, limit, budget >= 1000 ? 3 : 2, 14).top;
-    const response = sim.evaluate(reply.t, -1);
-    const next = beamSearch(sim, sim.renew(reply.t), 1, cap, 1, 5).top;
-    const score = Math.abs(response) > 900000 ? response : 0.28 * immediate + 0.51 * response + 0.21 * Math.min(response + 26, next.score) + (hints.get(choice) ?? 0) * 0.12;
-    decisions.push({ intent: intents.get(choice), score });
-    if (score > best) {
-      best = score;
-      selected = choice;
-    }
-  }
-  options.inspect?.(decisions, sim.nodes);
-  return intents.get(selected) ?? legal[0];
-}
-// Each edge represents a whole action plan plus a reinforcement allocation.
-// Values are always stored in the root team's perspective.
-function turnTree(sim, finalists, hints, budget) {
-  const node = (t, side, prior, choice) => ({ t, side, prior, choice, sum: 0, n: 0, kids: null });
-  const root = node(null, 1, 1, null);
-  function normalize(kids) {
-    const max = Math.max(...kids.map(c => c.prior));
-    let total = 0;
-    for (const c of kids)
-      total += (c.prior = Math.exp(Math.max(-6, (c.prior - max) / 9)));
-    for (const c of kids)
-      c.prior /= total;
-    return kids;
-  }
-  root.kids = normalize(finalists.map(f => node(f.t, -1, f.immediate + (hints.get(f.choice) ?? 0), f.choice)));
-  function expand(c) {
-    const { t, side } = c;
-    let income = 0;
-    for (let i = 0; i < t.a.length; i++)
-      if (t.a[i] * side > 0)
-        income += t.p[i];
-    const cap = Math.min(budget, sim.nodes + 110 + income * 2);
-    const { lines } = beamSearch(sim, t, side, cap - 2 * income, 2, 10);
-    const group = [], seen = new Set();
-    for (const line of lines) {
-      if (!sim.valid(cap) || group.length >= 2)
-        break;
-      const k = line.moves[0] ?? -1;
-      if (seen.has(k))
-        continue;
-      seen.add(k);
-      const alloc = allocate(line.t, sim, side, income, profiles[0], cap);
-      if (alloc.plan.length !== income)
-        continue;
-      group.push(node(alloc.t, -side, sim.evaluate(alloc.t, -side) * side, k));
-    }
-    return normalize(group);
-  }
-  for (let pass = 0; pass < 32 && sim.valid(budget); pass++) {
-    let c = root;
-    const path = [root];
-    for (let depth = 0; depth < 4; depth++) {
-      if (!c.kids || !c.kids.length)
-        break;
-      let best = -Infinity, pick;
-      for (const child of c.kids) {
-        const q = child.n ? c.side * child.sum / child.n : 0;
-        const val = !child.n ? 10 + child.prior : q + 1.15 * child.prior * Math.sqrt(1 + c.n) / (1 + child.n);
-        if (val > best) {
-          best = val;
-          pick = child;
-        }
-      }
-      c = pick;
-      path.push(c);
-    }
-    let raw = sim.evaluate(c.t, c.side);
-    if (!c.kids && path.length < 5 && Math.abs(raw) < 900000) {
-      c.kids = expand(c);
-      if (c.kids.length) {
-        c = c.kids[0];
-        path.push(c);
-        raw = sim.evaluate(c.t, c.side);
-      }
-    }
-    const v = Math.abs(raw) > 900000 ? Math.sign(raw) :
-      0.72 * Math.tanh(raw / 55) + 0.28 * c.side * (2 * predict(models, features(sim, c.t, c.side)) - 1);
-    for (const k of path) {
-      k.n++;
-      k.sum += v;
-    }
-  }
-  if (root.kids.some(k => !k.n))
-    return null;
-  return root.kids.sort((a, b) => b.n - a.n || b.sum / b.n - a.sum / a.n)[0].choice;
+  return candidates;
 }

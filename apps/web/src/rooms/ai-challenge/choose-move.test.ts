@@ -3,6 +3,7 @@ import { coreMatchConditionCatalog, coreTerrainCatalog, coreUnitCatalog, createM
 import { applyIntent, getLegalIntents, toCellId } from "@numeral-lord/game-core";
 import { expect, it, vi } from "vitest";
 import { aiChallengeMap } from "../ai-match";
+import { chooseAiIntent } from "./tree/choose.js";
 import { chooseChallengeMove } from "./choose-move";
 
 it("plays both seats and both phases with the bundled Hunxiao policy", async () => {
@@ -52,4 +53,22 @@ it("strikes with the supporting stack before risking the last anchor", async () 
     state = result.state;
   }
   expect(state.result?.winningTeamIds).toContain(team);
+});
+
+it("compares opponent replies after round nine before spending the last point", () => {
+  const initial = createMatchFromMapDefinition({
+    version: 1, id: "defense", name: "Defense", columns: 3,
+    terrain: "MSS", terrainLegend: { S: "core/stronghold", M: "core/plain" },
+    requiredTerrainModIds: [], players: 2, teams: [1, 2],
+    soldiers: [[0, 1, 1], [1, 1, 2], [2, 2, 3]],
+    matchConditionIds: ["core/lose-all-survival-anchors", "core/last-team-standing"]
+  });
+  const actor = initial.turn.currentPlayerId;
+  const state = { ...initial, turn: { ...initial.turn, round: 12, phase: "reinforcement" as const },
+    players: { ...initial.players, [actor]: { ...initial.players[actor]!, reinforcementPoints: 1 } } };
+  const inspect = vi.fn();
+  const move = chooseAiIntent(state, coreTerrainCatalog, coreUnitCatalog, coreMatchConditionCatalog,
+    { maxNodes: 2400, inspect });
+  expect(move).toEqual({ type: "reinforce-unit", unitId: state.cells[toCellId({ column: 1, row: 0 })]!.unitId });
+  expect(inspect).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ score: -1 })]), expect.any(Number));
 });

@@ -81,10 +81,10 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
   }
   if (intents.length > 1) {
     const loading = performance.now();
-    const policy = await loadPolicy();
+    const policy = await loadPolicy().catch(() => undefined);
     started += performance.now() - loading;
-    const logits = policy.score(encodePosition(state, intents));
-    const ordered = intents.map((intent, index) => ({ intent, logit: logits[index]! }))
+    const logits = policy?.score(encodePosition(state, intents));
+    const ordered = !logits ? [] : intents.map((intent, index) => ({ intent, logit: logits[index]! }))
       .sort((left, right) => right.logit - left.logit);
     for (const [index, { intent }] of ordered.slice(0, POLICY_HINTS.length).entries()) {
       rootHints.set(aiIntentKey(intent), POLICY_HINTS[index]!);

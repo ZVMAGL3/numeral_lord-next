@@ -98,6 +98,49 @@ function query(vertices,start,guard) {
   assert.equal(hasPath(s,n-1),hit);
   return hit;
 }
+
+// One board per triangular grid. The isolated friendly anchor keeps the
+// unpowered starting stack alive. The enemy anchor enforces the final return.
+function oneBoard(vertices,v,guard,expected) {
+  const n=vertices.length;
+  const area=cols*rows;
+  const terrain=Array.from({length:area},(_,i)=>i===guard ? "S" :
+    !vertices.includes(i) ? "P" : i===v ? "M" : "S").join("");
+  const s=createMatchFromMapDefinition({version:1,id:"cycle-test",name:"Cycle",columns:cols,
+    terrain:terrain+"P".repeat(cols)+"S"+"P".repeat(cols-1)+"S".repeat(n)+"P".repeat((cols-n%cols)%cols),
+    terrainLegend:{M:"core/plain",S:"core/stronghold",P:"core/mountain"},players:2,teams:[1,2],
+    requiredTerrainModIds:[],soldiers:[[v,1,n+1],[guard,2,n+2],[area+cols,1,1],...Array.from({length:n},(_,i)=>[area+2*cols+i,2,1])],
+    matchConditionIds:["core/lose-all-survival-anchors","core/last-team-standing"]});
+  const sim=createRoamerSimulation(s,rules);
+  assert.equal(sim.root.t.p[sim.cells.indexOf((v%cols)+","+Math.floor(v/cols))],0);
+  const target=economy(sim.root)+n-1;
+  const plan=factorPhase(sim,sim.root,n,10000);
+  assert.ok(plan.exact);
+  assert.equal(plan.score>=target,expected);
+  const actor=s.turn.currentPlayerId;
+  function walk(y,left) {
+    assert.ok(!y.result);
+    const lit=getPoweredUnitIds(y,terrains);
+    const sign=id=>id===actor?1:-1;
+    const score=Object.values(y.players).reduce((v,p)=>v+sign(p.id)*p.reinforcementPoints,0)
+      +Object.values(y.units).reduce((v,u)=>v+sign(u.ownerId)*(u.strength+Number(lit.has(u.id))),0);
+    if (!left) return score>=target;
+    const ourTurn=y.turn.currentPlayerId===actor;
+    const legal=getLegalIntents(y,terrains,units);
+    // On negative instances check all choices against a fixed delaying reply.
+    // On positive ones prove the threshold before any handoff.
+    if (!ourTurn && expected) return false;
+    const actions=ourTurn ? legal : [legal.find(a=>a.type===(y.turn.phase==="action"
+      ?"end-action-phase":"reinforce-unit"))];
+    return actions.some(a=>{
+      assert.ok(a);
+      const r=applyIntent(y,a,"single-"+left,terrains,units,conditions);
+      assert.ok(r.accepted);
+      return walk(r.state,left-1);
+    });
+  }
+  assert.equal(walk(s,n),expected,JSON.stringify({vertices,v,guard,expected}));
+}
 let tested=0,yes=0,calls=0,mismatches=0;
 for (let mask=0;mask<512;mask++) {
   const vertices=Array.from({length:9},(_,i)=>i%3+1+(1+Math.floor(i/3))*cols)
@@ -110,7 +153,8 @@ for (let mask=0;mask<512;mask++) {
   assert.ok(starts.length<=3);
   const got=starts.map(u=>query(vertices,u,guard)).some(Boolean);
   assert.equal(got,cycle(vertices),"mask "+mask);
+  oneBoard(vertices,v,guard,got);
   tested++; yes+=Number(got); calls+=starts.length;
 }
 assert.deepEqual([tested,yes,calls,mismatches],[466,60,575,284]);
-console.log({tested,yes,calls,mismatches});
+console.log({tested,yes,calls,mismatches,singleBoard:{yes,no:tested-yes}});

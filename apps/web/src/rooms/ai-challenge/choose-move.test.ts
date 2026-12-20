@@ -21,7 +21,7 @@ it("plays both seats and both phases with the bundled Hunxiao policy", async () 
     const phases = new Set<string>();
     for (let i = 0; i < 12; i++) {
       phases.add(state.players[state.turn.currentPlayerId]!.seat + "/" + state.turn.phase);
-      const intent = await chooseChallengeMove(state, coreTerrainCatalog);
+      const intent = await chooseChallengeMove(state, coreTerrainCatalog, true, 500);
       expect(getLegalIntents(state, coreTerrainCatalog, coreUnitCatalog)).toContainEqual(intent);
       const result = applyIntent(state, intent!, "g2-" + i, coreTerrainCatalog, coreUnitCatalog, coreMatchConditionCatalog);
       if (!result.accepted) throw new Error("Challenge returned an illegal move");
@@ -32,12 +32,12 @@ it("plays both seats and both phases with the bundled Hunxiao policy", async () 
   } finally {
     vi.unstubAllGlobals();
   }
-}, 45_000);
+}, 20_000);
 
 it("uses the generic engine outside the standard rules", async () => {
   const root = createMatchFromMapCode(aiChallengeMap.code);
   const state = { ...root, settings: { ...root.settings, friendlyFire: true } };
-  const intent = await chooseChallengeMove(state, coreTerrainCatalog);
+  const intent = await chooseChallengeMove(state, coreTerrainCatalog, true, 500);
   expect(getLegalIntents(state, coreTerrainCatalog, coreUnitCatalog)).toContainEqual(intent);
 });
 
@@ -52,7 +52,7 @@ it("strikes with the supporting stack before risking the last anchor", async () 
   const team = state.players[state.turn.currentPlayerId]!.teamId;
   for (const index of [1, 0]) {
     const from = toCellId({ column: index, row: index });
-    const move = await chooseChallengeMove(state, coreTerrainCatalog);
+    const move = await chooseChallengeMove(state, coreTerrainCatalog, true, 500);
     expect(move).toEqual({ type: "attack-unit", unitId: state.cells[from]!.unitId, targetId: "1,0" });
     const result = applyIntent(state, move!, "strike-" + from, coreTerrainCatalog, coreUnitCatalog, coreMatchConditionCatalog);
     if (!result.accepted) throw new Error(result.error.code);

@@ -11,6 +11,7 @@ const page = proxyRefs(runtime.rooms);
 const boardRef = ref<InstanceType<typeof HexBoard> | null>(null);
 const aiMapIndex = ref(0);
 const pointSearch = ref(true);
+const aiSeconds = ref(10);
 const aiHumanSeat = ref<1 | 2>(1);
 const aiMaps = computed(() => page.aiMaps as readonly ConfiguredMap[]);
 const selectedAiMap = computed(() => aiMaps.value[aiMapIndex.value] ?? aiMaps.value[0]!);
@@ -23,7 +24,7 @@ onBeforeUnmount(() => page.registerGameBoard(null));
 <template>
   <section v-if="page.isAiPage && !page.showGame" class="ai-setup">
     <h2>挑战数字领主 AI</h2>
-    <form class="ai-setup-form" @submit.prevent="page.startAiMatch(selectedAiMap, aiHumanSeat, pointSearch)">
+    <form class="ai-setup-form" @submit.prevent="page.startAiMatch(selectedAiMap, aiHumanSeat, pointSearch, aiSeconds)">
       <label>地图
         <select v-model.number="aiMapIndex">
           <option v-for="(map, index) in aiMaps" :key="`${index}-${map.definition.id}`" :value="index">{{ map.definition.name }}</option>
@@ -40,6 +41,12 @@ onBeforeUnmount(() => page.registerGameBoard(null));
           <option :value="true">点数深搜 · 实验版</option>
           <option :value="false">蒙特卡洛 · 原强力版</option>
         </select>
+      </label>
+      <label v-if="aiMapIndex === 0 && pointSearch" class="ai-engine">首步思考上限
+        <select v-model.number="aiSeconds">
+          <option v-for="seconds in [5, 10, 15]" :key="seconds" :value="seconds">{{ seconds }} 秒</option>
+        </select>
+        <small>后续每步继续计算，整个 AI 回合最多 60 秒。</small>
       </label>
       <p v-if="page.aiSetupError" class="entry-error" role="alert">{{ page.aiSetupError }}</p>
       <button class="primary" type="submit">开始对局</button>

@@ -18,8 +18,8 @@ const memory = new Map<string, unknown>();
 const legacyMemory = new Map<string, unknown>();
 const MAX_NODES = 120_000;
 // Keep the JS fallback small. Wasm shares the same wall-clock deadline.
-const WASM_NODES = 6_000_000;
-const MAX_TIME_MS = 5000;
+const WASM_NODES = 20_000_000;
+let continuation: { code: number; depth: number } | undefined;
 let policyPromise: Promise<ReturnType<typeof createHexPolicy>> | undefined;
 
 function loadPolicy() {
@@ -33,14 +33,22 @@ function loadPolicy() {
   return policyPromise;
 }
 
-export async function chooseChallengeMove(state: GameState, terrains: TerrainCatalog, points = true) {
+export async function chooseChallengeMove(state: GameState, terrains: TerrainCatalog, points = true, thinkMs = 5000) {
   const queued = queue.take(state, terrains);
-  if (queued) return queued;
-  const maxTime = points ? MAX_TIME_MS : 750;
-  let started = performance.now();
+  // queue.take matches the full official state including counters and phase.
+  // A miss invalidates the prefix even when the visible board looks identical.
+  const prior = queued ? continuation : undefined;
+  continuation = undefined;
+  if (queued && (!points || !prior || thinkMs < 100 || disabled)) return queued;
+  const maxTime = Math.min(thinkMs, points ? 15_000 : 750);
+  const started = performance.now();
   const branch = createCommandCursor(state, terrains, coreUnitCatalog, coreMatchConditionCatalog);
   const legal = branch.legal();
-  if (legal.length <= 1) return legal[0];
+  if (legal.length <= 1) {
+    if (queued && prior && queued.type === "end-action-phase") continuation = { code: -1, depth: prior.depth };
+    return legal[0];
+  }
+  if (maxTime < 100) return queued ?? legal.find(m => m.type === "end-action-phase" || m.type === "end-reinforcement-phase") ?? legal[0];
 
   const team = state.players[state.turn.currentPlayerId]?.teamId;
   const safe = [];
@@ -94,9 +102,7 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
     return fallback();
   }
   if (intents.length > 1) {
-    const loading = performance.now();
     const policy = await loadPolicy().catch(() => undefined);
-    started += performance.now() - loading;
     const logits = policy?.score(encodePosition(state, intents));
     if (logits) {
       const peak = Math.max(...logits);
@@ -114,19 +120,35 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
             : new Uint8Array(await (await fetch(pointUrl)).arrayBuffer());
           engine = createPointEngine(bytes);
         }
-        const plan = engine(state, sim, {
-          ...options(), legal: intents, width: 3, maxDepth: 24, maxNodes: WASM_NODES - tacticalNodes
-        })?.pv[0];
-        if (plan) {
+        const result = engine(state, sim, {
+          ...options(), legal: intents, width: 3, maxDepth: 24, maxNodes: WASM_NODES - tacticalNodes,
+          continuation: prior?.code ?? -2
+        });
+        const plan = result?.pv[0];
+        // Keep the proven legal suffix if the additional alternatives couldn't
+        // be compared at the previous horizon. Never replace it by a partial line.
+        if (queued && prior && (!result || !plan || (result.depth < prior.depth && result.score !== 1))) {
+          if (result?.reused) continuation = { code: commandCode(queued), depth: prior.depth };
+          return queued;
+        }
+        function commandCode(intent: typeof intents[number]) {
+          const m = sim.legal(sim.root).get(sim.key(state, intent));
+          return m?.i === undefined ? -1 : m.i * sim.cells.length + (m.j ?? m.i);
+        }
+        if (plan && result) {
           queue.prepare(state, terrains, plan, [], checked);
           const first = queue.take(state, terrains);
-          if (first) return first;
+          if (first) {
+            if (!plan.winner) continuation = { code: commandCode(first), depth: result.depth };
+            return first;
+          }
         }
       } catch (error) {
         disabled = true;
         console.warn("Point search switching to JavaScript", error);
       }
     }
+    if (queued) return queued;
     const params = {
       ...options(), memory: points ? memory : legacyMemory, legal: intents,
       onPlan: (plan: TurnPlan, alternatives: TurnPlan[]) => queue.prepare(state, terrains, plan, alternatives, checked)

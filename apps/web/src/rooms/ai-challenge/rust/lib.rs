@@ -36,6 +36,7 @@ impl Board {
         d as f64 / total.max(1) as f64
     }
 }
+#[derive(PartialEq, Eq)]
 struct Map {
     adj: [Vec<usize>; N],
     land: u128,
@@ -1057,7 +1058,96 @@ struct Search {
     max_depth: usize,
     rescue: bool,
 }
+// The queue verifies the exact official state before requesting continuation.
+// Retain only handoffs reachable through the executed command. A handoff
+// has the same remaining horizon after a command within the same turn.
+thread_local! {static ACTIVE:std::cell::RefCell<Option<Search>>=const{std::cell::RefCell::new(None)};}
+fn digest(key: &Key) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
 impl Search {
+    fn resume(&mut self, mut old: Search, code: i32) {
+        if self.bank != old.bank || self.map != old.map || self.width != old.width {
+            return;
+        }
+        let mut edges = std::mem::take(&mut old.tree[0].kids);
+        let preferred = old.tree[0].preferred;
+        if preferred < edges.len() {
+            edges.swap(0, preferred)
+        }
+        edges.retain_mut(|edge| {
+            if edge.winner != 0 {
+                return false;
+            }
+            if old.root.action {
+                if edge.moves.first().map_or(-1, |&m| m as i32) != code {
+                    return false;
+                }
+                if code >= 0 {
+                    edge.moves.remove(0);
+                }
+            } else {
+                let Some(i) = edge.buys.iter().position(|&i| (i * (N + 1)) as i32 == code) else {
+                    return false;
+                };
+                edge.buys.remove(i);
+            }
+            if edge.buys.len() != self.tree[0].f {
+                return false;
+            }
+            if self.root.action {
+                edge.moves
+                    .first()
+                    .map_or(self.root.pass, |m| self.root.order.contains(m))
+            } else {
+                edge.moves.is_empty()
+                    && edge
+                        .buys
+                        .first()
+                        .map_or(self.root.pass, |i| self.root.order.contains(&(i * (N + 1))))
+            }
+        });
+        if edges.is_empty() {
+            return;
+        }
+        // Compact the arena without cloning boards or changing local PV indices.
+        let mut ids = vec![0usize; old.tree.len()];
+        let mut work = vec![];
+        let mut mark = |edges: &mut [Edge], work: &mut Path| {
+            for edge in edges {
+                let slot = &mut ids[edge.next];
+                if *slot == 0 {
+                    work.push(edge.next);
+                    *slot = work.len()
+                }
+                edge.next = *slot;
+            }
+        };
+        mark(&mut edges, &mut work);
+        let mut pos = 0;
+        while pos < work.len() {
+            mark(&mut old.tree[work[pos]].kids, &mut work);
+            pos += 1;
+        }
+        let mut arena: Vec<_> = old.tree.into_iter().map(Some).collect();
+        for id in work {
+            let mut n = arena[id].take().unwrap();
+            let head = self
+                .index
+                .entry(digest(&(n.b.a, n.s, n.f, n.winner)))
+                .or_default();
+            n.collision = *head;
+            *head = self.tree.len();
+            self.tree.push(n);
+        }
+        self.reused = edges.len();
+        self.tree[0].kids = edges;
+        self.expand(0);
+    }
+
     fn expand(&mut self, id: usize) {
         let n = &self.tree[id];
         let (b, s, f) = (n.b, n.s, n.f);
@@ -1100,6 +1190,14 @@ impl Search {
             }
         }
         for plan in plans {
+            if id == 0
+                && self.tree[0]
+                    .kids
+                    .iter()
+                    .any(|e| self.tree[e.next].b.a == plan.b.a && e.winner == plan.winner)
+            {
+                continue;
+            }
             self.attach(id, s, plan)
         }
     }
@@ -1112,10 +1210,7 @@ impl Search {
         };
         let key = (plan.b.a, -s, funds, plan.winner);
         // Hashes select a chain only. Check every field of the handoff key.
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut digest = DefaultHasher::new();
-        key.hash(&mut digest);
-        let head = self.index.entry(digest.finish()).or_default();
+        let head = self.index.entry(digest(&key)).or_default();
         let mut next = *head;
         while next != 0 {
             let n = &self.tree[next];
@@ -1151,7 +1246,7 @@ impl Search {
         }
         if self.tree[id].kids.is_empty() {
             // Bound persistent tree storage on low-branching positions.
-            if self.tree.len() >= 65530 {
+            if self.tree.len() >= 130000 {
                 return None;
             }
             self.expand(id);
@@ -1326,7 +1421,7 @@ pub extern "C" fn search() -> usize {
         sea: 0,
         hubs: 0,
     };
-    let mut pos = 10;
+    let mut pos = 11;
     for i in 0..N {
         let flags = data[pos + 1];
         b.a[i] = data[pos];
@@ -1376,7 +1471,16 @@ pub extern "C" fn search() -> usize {
         width: data[7].clamp(2, 6) as usize,
         max_depth: data[8].clamp(2, DEPTH as i32) as usize,
     };
+    if let Some(old) = ACTIVE.with_borrow_mut(Option::take) {
+        if data[10] >= -1 {
+            engine.resume(old, data[10])
+        }
+    }
     let out = engine.solve();
+    // -3 denotes an independent benchmark. -2 starts a new turn.
+    if data[10] != -3 {
+        ACTIVE.with_borrow_mut(|x| *x = Some(engine));
+    }
     if out.len() > SIZE {
         return 0;
     }

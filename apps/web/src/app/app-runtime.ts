@@ -348,7 +348,7 @@ export function useAppRuntime(): AppRuntime {
   // 页面类别来自路由元信息，只供跨页连接副作用判断，不负责选择页面组件。
   const activeRouteSection = computed(() => route.meta.page ?? "home");
   const isAiPage = computed(() => activeRouteSection.value === "ai");
-  const aiMatch = shallowRef<{ humanId: PlayerId; catalogs: MapCatalogs; challenge: boolean; pointSearch: boolean } | null>(null);
+  const aiMatch = shallowRef<{ humanId: PlayerId; catalogs: MapCatalogs; challenge: boolean; pointSearch: boolean; thinkMs: number } | null>(null);
   const aiSetupError = ref("");
   const aiTurnFailed = ref(false);
   const aiMaps = computed(() => [aiChallengeMap, ...configuredMaps.value.filter((map) => canPlayAgainstAi(map.definition))]);
@@ -358,6 +358,28 @@ export function useAppRuntime(): AppRuntime {
       && state.turn.currentPlayerId !== aiMatch.value.humanId ? state : null;
   });
   let aiWorker: Worker | undefined;
+  let aiDeadline = 0;
+  let aiHardStop: ReturnType<typeof setTimeout> | undefined;
+
+  function clearAiClock() {
+    clearTimeout(aiHardStop);
+    aiHardStop = undefined;
+    aiDeadline = 0;
+  }
+
+  function finishAiTurn() {
+    // A stalled worker must not block handoff. Both phase ends are legal,
+    // including early reinforcement end with unspent points.
+    stopAiWorker();
+    for (let i = 0; i < 2; i++) {
+      const state = aiToMove.value;
+      if (!state) break;
+      const type = state.turn.phase === "action" ? "end-action-phase" : "end-reinforcement-phase";
+      const result = executeLocalCommand(createCommandFromIntent(state, { type }, createCommandId()), true);
+      if (!result.accepted) { aiTurnFailed.value = true; break; }
+    }
+    clearAiClock();
+  }
   let aiTurnTimeout: ReturnType<typeof setTimeout> | undefined;
   const aiLobbySettings = { ...DEFAULT_LOBBY_SETTINGS, turnTimeSeconds: 0, matchTimeMinutes: 0 };
   const relayStatus = ref(invitedRoomId ? "连接中…" : "未连接");
@@ -772,6 +794,7 @@ export function useAppRuntime(): AppRuntime {
 
   watch(aiToMove, (state) => {
     if (state) requestAiTurn();
+    else clearAiClock();
   });
   watch(isAiPage, (active) => {
     if (!active) {
@@ -784,7 +807,7 @@ export function useAppRuntime(): AppRuntime {
     void router.push({ path: "/ai", query: withoutRoomInvite(route.query) });
   }
 
-  function startAiMatch(map: ConfiguredMap, seat: 1 | 2, pointSearch = true): void {
+  function startAiMatch(map: ConfiguredMap, seat: 1 | 2, pointSearch = true, seconds = 10): void {
     aiSetupError.value = "";
     if (!isAiPage.value || relayRoom || !canPlayAgainstAi(map.definition)) return;
     try {
@@ -812,7 +835,7 @@ export function useAppRuntime(): AppRuntime {
       notation.value = [];
       matchClock.value = startMatchClocks(next, aiLobbySettings, Date.now());
       matchStore.setGame(next);
-      aiMatch.value = { humanId, catalogs, challenge, pointSearch };
+      aiMatch.value = { humanId, catalogs, challenge, pointSearch, thinkMs: [5, 10, 15].includes(seconds) ? seconds * 1000 : 10000 };
       saveRecording(startRecording(next, {
         id: `ai-${createCommandId()}`, mode: "ai", mapCode: map.code, mapName: map.definition.name,
         playerId: humanId, startedAt: Date.now(), initialSequence: next.sequence, roomModSettings: {}
@@ -832,6 +855,7 @@ export function useAppRuntime(): AppRuntime {
   function exitAiMatch(): void {
     if (!aiMatch.value) return;
     stopAiWorker();
+    clearAiClock();
     aiMatch.value = null;
     recording = undefined;
     aiTurnFailed.value = false;
@@ -849,6 +873,19 @@ export function useAppRuntime(): AppRuntime {
     const terrains = match?.catalogs.terrains;
     if (!state || !match || !terrains || aiTurnTimeout !== undefined) return;
     aiTurnFailed.value = false;
+    const first = !aiDeadline;
+    if (first) {
+      aiDeadline = performance.now() + 59_000;
+      aiHardStop = setTimeout(finishAiTurn, 59_000);
+    }
+    const left = aiDeadline - performance.now();
+    const funds = state.players[state.turn.currentPlayerId]!.reinforcementPoints;
+    // Leave time for remaining purchases and phase changes. Share the
+    // remaining calculation budget across commands, including reinforcement.
+    const reserve = 1500 + funds * 350;
+    const slice = first ? match.thinkMs : state.turn.phase === "action"
+      ? Math.min(4000, match.thinkMs / 2) : Math.min(1500, match.thinkMs / 6);
+    const thinkMs = Math.max(0, Math.floor(Math.min(slice, (left - reserve) / (first ? 1 : Math.max(1, funds)))));
     const fail = () => {
       if (aiToMove.value !== state) return;
       stopAiWorker();
@@ -865,7 +902,8 @@ export function useAppRuntime(): AppRuntime {
         if (!("intent" in data)) { fail(); return; }
         // Count search time toward the visible interval. stopAiWorker also
         // cancels a queued move if the player leaves before it is shown.
-        const interval = data.intent.type === "reinforce-unit" ? 300 : 650;
+        const interval = aiDeadline - performance.now() < reserve ? 0
+          : data.intent.type === "reinforce-unit" ? 300 : 650;
         const play = () => {
           aiTurnTimeout = undefined;
           if (aiWorker !== worker || aiToMove.value !== state) return;
@@ -874,8 +912,8 @@ export function useAppRuntime(): AppRuntime {
         };
         aiTurnTimeout = setTimeout(play, Math.max(0, interval - (performance.now() - requestedAt)));
       };
-      const request: AiTurnRequest = { state, terrains, challenge: match.challenge, pointSearch: match.pointSearch };
-      aiTurnTimeout = setTimeout(fail, 12_000);
+      const request: AiTurnRequest = { state, terrains, challenge: match.challenge, pointSearch: match.pointSearch, thinkMs };
+      aiTurnTimeout = setTimeout(fail, Math.max(12_000, thinkMs + 6000));
       worker.postMessage(request);
     } catch {
       fail();
@@ -2599,6 +2637,7 @@ export function useAppRuntime(): AppRuntime {
   });
   onBeforeUnmount(() => {
     stopAiWorker();
+    clearAiClock();
     clearReinforcementHold();
     cancelReconnect();
     hostSnapshotCache.cancel();

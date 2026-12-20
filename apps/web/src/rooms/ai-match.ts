@@ -21,6 +21,7 @@ export interface AiTurnRequest {
   readonly terrains: TerrainCatalog;
   readonly challenge: boolean;
   readonly pointSearch?: boolean;
+  readonly thinkMs?: number;
 }
 
 export type AiTurnResponse = { readonly intent: GameIntent } | { readonly error: true };

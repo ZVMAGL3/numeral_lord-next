@@ -8,6 +8,7 @@ type Options = {
   rootHints?: ReadonlyMap<string, number>;
   maxNodes: number;
   width?: number;
+  continuation?: number;
   rescue?: boolean;
   maxDepth?: number;
   maxTimeMs: number;
@@ -37,8 +38,8 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
     // Header, then variable-length rows [stack, flags, counter, degree, ...neighbors], then legal roots.
     const input = view();
     input.set([phase === "action" ? (reuse ? 2 : 1) : 0, +pass, funds[1]!, funds[-1]!,
-      options.maxNodes, Math.ceil(options.maxTimeMs), order.length, options.width ?? 2, options.maxDepth ?? 12, Number(options.rescue ?? true)]);
-    let pos = 10;
+      options.maxNodes, Math.ceil(options.maxTimeMs), order.length, options.width ?? 2, options.maxDepth ?? 12, Number(options.rescue ?? true), options.continuation ?? -3]);
+    let pos = 11;
     for (let i = 0; i < n; i++) {
       const adj = sim.adj[i]!;
       input[pos++] = t.a[i]!;

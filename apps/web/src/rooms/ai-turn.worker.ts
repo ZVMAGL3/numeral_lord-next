@@ -8,7 +8,7 @@ self.onmessage = async ({ data }: MessageEvent<AiTurnRequest>) => {
   try {
     const { state, terrains } = data;
     const intent = data.challenge
-      ? await chooseChallengeMove(state, terrains, data.pointSearch)
+      ? await chooseChallengeMove(state, terrains, data.pointSearch, data.thinkMs)
       : chooseAiIntent(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, { maxNodes: 800, maxTimeMs: 320 });
     if (intent) response = { intent };
   } catch (error) {

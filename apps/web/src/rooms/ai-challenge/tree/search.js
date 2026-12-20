@@ -5,7 +5,7 @@ import { getLegalIntents, powerCuts } from "@numeral-lord/game-core";
 import { planner, aiIntentKey } from "./planner.js";
 export { aiIntentKey };
 function generate(t, sim, side, points, style, routes, cuts) {
-  const { a } = t;
+  const { a, p } = t;
   const { base, exposure, pressure } = sim;
   const requests = new Map();
   for (const row of routes) {

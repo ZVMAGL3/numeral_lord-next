@@ -30,7 +30,7 @@ function identity(x) {
     x.t.a.join(),x.t.spent.join(),x.t.counter.join()].join("|");
 }
 
-function domains(sim,start) {
+function domains(sim,start,commands) {
   // Blocked cells have outgoing entries in adj but cannot be entered.
   const reachable = new Set(sim.adj.flat());
   const frozen = [];
@@ -42,6 +42,31 @@ function domains(sim,start) {
   for (const i of frozen) for (const j of sim.adj[i]) {
     if (fixed(j) && reachable.delete(j)) frozen.push(j);
   }
+  // Any mobile stack descends from an initially unspent friendly stack.
+  // A powered singleton dies on disconnection. No reinforcement or
+  // fatigue reset occurs within a phase, so it cannot become mobile.
+  // Keep every occupied cell: remote power loss and relay paths are nonlocal.
+  // Potential 2*strength - powered - 1 drops on every continuing advance:
+  // losing one soldier pays for becoming unpowered; a lossless capture
+  // from an unpowered source must gain power or exhaust. Disconnection
+  // itself costs one soldier. The last exhausted arrival gets no further move.
+  // A descending bucket queue propagates max_i(min(K, potential_i)-dist).
+  const cap = Math.min(commands,sim.cells.length);
+  const buckets = Array.from({length:cap+1},()=>[]);
+  const radius = new Int32Array(sim.cells.length).fill(-1);
+  for (const i of reachable) if (start.t.a[i]*start.side>start.t.p[i] && !start.t.spent[i]) {
+    const r = Math.min(cap,2*Math.abs(start.t.a[i])-start.t.p[i]-1);
+    radius[i]=r;
+    buckets[r].push(i);
+  }
+  for (let r=cap;r>0;r--) for (const i of buckets[r]) {
+    if (radius[i]!==r) continue;
+    for (const j of sim.adj[i]) if (reachable.has(j) && radius[j]<r-1) {
+      radius[j]=r-1;
+      buckets[r-1].push(j);
+    }
+  }
+  for (const i of reachable) if (!start.t.a[i] && radius[i]<0) reachable.delete(i);
   const parts = [];
   for (const i of reachable) {
     if (!reachable.delete(i)) continue;
@@ -70,7 +95,7 @@ export function factorPhase(sim, start, commands, width = sim.cells.length) {
   check(width,"width");
   if (!width || start.phase !== "action" || start.winner) throw RangeError("action phase required");
   const side = start.side;
-  const parts = domains(sim,start);
+  const parts = domains(sim,start,commands);
   const actor = i => start.t.a[i] * side;
   const active = parts.filter(part => part.some(i =>
     actor(i) > start.t.p[i] && !start.t.spent[i] && sim.adj[i].some(j => actor(j) <= 0)));
@@ -84,7 +109,15 @@ export function factorPhase(sim, start, commands, width = sim.cells.length) {
     const inside = new Set(group);
     const best = new Map();
     let layer = [{x:start,gain:0,path:[]}];
-    const seen = new Set([identity(start)]);
+    // With fixed anchors, outside cells and balances never change.
+    // Power follows from the occupied cells and the fixed boundary.
+    const keyOf = safe ? x => {
+      const {a,spent,counter}=x.t;
+      let id=x.phase;
+      for (const i of group) id+="|"+a[i]+","+spent[i]+","+counter[i];
+      return id;
+    } : identity;
+    const seen = new Set([keyOf(start)]);
     for (let d=0; layer.length; d++) {
       retained += layer.length;
       best.set(d,layer[0]);
@@ -92,11 +125,11 @@ export function factorPhase(sim, start, commands, width = sim.cells.length) {
       const next = [];
       for (const {x,path} of layer) {
         if (x.phase !== "action") continue;
-        for (const [key,e] of sim.legal(x)) {
+        for (const [key,e] of sim.legal(x,group)) {
           if (e.j === undefined || !inside.has(e.i)) continue;
           const y = sim.step(x,e);
           edges++;
-          const id = identity(y);
+          const id = keyOf(y);
           if (seen.has(id)) { merged++; continue; }
           seen.add(id);
           const value = economy(y);
@@ -122,7 +155,7 @@ export function factorPhase(sim, start, commands, width = sim.cells.length) {
   const score = economy(end);
   if (best.gain !== (end.winner ? side*score : side*(score-base))) throw Error("nonadditive");
   const exact = complete || end.winner === side;
-  return {exact,score,path:best.path,groups:groups.length,edges,merged,retained,joins,
+  return {exact,score,path:best.path,groups:groups.length,maxGroup:groups.reduce((m,g)=>Math.max(m,g.length),0),edges,merged,retained,joins,
     lower:exact || side === 1 ? score : -limit, upper:exact || side === -1 ? score : limit};
 }
 

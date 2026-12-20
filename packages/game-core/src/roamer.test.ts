@@ -70,3 +70,51 @@ it("rejects incompatible rules, out-of-range stacks and stale phase edges", () =
   const c = Object.values(s.cells)[0]!;
   expect(() => createRoamerSimulation({ ...s, cells: { ...s.cells, [c.id]: { ...c, terrainId: "mod/oil-field" } } }, rules)).toThrow(OutsideModel);
 });
+
+it("matches native supply and casualties on branching maps without mutating siblings", () => {
+  let seed = 319;
+  const draw = (n: number) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return Math.floor(seed * n / 2 ** 32);
+  };
+  let checked = 0, restored = 0, disconnected = 0;
+  for (let trial = 0; trial < 100; trial++) {
+    let terrain = "S";
+    const soldiers: [number, number, number][] = [[0, 1, 4], [19, 2, 3]];
+    for (let i = 1; i < 19; i++) {
+      const tile = "MMMMMMSOP"[draw(9)]!;
+      terrain += tile;
+      if (tile !== "P" && draw(5)) soldiers.push([i, 1 + draw(2), 1 + draw(4)]);
+    }
+    const state = createMatchFromMapDefinition({
+      ...TEST_MAP_DEFINITION, columns: 5, terrain: terrain + "S", requiredTerrainModIds: [], soldiers
+    });
+    const sim = createRoamerSimulation(state, rules);
+    const before = structuredClone(sim.root.t);
+    const legal = sim.legal(sim.root);
+    for (const m of getLegalIntents(state, terrains, units)) {
+      if (m.type !== "move-unit" && m.type !== "attack-unit") continue;
+      const r = applyIntent(state, m, "supply-" + checked, terrains, units, conditions);
+      if (!r.accepted) throw new Error(r.error.code);
+      const native = r.state;
+      const powered = getPoweredUnitIds(native, terrains);
+      const { t } = sim.step(sim.root, legal.get(sim.key(state, m))!);
+      const expected = sim.cells.map(id => {
+        const uid = native.cells[id]!.unitId;
+        const u = uid && native.units[uid];
+        return u ? u.strength * sim.sign(u.ownerId) : 0;
+      });
+      expect(Array.from(t.a)).toEqual(expected);
+      expect(Array.from(t.p)).toEqual(sim.cells.map(id => Number(powered.has(native.cells[id]!.unitId!))));
+      for (let k = 0; k < expected.length; k++) if (before.a[k]! * t.a[k]! > 0) {
+        if (before.p[k] && !t.p[k]) disconnected++;
+        if (!before.p[k] && t.p[k]) restored++;
+      }
+      checked++;
+    }
+    expect(sim.root.t).toEqual(before);
+  }
+  expect(checked).toBeGreaterThan(500);
+  expect(restored).toBeGreaterThan(0);
+  expect(disconnected).toBeGreaterThan(0);
+});

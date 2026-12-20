@@ -1,3 +1,4 @@
+import { createSupplyNetwork } from "./roamer-supply.js";
 import { attackExchange, movingStrength } from "./combat.js";
 import { neighbourIds } from "./topology.js";
 import type { GameState, CellId, PlayerId, MatchPhase } from "./state.js";
@@ -51,26 +52,8 @@ export function createRoamerBoard(state: GameState, standardRules: Rules) {
   const adj = cells.map(c => neighbourIds(c.coordinate, state.board)
     .map(k => idx.get(k)).filter((j): j is number => j !== undefined && (land[j]! || sea[j]!)));
   const hubs = base.flatMap((b,i) => b ? [i] : []);
-  const queue = new Int32Array(n);
   const fresh = () => new Uint8Array(n);
-
-  function connect(t: RoamerBoard) {
-    let count = 0;
-    t.p.fill(0);
-    for (const i of hubs) if (t.a[i]) {
-      t.p[i] = 1;
-      queue[count++] = i;
-    }
-    for (let h = 0; h < count; h++) {
-      const i = queue[h]!;
-      for (const j of adj[i]!) {
-        if (t.p[j] || !land[j] || t.a[i]! * t.a[j]! <= 0) continue;
-        t.p[j] = 1;
-        queue[count++] = j;
-      }
-    }
-    return t;
-  }
+  const { connect, update } = createSupplyNetwork(adj, land, base, hubs);
 
   function load(s: GameState): RoamerBoard {
     const t = { a: new Int32Array(n), p: fresh(), spent: fresh(), counter: fresh() };
@@ -107,7 +90,7 @@ export function createRoamerBoard(state: GameState, standardRules: Rules) {
   function apply(t: RoamerBoard, i: number, j: number): RoamerBoard {
     const a = t.a.slice(), side = Math.sign(a[i]!), strength = Math.abs(a[i]!);
     const guard = Math.abs(a[j]!), force = strength - t.p[i]!;
-    const out = { a, p: fresh(), spent: t.spent.slice(), counter: t.counter.slice() };
+    const out = { a, p: t.p.slice(), spent: t.spent.slice(), counter: t.counter.slice() };
     if (guard) {
       const live = !t.spent[j] && t.counter[j]! < (base[j] ? 6 : 1);
       if (live) out.counter[j] = t.counter[j]! + 1;
@@ -124,15 +107,7 @@ export function createRoamerBoard(state: GameState, standardRules: Rules) {
       a[i] = side * t.p[i]!;
       a[j] = side * movingStrength(strength, !!t.p[i], decay);
     }
-    connect(out);
-    // Only old, same-side survivors can lose power. All penalties use
-    // the pre-penalty closure. Removing unlit cells cannot cut a lit path.
-    if (guard) for (let k = 0; k < n; k++) {
-      if (t.p[k] && !out.p[k] && a[k]! * t.a[k]! > 0) {
-        a[k] = a[k]! - Math.sign(a[k]!);
-        if (!a[k]) out.spent[k] = 0;
-      }
-    }
+    update(t, out, i, j);
     if (a[j]! * side > 0) {
       out.spent[j] = Number(strength <= 1 || (sea[i] && !sea[j]) || (guard > 0 && !out.p[j])
         || adj[j]!.some(k => base[k] && a[k]! * side < 0));
@@ -142,9 +117,10 @@ export function createRoamerBoard(state: GameState, standardRules: Rules) {
     return out;
   }
 
-  function actions(t: RoamerBoard, side: number, firstOnly = false) {
+  const indices = Array.from({ length: n }, (_, i) => i);
+  function actions(t: RoamerBoard, side: number, firstOnly = false, sources: readonly number[] = indices) {
     const moves: { i: number; j: number; code: number }[] = [];
-    for (let i = 0; i < n; i++) {
+    for (const i of sources) {
       if (t.a[i]! * side <= t.p[i]! || t.spent[i]) continue;
       for (const j of adj[i]!) if (t.a[j]! * side <= 0) {
         moves.push({ i, j, code: i * n + j });
@@ -191,18 +167,18 @@ export function createRoamerSimulation(state: GameState, standardRules: Rules) {
     funds: Object.fromEntries(players.map(p => [sign(p.id), p.reinforcementPoints]))
   };
   const indices = cells.map((_, i) => i);
-  const owns = (t: RoamerBoard, side: number) => indices.some(i => sim.base[i] && side * t.a[i]! > 0);
+  const owns = (t: RoamerBoard, side: number) => sim.hubs.some(i => side * t.a[i]! > 0);
   const income = (t: RoamerBoard, side: number) => indices.filter(i => t.p[i] && t.a[i]! * side > 0).length;
   if (!owns(root.t, 1) || !owns(root.t, -1)) throw new OutsideModel("Missing anchor");
   const key = (s: GameState, m: GameIntent) => {
     if (!("unitId" in m)) return m.type;
     return [m.type, s.units[m.unitId]!.cellId, m.type === "move-unit" ? m.destinationId : m.type === "attack-unit" ? m.targetId : ""].join("|");
   };
-  function legal({ t, phase, funds, side }: RoamerPosition) {
+  function legal({ t, phase, funds, side }: RoamerPosition, actionSources?: readonly number[]) {
     const out = new Map<string, Edge>();
     if (phase === "action") {
       out.set("end-action-phase", { type: "end-action-phase" });
-      for (const { i, j } of sim.actions(t, side)) {
+      for (const { i, j } of sim.actions(t, side, false, actionSources)) {
         const type = t.a[j] ? "attack-unit" : "move-unit";
         out.set([type, cells[i], cells[j]].join("|"), { type, i, j });
       }

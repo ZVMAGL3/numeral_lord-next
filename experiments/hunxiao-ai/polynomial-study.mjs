@@ -348,6 +348,50 @@ function verify(s,k,phase) {
     }
   }
 }
+if (process.argv.includes("--frontier")) {
+  // A powered pair can leave a garrison, then its last unpowered
+  // soldier can enter a stronghold from sea. Both cells must survive pruning.
+  const landing=make("SOSMPS",6,[[0,1,2],[5,2,1]]);
+  verify(landing,4,true);
+  const landSim=createRoamerSimulation(landing,rules);
+  assert.equal(factorPhase(landSim,landSim.root,4,10).maxGroup,3);
+  for (let trial=0;trial<100;trial++) {
+    const soldiers=[[0,1,1],[11,2,1]];
+    let terrain="S";
+    for (let i=1;i<11;i++) {
+      const tile="MMMMMSOOP"[random(9)];
+      terrain+=tile;
+      if (tile!=="P" && !random(3)) soldiers.push([i,1+random(2),1+random(3)]);
+    }
+    const s=make(terrain+"S",4,soldiers);
+    if (s.turn.phase==="action") verify(s,3,true);
+  }
+  // Separated sources on a single continuous plain with no mountain
+  // between them. The fixed anchors beyond both walls prevent elimination.
+  for (const m of [2,4,8,16,24]) {
+    const k=4, gap=2*k+2;
+    const columns=gap*Math.min(4,m)-1;
+    const rows=gap*Math.ceil(m/4)-1;
+    const cells=("M".repeat(columns*rows)+"P".repeat(columns*2)).split("");
+    const soldiers=[[cells.length-columns,1,1],[cells.length-1,2,1]];
+    for (let i=0;i<m;i++) {
+      const pos=(k+Math.floor(i/4)*gap)*columns+k+(i%4)*gap;
+      soldiers.push([pos,1,2]);
+    }
+    for (const [i] of soldiers) cells[i]="S";
+    const s=make(cells.join(""),columns,soldiers);
+    const sim=createRoamerSimulation(s,rules);
+    const r=factorPhase(sim,sim.root,k,6);
+    assert.equal(r.groups,m);
+    assert.equal(r.maxGroup,19);
+    assert.ok(r.exact);
+    assert.equal(r.score,economy(sim.root)+Math.min(k,m));
+    assert.equal(replay(s,sim,r.path),r.score);
+    if (m<=2) assert.equal(oracle(s,sim,k,true),r.score);
+    console.log({m,cells:cells.length,maxGroup:r.maxGroup,edges:r.edges,joins:r.joins});
+  }
+  process.exit(0);
+}
 for (let trial=0;trial<72;trial++) {
   let map="S", soldiers=[[0,1,1+random(4)],[5,2,1+random(4)]];
   for (let i=1;i<5;i++) {

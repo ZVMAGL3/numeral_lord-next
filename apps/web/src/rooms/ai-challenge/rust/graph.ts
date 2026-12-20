@@ -5,19 +5,21 @@ type Api = {
   io(): number;
   position(): number;
   evaluate(id:number, depth:number, ms:number, limit:number):number;
-  estimate(id:number, depth:number, ms:number):number;
+  estimate(id:number, depth:number, ms:number, limit:number):number;
   edges(id:number, outer:number, inner:number):number;
+  commands(id:number, generate:number):number;
+  cached_estimate(id:number, depth:number):number;
   metrics():void;
 };
-export function createGraph(bytes:Uint8Array<ArrayBuffer>) {
+export function createGraph(bytes:Uint8Array<ArrayBuffer>, atomic=false) {
   const wasm = new WebAssembly.Instance(new WebAssembly.Module(bytes), {env:{now:()=>performance.now()}}).exports as unknown as Api;
   const io = () => new Int32Array(wasm.memory.buffer,wasm.io(),8192);
   function position(sim:Sim, keys:string[], side=1, reset=false, root=sim.root) {
     const {t,funds,phase}=root;
     if(sim.cells.length!==81) throw Error("Unsupported map");
-    const legal=sim.legal(root);
+    const legal=keys.length ? sim.legal(root) : undefined;
     const input=io();
-    input.set([+(phase==="action"),side,funds[1]!,funds[-1]!,+reset,root.winner,keys.length]);
+    input.set([+(phase==="action"),side,funds[1]!,funds[-1]!,+reset,root.winner,keys.length,+atomic]);
     let pos=11;
     for(let i=0;i<81;i++){
       const adj=sim.adj[i]!;
@@ -29,7 +31,7 @@ export function createGraph(bytes:Uint8Array<ArrayBuffer>) {
       pos+=adj.length;
     }
     for(const k of keys){
-      const m=legal.get(k);
+      const m=legal?.get(k);
       if(!m)throw Error("Unknown root command");
       input[pos++]=m.i===undefined?-1:m.i*81+(m.j??m.i);
     }
@@ -38,8 +40,18 @@ export function createGraph(bytes:Uint8Array<ArrayBuffer>) {
   }
   return {position,
     evaluate:(id:number,depth:number,ms:number,limit=0xffffffff)=>wasm.evaluate(id,depth,ms,limit),
-    estimate:(id:number,depth:number,ms:number)=>wasm.estimate(id,depth,ms),
+    estimate:(id:number,depth:number,ms:number,limit=0xffffffff)=>wasm.estimate(id,depth,ms,limit),
+    commands(id:number, generate=false) {
+      if(!atomic) throw Error("Single-command graph required");
+      const len=wasm.commands(id,+generate);
+      return io().slice(0,len);
+    },
+    cached(id:number, depth:number) {
+      if(!atomic) throw Error("Single-command graph required");
+      return wasm.cached_estimate(id,depth);
+    },
     *pages(id:number) {
+      if(atomic) throw Error("Use commands for a single-command graph");
       let outer=0, inner=0;
       for (;;) {
         const len=wasm.edges(id,outer,inner);
@@ -90,18 +102,34 @@ export function solveRoots(graph:Graph, sim:Sim, keys:string[], deadline:number,
   // can never turn an unexplored command into a loss or a draw.
   const scores=keys.map(()=>0);
   let complete=0;
+  let estimates=keys.map(()=>0);
+  let estimateDepth=0;
+  const result=()=>({scores,complete,estimates,estimateDepth});
   for(let depth=1;depth<=horizon && performance.now()<deadline;depth++){
     for(const [i,key] of keys.entries()){
       if(scores[i]===-1)continue;
       const ms=deadline-performance.now();
-      if(ms<=0)return {scores,complete};
+      if(ms<=0)return result();
       const v=side*graph.evaluate(children[i]!,firstDepth(root,key,depth),ms,limit);
-      if(!Number.isFinite(v))return {scores,complete};
+      if(!Number.isFinite(v))return result();
       scores[i]=v || 0;
-      if(v===1)return {scores,complete};
+      if(v===1)return result();
     }
     complete=depth;
     if(scores.every(v=>v===-1))break;
+    // Compare unresolved moves only after an entire common horizon.
+    // Never use material as proof or leak an unfinished comparison.
+    const layer=scores.slice();
+    for(const [i,key] of keys.entries()){
+      if(scores[i]!==0)continue;
+      const ms=deadline-performance.now();
+      if(ms<=0)return result();
+      const value=graph.estimate(children[i]!,firstDepth(root,key,depth),ms,limit);
+      if(!Number.isFinite(value))return result();
+      layer[i]=side*value;
+    }
+    estimates=layer;
+    estimateDepth=depth;
   }
-  return {scores,complete};
+  return result();
 }

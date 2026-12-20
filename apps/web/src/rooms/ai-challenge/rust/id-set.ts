@@ -7,6 +7,12 @@ export class IdSet {
   private pages = new Map<number, number | bigint>();
   size = 0;
 
+  has(id: number): boolean {
+    const page = this.pages.get(id >>> 8);
+    const low = id & 255;
+    return typeof page === "bigint" ? !!(page & mask[low]!) : page === FULL || page === low;
+  }
+
   add(id: number): boolean {
     const key = id >>> 8, low = id & 255;
     const page = this.pages.get(key);

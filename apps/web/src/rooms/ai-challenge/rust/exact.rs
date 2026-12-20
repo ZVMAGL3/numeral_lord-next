@@ -25,6 +25,16 @@ impl State {
             .filter(|&i| self.b.a[i] * self.side > 0)
             .count();
     }
+    fn purchase(&mut self, map: &Map, code: i32) {
+        let side = self.actor();
+        if code >= 0 {
+            self.b.a[code as usize / (N + 1)] += self.side;
+            self.funds[side] -= 1;
+        }
+        if code < 0 || self.funds[side] == 0 {
+            self.handoff(map)
+        }
+    }
     fn terminal(&mut self, map: &Map) {
         for loser in [self.side, -self.side] {
             if map.owns(&self.b, loser) {
@@ -245,6 +255,13 @@ struct Graph {
     pool: Vec<u8>,
     links: Path,
     data: Vec<NodeData>,
+    // Training needs intermediate states for every playable command. Each
+    // adjacency list is written once, in a single packed arena. A zero end
+    // denotes an unopened node. The timed solver retains its lazy macros.
+    atomic: bool,
+    ranges: Vec<std::ops::Range<usize>>,
+    commands: Path,
+    material: Vec<f64>,
     values: HashMap<(usize, usize, bool), Progress>,
     generated: usize,
     solved: usize,
@@ -269,7 +286,12 @@ impl Graph {
         self.states.push(Packed::new(x, &mut self.pool));
         self.links.push(*head);
         *head = id + 1;
-        self.data.push(NodeData::default());
+        if self.atomic {
+            self.ranges.push(0..0);
+            self.material.push(f64::NAN);
+        } else {
+            self.data.push(NodeData::default());
+        }
         id
     }
 
@@ -386,6 +408,63 @@ impl Graph {
             return Some(end);
         }
     }
+    fn codes(&self, x: State) -> Path {
+        let mut codes = vec![usize::MAX];
+        if x.action {
+            codes.extend(self.map.as_ref().unwrap().moves(&x.b, x.side));
+        } else if x.funds[x.actor()] > 0 {
+            codes.extend(
+                bits(x.b.power)
+                    .filter(|&i| x.b.a[i] * x.side > 0)
+                    .map(|i| i * (N + 1)),
+            );
+        }
+        codes
+    }
+
+    fn expand_commands(&mut self, id: usize) {
+        if self.ranges[id].end != 0 || self.states[id].winner != 0 {
+            return;
+        }
+        let x = self.states[id].unpack(&self.pool);
+        let start = self.commands.len();
+        if x.action {
+            let mut moves = Generator::new(self.map.as_ref().unwrap(), x);
+            while let Some(y) = moves.next(self.map.as_ref().unwrap(), x) {
+                let next = self.intern(y);
+                self.commands.push(next);
+            }
+        } else {
+            // Each partial allocation is an interned state. AB and BA
+            // therefore share all subsequent purchases and the handoff.
+            for code in self.codes(x) {
+                let mut y = x;
+                y.purchase(self.map.as_ref().unwrap(), code as i32);
+                let next = self.intern(y);
+                self.commands.push(next);
+            }
+        }
+        self.ranges[id] = start..self.commands.len();
+        self.generated += self.commands.len() - start;
+    }
+
+    fn horizon(&mut self, id: usize) -> f64 {
+        if self.atomic && self.material[id].is_finite() {
+            return self.material[id];
+        }
+        let board = self.states[id].unpack(&self.pool).b;
+        let (mut diff, mut total) = (0i64, 0i64);
+        for a in board.a {
+            diff += a as i64;
+            total += (a as i64).abs();
+        }
+        let bound = 1.0 - f64::EPSILON;
+        let v = (diff as f64 / total.max(1) as f64).clamp(-bound, bound);
+        if self.atomic {
+            self.material[id] = v;
+        }
+        v
+    }
     fn solve(
         &mut self,
         id: usize,
@@ -400,16 +479,9 @@ impl Graph {
         if x.winner != 0 {
             return Some(x.winner as f64);
         }
-        // Estimates are display-only. Keep +/-1 exclusive to proven outcomes.
+        // Estimates never serve as proofs. Keep +/-1 exclusive to proven outcomes.
         if estimate && left == 0 {
-            let board = x.unpack(&self.pool).b;
-            let (mut diff, mut total) = (0i64, 0i64);
-            for a in board.a {
-                diff += a as i64;
-                total += (a as i64).abs();
-            }
-            let bound = 1.0 - f64::EPSILON;
-            return Some((diff as f64 / total.max(1) as f64).clamp(-bound, bound));
+            return Some(self.horizon(id));
         }
         if !estimate && (left == 0 || (left == 1 && !x.action)) {
             return Some(0.0);
@@ -425,11 +497,46 @@ impl Graph {
             self.hits += 1;
             return Some(p.best);
         }
+        // At the last handoff material is monotone in one's own purchases.
+        // This shortcut affects only the timed comparison, never statistics.
+        if !self.atomic && estimate && left == 1 && !x.action {
+            if self.states.len() >= limit || time() >= end {
+                return None;
+            }
+            let b = x.unpack(&self.pool).b;
+            let extra = if bits(b.power).any(|i| b.a[i] * x.side > 0) {
+                x.funds[(x.side < 0) as usize] as i64
+            } else {
+                0
+            };
+            let diff = b.a.iter().map(|&v| v as i64).sum::<i64>() + extra * x.side as i64;
+            let total = b.a.iter().map(|&v| (v as i64).abs()).sum::<i64>() + extra;
+            p.best = diff as f64 / total.max(1) as f64;
+            p.done = true;
+            self.values.insert(key, p);
+            self.solved += 1;
+            return Some(p.best);
+        }
         loop {
             if self.states.len() >= limit || time() >= end {
                 return None;
             }
-            let Some(child) = self.successor(id, &mut p.next) else {
+            let child = if self.atomic {
+                let range = &self.ranges[id];
+                // Read-only fold: statistics owns generation. Do not mistake
+                // an unopened state for a completed loss.
+                if range.end == 0 {
+                    return None;
+                }
+                let index = range.start + p.next.outer;
+                if index == range.end {
+                    break;
+                }
+                p.next.outer += 1;
+                self.commands[index]
+            } else if let Some(next) = self.successor(id, &mut p.next) {
+                next
+            } else {
                 break;
             };
             let depth = left - (self.states[child].side != side) as usize;
@@ -440,7 +547,7 @@ impl Graph {
                 p.best = p.best.min(score)
             }
 
-            if p.best == side as f64 {
+            if !self.atomic && p.best == side as f64 {
                 self.cuts += 1;
                 break;
             }
@@ -462,16 +569,7 @@ impl Graph {
             }
             self.data[id].edges[i]
         } else {
-            let side = x.actor();
-            if code < 0 {
-                x.handoff(self.map.as_ref().unwrap())
-            } else {
-                x.b.a[code as usize / (N + 1)] += x.side;
-                x.funds[side] -= 1;
-                if x.funds[side] == 0 {
-                    x.handoff(self.map.as_ref().unwrap())
-                }
-            }
+            x.purchase(self.map.as_ref().unwrap(), code);
             self.intern(x)
         }
     }
@@ -490,20 +588,75 @@ pub extern "C" fn position() -> usize {
         winner: data[5],
     };
     GRAPH.with_borrow_mut(|g| {
-        if g.map.as_ref() != Some(&map) || data[4] != 0 {
+        let atomic = data[7] != 0;
+        if g.map.as_ref() != Some(&map) || data[4] != 0 || g.atomic != atomic {
             *g = Graph {
                 map: Some(map),
+                atomic,
                 ..Default::default()
             }
         }
         let id = g.intern(x);
+        let codes = if atomic && data[6] > 0 {
+            g.expand_commands(id);
+            g.codes(x)
+        } else {
+            Vec::new()
+        };
         for i in 0..data[6] as usize {
-            let next = g.first(id, data[pos + i]);
+            let next = if atomic {
+                let index = codes
+                    .iter()
+                    .position(|&c| c as i32 == data[pos + i])
+                    .unwrap();
+                g.commands[g.ranges[id].start + index]
+            } else {
+                g.first(id, data[pos + i])
+            };
             unsafe { *io().add(i) = next as i32 }
         }
         id
     })
 }
+// Low two bits encode same side, handoff or terminal, respectively.
+#[no_mangle]
+pub extern "C" fn commands(id: usize, generate: bool) -> usize {
+    GRAPH.with_borrow_mut(|g| {
+        if generate {
+            g.expand_commands(id);
+        }
+        let children = &g.commands[g.ranges[id].clone()];
+        for (i, &next) in children.iter().enumerate() {
+            let x = &g.states[next];
+            let tag = if x.winner != 0 {
+                2
+            } else {
+                (x.side != g.states[id].side) as usize
+            };
+            unsafe {
+                *io().add(i) = ((next << 2) | tag) as i32;
+            }
+        }
+        children.len()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cached_estimate(id: usize, left: usize) -> f64 {
+    GRAPH.with_borrow(|g| {
+        if g.states[id].winner != 0 {
+            return g.states[id].winner as f64;
+        }
+        if left == 0 {
+            return g.material[id];
+        }
+        g.values
+            .get(&(id, left, true))
+            .filter(|p| p.done)
+            .map_or(f64::NAN, |p| p.best)
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn evaluate(id: usize, left: usize, ms: f64, limit: usize) -> f64 {
     GRAPH.with_borrow_mut(|g| {
@@ -512,9 +665,9 @@ pub extern "C" fn evaluate(id: usize, left: usize, ms: f64, limit: usize) -> f64
     })
 }
 #[no_mangle]
-pub extern "C" fn estimate(id: usize, left: usize, ms: f64) -> f64 {
+pub extern "C" fn estimate(id: usize, left: usize, ms: f64, limit: usize) -> f64 {
     GRAPH.with_borrow_mut(|g| {
-        g.solve(id, left, time() + ms, usize::MAX, true)
+        g.solve(id, left, time() + ms, limit, true)
             .unwrap_or(f64::NAN)
     })
 }

@@ -82,10 +82,9 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
         if (!result) return fallback();
         const win = result.scores.indexOf(1);
         if (win >= 0) return intents[win];
-        // Unknowns are tied. Prefer a concrete command to passing when
-        // neither has a proof. No material score or sampled candidate set.
-        const unknown = intents.filter((_, i) => result.scores[i] === 0);
-        return unknown.find(m => "unitId" in m) ?? unknown[0] ?? intents[0];
+        const best = Math.max(...result.estimates.filter((_, i) => result.scores[i] === 0));
+        const tied = intents.filter((_, i) => result.scores[i] === 0 && result.estimates[i] === best);
+        return tied.find(m => "unitId" in m) ?? tied[0] ?? intents[0];
       } catch (error) {
         graph = undefined;
         console.warn("Point graph unavailable, returning a legal command", error);

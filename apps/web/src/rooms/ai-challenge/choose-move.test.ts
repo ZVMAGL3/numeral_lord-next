@@ -235,6 +235,7 @@ it("preserves sparse, mixed and full outcome pages across duplicate arrivals", (
   const ids = Array.from({ length: 256 }, (_, i) => (i * 73) % 256);
   const expected = new Set<number>();
   for (const id of [0xffffffff, 511, 256, 1024, ...ids, ...ids]) {
+    expect(ends.has(id)).toBe(expected.has(id));
     expect(ends.add(id)).toBe(!expected.has(id));
     expected.add(id);
     expect(ends.size).toBe(expected.size);
@@ -336,4 +337,69 @@ it("keeps display estimates separate from exact proofs in both cache orders", as
     expect(graph.evaluate(id, 1, 100)).toBe(0);
     expect(graph.estimate(id, 1, 100)).toBeCloseTo(6 / 8);
   }
+});
+
+it("compares every individual instruction with the rules across both seats, purchases and repeated orders", async () => {
+  const { sim } = await fixedGraph();
+  const graph = createGraph(new Uint8Array(await readFile(new URL("./rust/point.wasm", import.meta.url))), true);
+  const visited = new Set<number>();
+  const { id } = graph.position(sim, []);
+  expect(graph.estimate(id, 2, 100)).toBeNaN();
+  expect(graph.metrics().edges).toBe(0);
+  function check(x: typeof sim.root, left: number) {
+    const node = graph.position(sim, [], x.side, false, x).id;
+    const key = node * 3 + left;
+    if (visited.has(key) || !left || x.winner) return;
+    visited.add(key);
+    const legal = sim.legal(x);
+    const links = graph.commands(node, true);
+    const count = graph.metrics().edges;
+    expect(graph.commands(node, true)).toEqual(links);
+    expect(graph.metrics().edges).toBe(count);
+    const { children } = graph.position(sim, [...legal.keys()], x.side, false, x);
+    const expected = [];
+    for (const [i, move] of [...legal.values()].entries()) {
+      const y = sim.step(x, move);
+      const child = graph.position(sim, [], y.side, false, y).id;
+      expect(children[i]).toBe(child);
+      const flip = Number(x.side !== y.side);
+      expected.push(child * 4 + (y.winner ? 2 : flip));
+      check(y, left - flip);
+    }
+    expect([...links].sort()).toEqual(expected.sort());
+  }
+  check(sim.root, 2);
+  expect(visited.size).toBeGreaterThan(100);
+  const edges = graph.metrics().edges;
+  const score = graph.estimate(id, 2, 1000);
+  expect(Number.isFinite(score)).toBe(true);
+  expect(graph.cached(id, 2)).toBe(score);
+  expect(graph.metrics().edges).toBe(edges);
+  expect(graph.estimate(id, 2, 0)).toBe(score);
+});
+
+it("uses only complete material comparisons, preserving proofs on interruption", async () => {
+  const { graph, sim } = await fixedGraph();
+  const keys = [...sim.legal(sim.root).keys()];
+  const deadline = performance.now() + 1000;
+  const full = solveRoots(graph, sim, keys, deadline, 10000, 1)!;
+  expect(full.estimateDepth).toBe(1);
+  const interrupted = { ...graph, estimate: vi.fn().mockReturnValueOnce(0.99).mockReturnValue(NaN) };
+  const partial = solveRoots(interrupted, sim, keys, deadline, 10000, 1)!;
+  expect(partial.estimateDepth).toBe(0);
+  expect(partial.estimates).toEqual(keys.map(() => 0));
+  expect(partial.scores).toEqual(full.scores);
+});
+
+it("prefers a better complete unresolved estimate to the first legal command", async () => {
+  const { sim, graph } = await fixedGraph();
+  const x = sim.step(sim.root, sim.legal(sim.root).get("end-action-phase")!);
+  x.funds[1] = 3;
+  const position = { ...sim, root: x };
+  const keys = [...sim.legal(x).keys()];
+  const result = solveRoots(graph, position, keys, performance.now() + 1000, 10000, 1)!;
+  expect(keys[0]).toBe("end-reinforcement-phase");
+  expect(result.scores.every(v => v === 0)).toBe(true);
+  expect(result.estimates[1]).toBeGreaterThan(result.estimates[0]!);
+  expect(result.estimates[1]).toBeCloseTo(6 / 8);
 });

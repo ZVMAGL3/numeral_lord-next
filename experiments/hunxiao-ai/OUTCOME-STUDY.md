@@ -22,3 +22,16 @@ python experiments/hunxiao-ai/outcome-study.py node_modules/.cache/outcome.json
 九项为总兵力、通电数、据点数、可被单击消灭的通电单位数、其中最大的断电规模（含目标）、可行动部队数、断电兵力、相邻可进入的空地数和可直接消灭的目标数。后两项按格去重。特征由人选择，逻辑回归从终局标签学习系数。经济分按双方未持现金的口径比较。线上行动中途的排序与换手后的胜率估计承担不同任务，不能直接互换。
 
 分开输入双方信息在五折均优于只用差值。加入现有网络的额外改善很小，且无法排除旧网络曾见过这些对局。历史对局来自多种旧策略，截断局未计，评估的是这些策略下的胜负。下一步用独立的新版本对局验证，并在同预算换边比赛中检查决策收益。先保留线上模型。
+
+## 第一阶段上线验证
+
+换手后用双方各九个原始计数预测下一行动方的胜率，搜索统一转换到根玩家视角。终局仍按实际胜负处理。策略网络继续给出行动先验。行动阶段内部的经济排序和候选生成保持不变。训练时对完整训练集重新拟合，不使用验证局调参。
+
+验证使用 4426d26 和 bd50cf7 的独立构建，设置 ARENA_SEED 为 809231，ARENA_SAMPLES 指向空目录，运行 release-arena.mjs 16 组换边。只有从第二轮先手开始完整记录的局面进入验证。再排除与训练集同开局的对局。剩余 9 个开局 18 局，原双网络平均 Brier 0.088277，新模型 0.058376。
+
+```powershell
+node apps/server/node_modules/tsx/dist/cli.mjs --tsconfig experiments/hunxiao-ai/tsconfig.json experiments/hunxiao-ai/outcome-data.mjs node_modules/.cache/handoff-validation node_modules/.cache/check.json --arena
+python experiments/hunxiao-ai/outcome-study.py node_modules/.cache/outcome.json apps/web/src/rooms/ai-challenge/tree/outcome.json node_modules/.cache/check.json
+```
+
+与 bd50cf7 在默认种子的 20 个开局同预算换边对战，先手 6 胜 14 负，后手 17 胜 3 负。样本量有限，尤其不能推断先手强度已改善。

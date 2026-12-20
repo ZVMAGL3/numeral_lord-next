@@ -12,7 +12,7 @@ delta = own - rival
 weights = np.array([1 / len(g["rows"]) for g in games for _ in g["rows"]])
 heads = np.array([[r["value"], r["turn"]] for r in rows])
 # Fit only on other openings. The optimizer's tolerance has no game meaning.
-def logistic(x, train):
+def logistic(x, train, export=False):
     x = np.column_stack([np.ones(len(y)), x])
     a, b, w = x[train], y[train], weights[train]
     beta = np.zeros(x.shape[1])
@@ -25,6 +25,8 @@ def logistic(x, train):
             break
     else:
         raise RuntimeError("Fit did not converge")
+    if export:
+        return beta
     return 1 / (1 + np.exp(-(x @ beta)))
 
 def score(p):
@@ -57,3 +59,25 @@ for label, x in [
         test = fold == f
         pred[test] = logistic(x, ~test)[test]
     report(label, pred)
+
+if len(sys.argv) > 2:
+    beta = logistic(np.column_stack([own, rival]), slice(None), export=True)
+    with open(sys.argv[2], "w", encoding="utf8") as output:
+        print(json.dumps(beta.tolist()), file=output)
+    if len(sys.argv) > 3:
+        known = set(groups)
+        validation = json.load(open(sys.argv[3], encoding="utf8"))
+        losses = []
+        for game in validation:
+            if game["opening"] in known:
+                continue
+            errors = []
+            for r in game["rows"]:
+                z = beta @ [1, *r["own"], *r["rival"]]
+                p = 1 / (1 + np.exp(-z))
+                old = (r["value"] + r["turn"]) / 2
+                errors.append([(old - r["y"])**2, (p - r["y"])**2])
+            losses.append(np.mean(errors, axis=0))
+        if not losses:
+            raise ValueError("No unseen opening")
+        print(len(losses), "unseen games, old/new Brier", np.mean(losses, axis=0))

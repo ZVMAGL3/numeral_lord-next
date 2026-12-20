@@ -4,8 +4,7 @@ import weights from "./turn-net.json";
 import { getLegalIntents } from "@numeral-lord/game-core";
 import { planner, aiIntentKey } from "./planner.js";
 import { plans } from "./search.js";
-import { predict } from "./predict.js";
-import models from "./value.json";
+import { outcomeValue } from "./outcome.js";
 
 export { aiIntentKey };
 
@@ -23,15 +22,11 @@ function assessment(sim, plan, mover, net) {
   sim.stats.inferred++;
   const x = encodePlan(sim, plan.t, mover);
   const model = infer(net, x);
-  // The original evaluator expects the same two 14-element rows in reverse.
-  const opponent = x.slice(14, 28).concat(x.slice(0, 14));
-  const learned = -mover * (2 * predict(models, opponent) - 1);
-  // Both predictions are signed for the root player. Terminal results
-  // remain strictly outside the learned value range.
-  const estimate = learned;
-  const prediction = net ? (learned + mover * model.value) / 2 : learned;
+  // The next actor moves first in the training data. Sign the prediction
+  // for the root player, reserving exact +/-1 for proven terminal outcomes.
+  const prediction = -mover * outcomeValue(sim, plan.t, -mover);
   const value = Math.max(-1 + Number.EPSILON, Math.min(1 - Number.EPSILON, prediction));
-  const result = { x, value, estimate, policy: model.policy };
+  const result = { x, value, estimate: value, policy: model.policy };
   if (sim.assessments.size >= 1024) sim.assessments.delete(sim.assessments.keys().next().value);
   sim.assessments.set(key, result);
   return result;

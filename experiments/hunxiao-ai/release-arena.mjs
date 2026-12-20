@@ -1,6 +1,6 @@
 // Run two trusted Vite builds of the challenge worker under Node 24.
 // Each game has independent module state. Both seats get the same openings.
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { compileFunction } from "node:vm";
 import { fork } from "node:child_process";
@@ -12,7 +12,9 @@ import { applyIntent, getLegalIntents } from "../../packages/game-core/src/index
 const [oldDir, newDir, count = "12", workers = "4"] = process.argv.slice(2);
 const map = readFileSync("apps/web/src/rooms/ai-challenge-map.json", "utf8");
 function load(dir) {
-  const name = readdirSync(dir).find(s => /^ai-turn[.]worker-.*[.]js$/.test(s));
+  const names = readdirSync(dir).filter(s => /^ai-turn[.]worker-.*[.]js$/.test(s));
+  if (names.length !== 1) throw Error("Expected one worker in " + dir);
+  const [name] = names;
   const script = compileFunction(readFileSync(join(dir, name), "utf8"), ["self", "fetch"]);
   const weights = new Map();
   return () => {
@@ -40,7 +42,7 @@ function advance(state, intent) {
 }
 function openings() {
   const seen = new Set(), rows = [];
-  let seed = 175311;
+  let seed = Number(process.env.ARENA_SEED ?? 175311);
   for (let i = 0; rows.length < +count && i < 500; i++) {
     let state = createMatchFromMapCode(map);
     for (let j = 0; j < i % 13 && !state.result; j++) {
@@ -65,15 +67,21 @@ if (process.send) {
   process.on("message", async id => {
     const seat = id % 2 + 1;
     let state = starts[id >> 1];
+    const handoffs = [];
     const bots = builds.map(make => make()), time = [0, 0];
     while (!state.result && state.turn.round <= 36 && state.sequence < 1500) {
       const index = Number(state.players[state.turn.currentPlayerId].seat === seat);
       const start = performance.now();
       const intent = await bots[index](state);
       time[index] += performance.now() - start;
+      const actor = state.turn.currentPlayerId;
       state = advance(state, intent);
+      if (process.env.ARENA_SAMPLES && !state.result && actor !== state.turn.currentPlayerId && state.turn.round >= 2)
+        handoffs.push(state);
     }
     const winner = Object.values(state.players).find(p => state.result?.winningTeamIds.includes(p.teamId));
+    if (process.env.ARENA_SAMPLES && winner)
+      writeFileSync(join(process.env.ARENA_SAMPLES, id + ".json"), JSON.stringify({ handoffs, winner: winner.teamId }));
     process.send({ id, seat, result: !winner ? 0 : winner.seat === seat ? 1 : -1,
       round: state.turn.round, commands: state.sequence, time: time.map(Math.round) });
   });

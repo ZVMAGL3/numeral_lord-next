@@ -1,3 +1,4 @@
+import { outcomeFeatures } from "../../apps/web/src/rooms/ai-challenge/tree/outcome.js";
 import { readFileSync, readdirSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createEnvironment } from "./environment.ts";
@@ -16,31 +17,8 @@ function snapshot(state) {
   const x = encodePlan(sim, t, -1);
   const value = predict(models, x.slice(14, 28).concat(x.slice(0, 14)));
   const turn = (1 - infer(net, x).value) / 2;
-  const cuts = sim.cuts(t);
-  const row = side => {
-    let troops = 0, income = 0, anchors = 0, exposed = 0, loss = 0, mobile = 0, isolated = 0;
-    const expansion = new Set(), attacks = new Set();
-    for (let i = 0; i < sim.n; i++) {
-      const v = side * t.a[i];
-      if (v <= 0) continue;
-      troops += v;
-      income += t.p[i];
-      anchors += +sim.base[i];
-      if (!t.p[i]) isolated += v;
-      if (t.p[i] && sim.adj[i].some(j => -side * t.a[j] - t.p[j] >= v)) {
-        exposed++;
-        loss = Math.max(loss, cuts[i] + 1);
-      }
-      if (v <= t.p[i]) continue;
-      mobile++;
-      for (const j of sim.adj[i]) {
-        if (!t.a[j] && sim.land[j]) expansion.add(j);
-        if (t.a[j] * side < 0 && v - t.p[i] >= Math.abs(t.a[j])) attacks.add(j);
-      }
-    }
-    return [troops, income, anchors, exposed, loss, mobile, isolated, expansion.size, attacks.size];
-  };
-  return { own: row(1), rival: row(-1), value, turn, team: env.team(state) };
+  const [own, rival] = outcomeFeatures(sim, t, 1);
+  return { own, rival, value, turn, team: env.team(state) };
 }
 
 function replay(moves) {
@@ -62,6 +40,15 @@ function replay(moves) {
     games.push({ opening, rows: rows.map(({ team, ...r }) => ({ ...r, y: +(team === winners[0]) })) });
 }
 for (const run of readdirSync(source).sort()) {
+  if (process.argv[4] === "--arena") {
+    if (!/^\d+[.]json$/.test(run)) continue;
+    const { handoffs, winner } = read(join(source, run));
+    if (!handoffs.length || handoffs[0].turn.round !== 2 || handoffs[0].players[handoffs[0].turn.currentPlayerId].seat !== 1) continue;
+    const opening = planner(handoffs[0]).root.a.join(",");
+    const rows = handoffs.map(snapshot).map(({ team, ...r }) => ({ ...r, y: +(team === winner) }));
+    games.push({ opening, rows });
+    continue;
+  }
   const dir = join(source, run);
   if (!existsSync(join(dir, "verified.json"))) continue;
   for (const { key, seat, outcome } of read(join(dir, "verified.json")).games) {

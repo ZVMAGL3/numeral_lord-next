@@ -4,6 +4,7 @@ import { applyIntent, getLegalIntents, toCellId } from "@numeral-lord/game-core"
 import { expect, it, vi } from "vitest";
 import { aiChallengeMap } from "../ai-match";
 import { chooseAiIntent } from "./tree/choose.js";
+import { createTurnQueue } from "./turn-queue";
 import { chooseChallengeMove } from "./choose-move";
 
 it("plays both seats and both phases with the bundled Hunxiao policy", async () => {
@@ -71,4 +72,20 @@ it("compares opponent replies after round nine before spending the last point", 
     { maxNodes: 2400, inspect });
   expect(move).toEqual({ type: "reinforce-unit", unitId: state.cells[toCellId({ column: 1, row: 0 })]!.unitId });
   expect(inspect).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ score: -1 })]), expect.any(Number));
+});
+
+it("retains the ordered turn across commands and drops a stale continuation", () => {
+  const state = createMatchFromMapCode(aiChallengeMap.code);
+  const queue = createTurnQueue();
+  const plan = { moves: [], buys: Array(state.players[state.turn.currentPlayerId]!.reinforcementPoints).fill(10), winner: 0 };
+  queue.prepare(state, coreTerrainCatalog, plan);
+  const stop = queue.take(state, coreTerrainCatalog);
+  expect(stop).toEqual({ type: "end-action-phase" });
+  const step = applyIntent(state, stop!, "real-command", coreTerrainCatalog, coreUnitCatalog, coreMatchConditionCatalog);
+  if (!step.accepted) throw new Error(step.error.code);
+  expect(queue.take(structuredClone(step.state), coreTerrainCatalog)?.type).toBe("reinforce-unit");
+  queue.prepare(state, coreTerrainCatalog, plan);
+  queue.take(state, coreTerrainCatalog);
+  expect(queue.take({ ...step.state, sequence: 1000 }, coreTerrainCatalog)).toBeUndefined();
+  expect(queue.take(step.state, coreTerrainCatalog)).toBeUndefined();
 });

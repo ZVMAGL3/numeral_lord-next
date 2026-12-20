@@ -1,5 +1,6 @@
 import { coreTerrainCatalog, coreTerrainMod, coreMatchConditionCatalog, coreUnitCatalog } from "@numeral-lord/core-content";
 import { createRoamerSimulation, OutsideModel, createCommandCursor, type GameState, type TerrainCatalog } from "@numeral-lord/game-core";
+import { createTurnQueue, type TurnPlan } from "./turn-queue";
 import { findFinish } from "./finish-turn";
 import { chooseAiIntent as genericSearch } from "./search";
 import weightsUrl from "./web-policy.bin?url";
@@ -7,7 +8,9 @@ import { BOARD_COLUMNS, BOARD_ROWS, encodePosition } from "./encode-position";
 import { createHexPolicy } from "./policy";
 import { aiIntentKey, chooseAiIntent } from "./tree/choose.js";
 
-const MAX_NODES = 2_400;
+const queue = createTurnQueue();
+const memory = new Map<string, unknown>();
+const MAX_NODES = 12_000;
 const MAX_TIME_MS = 750;
 const POLICY_HINTS = [2.7, 1.6, 0.8, 0.4];
 let policyPromise: Promise<ReturnType<typeof createHexPolicy>> | undefined;
@@ -24,6 +27,8 @@ function loadPolicy() {
 }
 
 export async function chooseChallengeMove(state: GameState, terrains: TerrainCatalog) {
+  const queued = queue.take(state, terrains);
+  if (queued) return queued;
   let started = performance.now();
   const branch = createCommandCursor(state, terrains, coreUnitCatalog, coreMatchConditionCatalog);
   const legal = branch.legal();
@@ -51,7 +56,7 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
     ...(allowedRootKeys ? { allowedRootKeys } : {}),
     rootHints
   });
-  const fallback = () => genericSearch(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, options());
+  const fallback = () => genericSearch(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, { ...options(), maxNodes: 2400 });
   if (state.board.columns !== BOARD_COLUMNS || state.board.rows !== BOARD_ROWS) return fallback();
   for (const id of new Set(Object.values(state.cells).map(cell => cell.terrainId))) {
     if (JSON.stringify(terrains[id]?.capabilities) !== JSON.stringify(coreTerrainCatalog[id]?.capabilities)) {
@@ -64,15 +69,13 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
       const result = findFinish(sim, Math.min(started + MAX_TIME_MS, performance.now() + 24), 320);
       tacticalNodes = result.nodes;
       if (result.line && team) {
-        // Confirm the whole sequence with authoritative events and unit IDs.
-        let first;
-        for (const key of result.line) {
-          const move = branch.legal().find(m => sim.key(branch.state, m) === key);
-          if (!move || !branch.pushIntent(move, "finish-" + branch.depth).accepted) break;
-          first ??= move;
-        }
-        if (first && branch.state.result?.winningTeamIds.includes(team)) return first;
-        while (branch.depth) branch.pop();
+        const codes = result.line.map(key => {
+          const [, from, to] = key.split("|");
+          return sim.cells.findIndex(c => c === from) * sim.cells.length + sim.cells.findIndex(c => c === to);
+        });
+        queue.prepare(state, terrains, { moves: codes, buys: [], winner: 1 });
+        const first = queue.take(state, terrains);
+        if (first) return first;
       }
     }
   } catch (error) {
@@ -91,7 +94,10 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
     }
   }
   try {
-    return chooseAiIntent(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, options());
+    const first = chooseAiIntent(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, {
+      ...options(), memory, onPlan: (plan: TurnPlan) => queue.prepare(state, terrains, plan)
+    });
+    return queue.take(state, terrains) ?? first;
   } catch (error) {
     if (!(error instanceof OutsideModel)) throw error;
     return fallback();

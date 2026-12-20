@@ -156,24 +156,38 @@ export function plans(sim, t, side, funds, limit, width, root) {
   const action = root?.action ?? true;
   const candidates = [], seen = new Set();
   const reserve = Math.min(Math.floor((limit - sim.nodes) / 2), funds * width * 2);
+  // Finish a promising prefix even when the wide beam runs out of
+  // budget. Otherwise a truncated layer implicitly passes with armies idle.
+  const finishLimit = limit - reserve;
   const lines = action
-    ? beamSearch(sim, t, side, limit - reserve, width, root ? 18 : 10, root?.moves, root?.hints).lines
+    ? beamSearch(sim, t, side, Math.floor(sim.nodes + (finishLimit - sim.nodes) * 0.65), width, root ? 24 : 12, root?.moves, root?.hints).lines
     : [{ t, score: 0, moves: [] }];
   const distinct = new Map();
   for (const line of lines) {
     const first = line.moves[0] ?? -1;
     if (action && root && !root.moves.has(first)) continue;
-    if (line.score > 900000) return [{ t: line.t, first, winner: side }];
+    if (line.score > 900000) return [{ t: line.t, first, moves: line.moves, buys: [], winner: side }];
     if (!distinct.has(first)) distinct.set(first, line);
     if (distinct.size === width) break;
   }
+  if (action) {
+    let left = distinct.size;
+    for (const [key, line] of distinct) {
+      const cap = sim.nodes + Math.floor((finishLimit - sim.nodes) / left--);
+      if (!line.moves.length || !sim.valid(cap)) continue;
+      const tail = beamSearch(sim, line.t, side, cap, 1, 24).top;
+      const moves = line.moves.concat(tail.moves);
+      if (tail.score > 900000) return [{ t: tail.t, first: key, moves, buys: [], winner: side }];
+      distinct.set(key, { t: tail.t, moves });
+    }
+  }
   const bias = !action ? new Map([...root.hints].map(([k, v]) => [Math.floor(k / sim.n), v])) : undefined;
-  function add(board, first) {
+  function add(board, first, moves, buys) {
     if (root && !root.moves.has(first)) return;
     const key = board.a.join(",");
     if (seen.has(key)) return;
     seen.add(key);
-    candidates.push({ t: board, first, winner: 0 });
+    candidates.push({ t: board, first, moves, buys, winner: 0 });
   }
   // Compare different deployments even when the action sequence is identical.
   for (const style of profiles) {
@@ -181,7 +195,7 @@ export function plans(sim, t, side, funds, limit, width, root) {
       if (candidates.length >= width * 2 || !sim.valid(limit)) return candidates;
       const { t: next, plan } = allocate(line.t, sim, side, funds, style, limit, bias);
       if (plan.length !== funds) continue;
-      add(next, action ? key : plan.length ? plan[0] * (sim.n + 1) : -1);
+      add(next, action ? key : plan.length ? plan[0] * (sim.n + 1) : -1, line.moves, plan);
     }
     if (!funds) break;
   }
@@ -195,7 +209,7 @@ export function plans(sim, t, side, funds, limit, width, root) {
       if (candidates.some(c => c.first === first)) continue;
       const board = sim.charge(t, first / (sim.n + 1), side);
       const alloc = allocate(board, sim, side, funds - 1, profiles[0], limit);
-      if (alloc.plan.length === funds - 1) add(alloc.t, first);
+      if (alloc.plan.length === funds - 1) add(alloc.t, first, [], [first / (sim.n + 1), ...alloc.plan]);
     }
   }
   return candidates;

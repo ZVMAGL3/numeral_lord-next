@@ -69,7 +69,7 @@ if (process.argv.includes("--rust")) {
       const search = createPointEngine(bytes);
       const start = performance.now();
       const sim = createRoamerSimulation(v, { patterns: coreTerrainMod.spatialPatterns, rules: coreTerrainMod.rules });
-      const result = search(v, sim, { legal, rescue: false, maxNodes: 120000, maxTimeMs: 30000 });
+      const result = search(v, sim, { legal, rescue: false, progressive: false, fast: false, maxNodes: 120000, maxTimeMs: 30000 });
       ms += performance.now() - start;
       assert(result);
       nodes += result.nodes;

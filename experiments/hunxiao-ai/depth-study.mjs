@@ -96,8 +96,16 @@ for (const {v, legal} of frames) {
     const started = performance.now();
     const r = engine(v, sim, { legal, width, maxDepth: 24, maxNodes: 1200000, maxTimeMs: 1800 });
     assert(r?.pv.length);
+    if (process.argv.includes("--compare") && width === 3) {
+      const opts = { legal, width, maxDepth: 6, maxNodes: 3000000, maxTimeMs: 30000 };
+      const reference = createPointEngine(bytes)(v, sim, { ...opts, fast: false });
+      const accelerated = createPointEngine(bytes)(v, sim, opts);
+      assert(reference?.depth && accelerated?.depth);
+      assert.deepEqual(accelerated.iterations.map(x => [x.depth,x.score]),
+        reference.iterations.map(x => [x.depth,x.score]), "PVS disagrees with full-window search");
+    }
     runs.push({ width, ms: Math.round(performance.now()-started), depth: r.depth, nodes: r.nodes,
-      memoryBytes: r.memoryBytes, rescued: r.rescued, plan: r.pv[0], iterations: r.iterations });
+      plans: r.plans, firsts: r.firsts, added: r.added, boundHits: r.boundHits, memoryBytes: r.memoryBytes, rescued: r.rescued, plan: r.pv[0], iterations: r.iterations });
   }
   const check = runs.some(r => r.rescued || r.iterations[0]?.score === -1) ? proveLoss(sim) : undefined;
   console.log(JSON.stringify({ sequence: v.sequence, legal: legal.length, allocations: combinations(funds[1],k), runs, check }));

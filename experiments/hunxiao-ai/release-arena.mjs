@@ -10,6 +10,8 @@ import { coreTerrainCatalog as terrains, coreUnitCatalog as units, coreMatchCond
 import { applyIntent, getLegalIntents } from "../../packages/game-core/src/index.ts";
 
 const [oldDir, newDir, count = "12", workers = "4"] = process.argv.slice(2);
+const thinkMs = Number(process.env.ARENA_THINK_MS ?? 5000);
+if (!Number.isInteger(thinkMs) || thinkMs < 100 || thinkMs > 15000) throw Error("Invalid per-command time budget");
 const map = readFileSync("apps/web/src/rooms/ai-challenge-map.json", "utf8");
 function load(dir) {
   const names = readdirSync(dir).filter(s => /^ai-turn[.]worker-.*[.]js$/.test(s));
@@ -28,7 +30,7 @@ function load(dir) {
     });
     return async state => {
       reply = undefined;
-      await self.onmessage({ data: { state, terrains, challenge: true } });
+      await self.onmessage({ data: { state, terrains, challenge: true, thinkMs } });
       if (!reply?.intent) throw Error("Worker failed");
       return reply.intent;
     };

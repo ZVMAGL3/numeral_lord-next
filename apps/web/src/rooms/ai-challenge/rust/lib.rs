@@ -881,13 +881,161 @@ fn time() -> f64 {
 }
 #[derive(Clone)]
 struct Edge {
+    min_left: usize,
     moves: Path,
     buys: Path,
     winner: i32,
     next: usize,
 }
-// Turn edges share the child board. Only materialize a full plan for
-// the small set of replies retained after a decision.
+// Enumerate full-spend compositions without purchase permutations. The
+// first cycle samples each stack before advancing the lexicographic cursor.
+struct Allocation {
+    slots: Path,
+    digits: Path,
+    rank: usize,
+}
+impl Allocation {
+    fn next(&mut self) -> Option<Path> {
+        let n = self.slots.len();
+        let f = self.digits.len();
+        if f == 0 {
+            if self.rank != 0 {
+                return None;
+            }
+            self.rank += 1;
+            return Some(vec![]);
+        }
+        if n == 0 {
+            return None;
+        }
+        if self.rank < n {
+            let cell = self.slots[self.rank];
+            self.rank += 1;
+            return Some(vec![cell; f]);
+        }
+        // Constant vectors were already visited.
+        loop {
+            let i = self.digits.iter().rposition(|&x| x + 1 < n)?;
+            let value = self.digits[i] + 1;
+            self.digits[i..].fill(value);
+            if self.digits[0] != self.digits[f - 1] {
+                return Some(self.digits.iter().map(|&x| self.slots[x]).collect());
+            }
+        }
+    }
+}
+struct Prefix {
+    b: Board,
+    path: Path,
+    moves: Path,
+    cursor: usize,
+}
+#[derive(Default)]
+struct Alternatives {
+    queue: std::collections::VecDeque<Prefix>,
+    seen: HashSet<Board>,
+    stops: HashSet<Cells>,
+    purchases: std::collections::VecDeque<(Board, Path, Allocation)>,
+    turn: usize,
+}
+impl Alternatives {
+    fn push(&mut self, b: Board, path: Path, s: i32, f: usize, moves: Path, stop: bool) {
+        if !self.seen.insert(b) {
+            return;
+        }
+        if stop && self.stops.insert(b.a) {
+            let slots = bits(b.power).filter(|&i| b.a[i] * s > 0).collect();
+            self.purchases.push_back((
+                b,
+                path.clone(),
+                Allocation {
+                    slots,
+                    digits: vec![0; f],
+                    rank: 0,
+                },
+            ))
+        }
+        if !moves.is_empty() {
+            self.queue.push_back(Prefix {
+                b,
+                path,
+                moves,
+                cursor: 0,
+            })
+        }
+    }
+    // Alternate exploration of a new action prefix with another allocation
+    // on a previously reached board. Never reopen a duplicate action state.
+    fn next(
+        &mut self,
+        map: &Map,
+        s: i32,
+        f: usize,
+        nodes: &mut usize,
+        limit: usize,
+    ) -> Option<Plan> {
+        while *nodes < limit {
+            self.turn += 1;
+            let fresh = self.turn % 2 == 1 || self.purchases.is_empty();
+            if fresh && !self.queue.is_empty() && self.seen.len() < 256 {
+                let row = self.queue.front_mut().unwrap();
+                let m = row.moves[row.cursor];
+                row.cursor += 1;
+                let mut path = row.path.clone();
+                path.push(m);
+                *nodes += 1;
+                let b = map.step(&row.b, m);
+                if row.cursor == row.moves.len() {
+                    self.queue.pop_front();
+                }
+                if !map.owns(&b, s) {
+                    continue;
+                }
+                if !map.owns(&b, -s) {
+                    return Some(Plan::win(b, path, s));
+                }
+                let moves = map.moves(&b, s);
+                let count = self.purchases.len();
+                self.push(b, path, s, f, moves, true);
+                if count == self.purchases.len() {
+                    continue;
+                }
+                self.purchases.rotate_right(1);
+            }
+            let Some((mut t, path, mut alloc)) = self.purchases.pop_front() else {
+                if self.queue.is_empty() || self.seen.len() >= 256 {
+                    return None;
+                }
+                continue;
+            };
+            if limit - *nodes < f.max(1) {
+                self.purchases.push_front((t, path, alloc));
+                return None;
+            }
+            if let Some(buys) = alloc.next() {
+                *nodes += f.max(1);
+                self.purchases.push_back((t, path.clone(), alloc));
+                for &i in &buys {
+                    t.a[i] += s
+                }
+                t.fresh();
+                return Some(Plan {
+                    b: t,
+                    moves: path,
+                    buys,
+                    winner: 0,
+                    replies: vec![],
+                });
+            }
+        }
+        None
+    }
+}
+struct Bound {
+    left: usize,
+    lower: bool,
+    value: f64,
+}
 struct Node {
     collision: usize,
     winner: i32,
@@ -899,6 +1047,10 @@ struct Node {
     kids: Vec<Edge>,
     preferred: usize,
     exact: Vec<(usize, ResultLine)>,
+    bounds: Vec<Bound>,
+    alternatives: Option<Box<Alternatives>>,
+    widened: usize,
+    added: usize,
 }
 impl Node {
     fn new(b: Board, s: i32, f: usize, reply: bool, paths: Replies) -> Self {
@@ -913,6 +1065,10 @@ impl Node {
             kids: vec![],
             preferred: 0,
             exact: vec![],
+            bounds: vec![],
+            alternatives: None,
+            widened: 0,
+            added: 0,
         }
     }
 }
@@ -1058,6 +1214,10 @@ struct Search {
     width: usize,
     max_depth: usize,
     rescue: bool,
+    progressive: bool,
+    fast: bool,
+    added: usize,
+    bound_hits: usize,
 }
 // The queue verifies the exact official state before requesting continuation.
 // Retain only handoffs reachable through the executed command. A handoff
@@ -1071,7 +1231,12 @@ fn digest(key: &Key) -> u64 {
 }
 impl Search {
     fn resume(&mut self, mut old: Search, code: i32) {
-        if self.bank != old.bank || self.map != old.map || self.width != old.width {
+        if self.bank != old.bank
+            || self.map != old.map
+            || old.progressive != self.progressive
+            || old.fast != self.fast
+            || self.width != old.width
+        {
             return;
         }
         let mut edges = std::mem::take(&mut old.tree[0].kids);
@@ -1080,6 +1245,7 @@ impl Search {
             edges.swap(0, preferred)
         }
         edges.retain_mut(|edge| {
+            edge.min_left = 0;
             if edge.winner != 0 {
                 return false;
             }
@@ -1231,22 +1397,122 @@ impl Search {
             self.merged += 1
         }
         self.tree[id].kids.push(Edge {
+            min_left: 0,
             moves: plan.moves,
             buys: plan.buys,
             winner: plan.winner,
             next,
         })
     }
-    fn visit(&mut self, id: usize, left: usize, mut a: f64, mut b: f64) -> Option<ResultLine> {
+    // Per-horizon prefixes are immutable. A new edge cannot invalidate
+    // a cached shallower score or change an existing PV index.
+    fn widen(&mut self, id: usize, left: usize) -> Option<()> {
+        let n = &self.tree[id];
+        if !self.progressive || n.kids.iter().any(|e| e.winner != 0 && e.min_left <= left) {
+            return Some(());
+        }
+        let (b, s, f) = (n.b, n.s, n.f);
+        let (start, step) = if id == 0 {
+            (4, 2)
+        } else if n.reply {
+            (5, 1)
+        } else {
+            (8, 1)
+        };
+        if left < start || n.widened >= left {
+            return Some(());
+        }
+        let action = id != 0 || self.root.action;
+        let mut stream = self.tree[id].alternatives.take().unwrap_or_else(|| {
+            let mut stream = Box::<Alternatives>::default();
+            let mut moves = if !action {
+                vec![]
+            } else if id == 0 {
+                self.root.order.clone()
+            } else {
+                self.map.moves(&b, s)
+            };
+            // Cover unrepresented first commands before giving another
+            // continuation to a command already in the initial beam.
+            let kids = &self.tree[id].kids;
+            moves.sort_by_key(|m| kids.iter().any(|e| e.moves.first() == Some(m)));
+            stream.push(b, vec![], s, f, moves, !action || id != 0 || self.root.pass);
+            if !action {
+                if let Some((_, _, allocation)) = stream.purchases.front_mut() {
+                    allocation
+                        .slots
+                        .sort_by_key(|i| kids.iter().any(|e| e.buys.first() == Some(i)));
+                }
+            }
+            stream
+        });
+        let mut done = true;
+        for horizon in (start..=left).step_by(2) {
+            if horizon <= self.tree[id].widened {
+                continue;
+            }
+            let need = (1 + (horizon - start) / 2) * step;
+            let cap = self.nodes + (step + 4) * (f + 2);
+            if cap > self.budget || time() >= self.end || self.tree.len() + step >= 130000 {
+                done = false;
+                break;
+            }
+            while self.tree[id].added < need {
+                let Some(p) = stream.next(&self.map, s, f, &mut self.nodes, cap) else {
+                    break;
+                };
+                if !action
+                    && !p
+                        .buys
+                        .first()
+                        .map_or(self.root.pass, |i| self.root.order.contains(&(i * (N + 1))))
+                {
+                    continue;
+                }
+                if self.tree[id]
+                    .kids
+                    .iter()
+                    .any(|e| self.tree[e.next].b.a == p.b.a && e.winner == p.winner)
+                {
+                    continue;
+                }
+                let win = p.winner != 0;
+                self.attach(id, s, p);
+                let n = &mut self.tree[id];
+                n.kids.last_mut().unwrap().min_left = horizon;
+                n.added += 1;
+                self.added += 1;
+                if win {
+                    break;
+                }
+            }
+            self.tree[id].widened = horizon;
+        }
+        self.tree[id].alternatives = Some(stream);
+        done.then_some(())
+    }
+    // Negamax changes perspective only at a full turn handoff.
+    fn visit(&mut self, id: usize, left: usize, mut alpha: f64, beta: f64) -> Option<ResultLine> {
         if self.nodes >= self.budget || time() >= self.end {
             return None;
         }
-        if let Some((_, v)) = self.tree[id].exact.iter().find(|x| x.0 == left) {
+        let n = &self.tree[id];
+        if let Some((_, v)) = n.exact.iter().find(|x| x.0 == left) {
             self.hits += 1;
             return Some(*v);
         }
+        if self.fast {
+            if let Some(bound) = n.bounds.iter().find(|v| {
+                v.left == left && (v.lower && v.value >= beta || !v.lower && v.value <= alpha)
+            }) {
+                self.bound_hits += 1;
+                return Some(ResultLine {
+                    value: bound.value,
+                    pv: [0; DEPTH],
+                });
+            }
+        }
         if self.tree[id].kids.is_empty() {
-            // Bound persistent tree storage on low-branching positions.
             if self.tree.len() >= 130000 {
                 return None;
             }
@@ -1255,43 +1521,90 @@ impl Search {
                 return None;
             }
         }
+        self.widen(id, left)?;
         let n = &self.tree[id];
         let (s, first, len) = (n.s, n.preferred, n.kids.len());
-        let (lo, hi) = (a, b);
+        let lo = alpha;
         let mut best: Option<ResultLine> = None;
-        for i in std::iter::once(first).chain((0..len).filter(|&x| x != first)) {
+        // On the last ply, all full-spend distributions after an identical
+        // action path have the same total and signed difference. No future
+        // turn may use this equivalence.
+        let mut evaluated: Vec<usize> = vec![];
+        for i in std::iter::once(first).chain((0..len).filter(|&i| i != first)) {
             let e = self.tree[id].kids.get(i)?;
-            if a >= b {
+            if e.min_left > left {
+                continue;
+            }
+            if alpha >= beta {
                 self.cutoffs += 1;
                 break;
             }
+            if left == 1 && self.fast && e.winner == 0 {
+                if evaluated
+                    .iter()
+                    .any(|&j| self.tree[id].kids[j].moves == e.moves)
+                {
+                    continue;
+                }
+                evaluated.push(i);
+            }
+            let next = e.next;
             let mut r = if e.winner != 0 || left == 1 {
+                let value = if e.winner != 0 {
+                    e.winner as f64
+                } else {
+                    self.tree[next].b.ratio()
+                };
                 ResultLine {
-                    value: if e.winner != 0 {
-                        e.winner as f64
-                    } else {
-                        self.tree[e.next].b.ratio()
-                    },
+                    value: s as f64 * value,
                     pv: [0; DEPTH],
                 }
             } else {
-                self.visit(e.next, left - 1, a, b)?
-            };
-            if best.is_none_or(|x| s as f64 * (r.value - x.value) > 0.) {
-                r.pv[left - 1] = i;
-                best = Some(r);
-                if s > 0 {
-                    a = a.max(r.value)
-                } else {
-                    b = b.min(r.value)
+                // Probe the next representable score above alpha. A sibling
+                // beating the incumbent inside the window needs a full search.
+                let probe = self.fast && best.is_some() && alpha.next_up() < beta;
+                let high = if probe { alpha.next_up() } else { beta };
+                let mut child = self.visit(next, left - 1, -high, -alpha)?;
+                if probe && -child.value > alpha && -child.value < beta {
+                    child = self.visit(next, left - 1, -beta, -alpha)?;
                 }
+                child.value = -child.value;
+                child
+            };
+            if best.is_none_or(|x| r.value > x.value) {
+                r.pv[left - 1] = i;
+                alpha = alpha.max(r.value);
+                best = Some(r);
+            }
+            // Terminal payoff is the largest possible value at any horizon.
+            if self.fast && alpha == 1. && r.value == 1. {
+                break;
             }
         }
         let result = best?;
         let n = &mut self.tree[id];
         n.preferred = result.pv[left - 1];
-        if result.value > lo && result.value < hi {
-            n.exact.push((left, result))
+        if result.value > lo && result.value < beta {
+            n.exact.push((left, result));
+        } else if self.fast {
+            let lower = result.value >= beta;
+            if let Some(old) = n
+                .bounds
+                .iter_mut()
+                .find(|v| v.left == left && v.lower == lower)
+            {
+                if lower {
+                    old.value = old.value.max(result.value)
+                } else {
+                    old.value = old.value.min(result.value)
+                }
+            } else {
+                n.bounds.push(Bound {
+                    left,
+                    lower,
+                    value: result.value,
+                })
+            }
         }
         Some(result)
     }
@@ -1303,6 +1616,8 @@ impl Search {
         };
         let mut history = vec![];
         let mut rescued = false;
+        let mut previous_terminal = 0.;
+        let mut settled = false;
         let start = time();
         for d in (2..=self.max_depth).step_by(2) {
             let Some(r) = self.visit(0, d, -2., 2.) else {
@@ -1323,6 +1638,7 @@ impl Search {
                 if let Some(plan) = check.find(root.b, root.f) {
                     self.attach(0, 1, plan);
                     self.tree[0].exact.clear();
+                    self.tree[0].bounds.clear();
                     self.tree[0].preferred = self.tree[0].kids.len() - 1;
                     if let Some(updated) = self.visit(0, d, -2., 2.) {
                         r = updated;
@@ -1341,9 +1657,17 @@ impl Search {
             ]);
             depth = d;
             result = r;
-            if r.value.abs() == 1. {
+            // A sampled win/loss can disappear when replies widen. Give
+            // the opponent another iteration before stopping on that claim.
+            if r.value.abs() == 1.
+                && (!self.progressive
+                    || r.value == previous_terminal
+                    || self.tree[0].kids[r.pv[d - 1]].winner != 0)
+            {
+                settled = true;
                 break;
             }
+            previous_terminal = r.value;
         }
         let mut out = vec![
             self.nodes as i32,
@@ -1356,7 +1680,26 @@ impl Search {
         ];
         let bytes = result.value.to_bits();
         out.extend([bytes as i32, (bytes >> 32) as i32]);
-        out.push(rescued as i32);
+        let choices = &self.tree[0].kids;
+        let firsts: HashSet<_> = choices
+            .iter()
+            .filter(|e| e.min_left <= depth)
+            .map(|e| {
+                if self.root.action {
+                    e.moves.first().copied()
+                } else {
+                    e.buys.first().map(|i| i * (N + 1))
+                }
+            })
+            .collect();
+        out.extend([
+            rescued as i32,
+            self.added as i32,
+            self.bound_hits as i32,
+            firsts.len() as i32,
+            choices.iter().filter(|e| e.min_left <= depth).count() as i32,
+        ]);
+        out.push((settled || self.tree.len() + 2 >= 130000) as i32);
         out.extend(history);
         let mut id = 0;
         let mut memory = Memory::new();
@@ -1457,7 +1800,11 @@ pub extern "C" fn search() -> usize {
     let mut engine = Search {
         map,
         root,
-        rescue: data[9] != 0,
+        rescue: data[9] & 1 != 0,
+        progressive: data[9] & 2 != 0,
+        fast: data[9] & 4 != 0,
+        added: 0,
+        bound_hits: 0,
         bank: data[3] as usize,
         tree: vec![Box::new(Node::new(b, 1, data[2] as usize, false, vec![]))],
         index: HashMap::new(),
@@ -1479,6 +1826,8 @@ pub extern "C" fn search() -> usize {
             && old.bank == engine.bank
             && old.tree[0].b == b
             && old.tree[0].f == engine.tree[0].f
+            && old.progressive == engine.progressive
+            && old.fast == engine.fast
             && old.width == engine.width
             && old.rescue == engine.rescue
         {

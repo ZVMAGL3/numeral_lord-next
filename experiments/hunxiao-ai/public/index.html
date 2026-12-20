@@ -14,7 +14,7 @@ h2{margin:0;font-size:22px}.replay-progress{display:flex;align-items:center;gap:
 <div class="training-header"><h2>点数深搜 <span class="small" id="lab-state">等待启动</span></h2><button id="lab-pause" disabled>暂停</button></div>
 <div class="buttons">
 <button id="analyze">持续分析当前局面</button><button class="primary" id="arena">启动连续自对弈</button>
-<label>宽度 <select id="width"><option>2</option><option selected>3</option><option>4</option></select></label>
+<label>基础宽度 <select id="width"><option>2</option><option selected>3</option><option>4</option></select></label>
 <label>自对弈每步 <select id="pace"><option value="250">0.25 秒</option><option value="1000" selected>1 秒</option><option value="5000">5 秒</option><option value="10000">10 秒</option></select></label>
 </div>
 <div id="live-report" hidden>
@@ -22,7 +22,7 @@ h2{margin:0;font-size:22px}.replay-progress{display:flex;align-items:center;gap:
 <div>完成深度<strong id="horizon"></strong></div><div>主线点差占比<strong id="balance"></strong></div>
 <div>逻辑节点<strong id="nodes"></strong></div><div>本步计算<strong id="elapsed"></strong></div>
 </div>
-<div id="curve" class="buttons"></div>
+<p id="coverage" class="small"></p><div id="curve" class="buttons"></div>
 <p id="line" class="number"></p><details><summary>查看双方主线和搜索统计</summary><p id="stats" class="small"></p><ol id="pv"></ol></details>
 </div>
 <p id="rate"></p>
@@ -57,7 +57,7 @@ function renderLab(lab) {
   const rate=i=>games?(lab.wins[i]*100/games).toFixed(1)+'%':'—';
   if(!byId('pace').dataset.initialized){byId('pace').value=String(lab.moveMs);byId('width').value=String(lab.width);byId('pace').dataset.initialized='1';}
   byId('rate').textContent=arena?'已结束 '+games+' 局 · 先手 '+lab.wins[0]+' 胜（'+rate(0)+'） · 后手 '+lab.wins[1]+' 胜（'+rate(1)+'） · 平 '+lab.draws:'';
-  const end=current.error?'出错':!lab.complete?current.paused?'暂停中':'计算中':r?.positions>=129999?'已达局面上限':r?.depth>=24?'已达深度上限':'候选内已分胜负';
+  const end=current.error?'出错':!lab.complete?current.paused?'暂停中':'计算中':r?.positions>=129997?'已达局面上限':r?.depth>=24?'已达深度上限':'候选内已分胜负';
   byId('lab-state').textContent=idle?'选择分析或连续自对弈':(arena?'第 '+lab.game+' 局 · ':'固定局面 · ')+'宽 '+lab.width+(arena?' · '+lab.moveMs/1000+' 秒/步':'')+' · '+(arena&&current.state.result?'等待下一局':end);
   if(!r)return;
   const score=x=>x==null?'—':Math.abs(x)===1?(x>0?'候选胜':'候选负'):(x>0?'+':'')+(100*x).toFixed(1)+'%';
@@ -65,6 +65,7 @@ function renderLab(lab) {
   byId('balance').textContent=score(r.score);
   byId('nodes').textContent=r.nodes.toLocaleString('zh-CN');
   byId('elapsed').textContent=(r.elapsedMs/1000).toFixed(2)+' 秒';
+  byId('coverage').textContent=r.plans==null?'':'当前完成深度 '+r.depth+' 层 · 候选 '+r.plans+' 个整回合方案 · 覆盖首步 '+r.firsts+' / '+r.legalCount+'（含结束阶段） · 全树新增 '+r.added+' 个方案 · 上下界命中 '+r.boundHits+' 次';
   byId('stats').textContent=r.positions.toLocaleString()+' 个换手局面 · '+r.cutoffs+' 次剪枝 · '+r.hits+' 次精确命中 · '+(r.memoryBytes/1048576).toFixed(1)+' MiB';
   byId('line').textContent='第 '+r.sequence+' 步后 · 玩家 '+r.seat+' 的建议走法　'+r.line[0];
   byId('curve').replaceChildren(...r.iterations.map(i=>{

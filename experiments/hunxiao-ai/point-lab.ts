@@ -31,11 +31,12 @@ export function createLabSearch() {
         for (const i of p.buys) buys.set(i, (buys.get(i) ?? 0) + 1);
         return [...moves, ...Array.from(buys, ([i,n]) => sim.cells[i] + " 加 " + n)].join(" · ") || "结束阶段";
       };
-      const done = depth >= 24 || Math.abs(score ?? 0) === 1 || positions >= 129999;
+      const done = depth >= 24 || result.settled || positions >= 129999;
       for (const row of result.iterations) {
         if (!iterations.has(row.depth)) iterations.set(row.depth, { ...row, ms: elapsed - (performance.now() - before) + row.ms });
       }
       const report = { sequence: state.sequence, seat: state.players[state.turn.currentPlayerId]!.seat, width,
+        plans: result.plans, firsts: result.firsts, legalCount: result.legalCount, added: result.added, boundHits: result.boundHits,
         nodes, positions, depth, score, hits, cutoffs, memoryBytes, rescued, done, elapsedMs: Math.round(elapsed),
         line: pv.map(describe), iterations: [...iterations.values()] };
       return { report, play(): GameIntent {

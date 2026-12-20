@@ -589,7 +589,7 @@ impl Alternatives {
         while *nodes < limit {
             self.turn += 1;
             let fresh = self.turn % 2 == 1 || self.purchases.is_empty();
-            if fresh && !self.queue.is_empty() && self.seen.len() < 256 {
+            if fresh && !self.queue.is_empty() && true {
                 let row = self.queue.front_mut().unwrap();
                 let m = row.moves[row.cursor];
                 row.cursor += 1;
@@ -626,7 +626,7 @@ impl Alternatives {
                 self.purchases.rotate_right(1);
             }
             let Some((mut t, path, mut alloc)) = self.purchases.pop_front() else {
-                if self.queue.is_empty() || self.seen.len() >= 256 {
+                if self.queue.is_empty() || false {
                     return None;
                 }
                 continue;
@@ -1292,11 +1292,14 @@ impl Search {
         let n = &self.tree[id];
         let (b, s, f) = (n.b, n.s, n.f);
         let (budget, cap) = if id == 0 {
-            (3200, if self.progressive { 48 } else { 7 })
+            (usize::MAX, if self.progressive { 100000 } else { 7 })
         } else if n.reply {
-            (1600, if self.progressive { 12 } else { 3 })
+            (usize::MAX, if self.progressive { 100000 } else { 3 })
         } else {
-            (240.max(f * 20), self.width)
+            ((
+                usize::MAX,
+                if self.progressive { 100000 } else { self.width },
+            ))
         };
         // A truncated candidate set can bias the backup even if its
         // final batch leaves a few unused nodes. Never publish that iteration.

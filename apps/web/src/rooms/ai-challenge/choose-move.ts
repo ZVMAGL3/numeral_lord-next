@@ -18,8 +18,8 @@ const memory = new Map<string, unknown>();
 const legacyMemory = new Map<string, unknown>();
 const MAX_NODES = 120_000;
 // Keep the JS fallback small. Wasm shares the same wall-clock deadline.
-const WASM_NODES = 1_200_000;
-const MAX_TIME_MS = 1800;
+const WASM_NODES = 6_000_000;
+const MAX_TIME_MS = 5000;
 let policyPromise: Promise<ReturnType<typeof createHexPolicy>> | undefined;
 
 function loadPolicy() {

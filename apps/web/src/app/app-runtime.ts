@@ -858,16 +858,24 @@ export function useAppRuntime(): AppRuntime {
       const worker = aiWorker ??= new Worker(new URL("../rooms/ai-turn.worker.ts", import.meta.url), { type: "module" });
       worker.onerror = fail;
       worker.onmessageerror = fail;
+      const requestedAt = performance.now();
       worker.onmessage = ({ data }: MessageEvent<AiTurnResponse>) => {
         if (aiWorker !== worker || aiToMove.value !== state) return;
         clearTimeout(aiTurnTimeout);
-        aiTurnTimeout = undefined;
         if (!("intent" in data)) { fail(); return; }
-        const result = executeLocalCommand(createCommandFromIntent(state, data.intent, createCommandId()), true);
-        if (!result.accepted) fail();
+        // Count search time toward the visible interval. stopAiWorker also
+        // cancels a queued move if the player leaves before it is shown.
+        const interval = data.intent.type === "reinforce-unit" ? 300 : 650;
+        const play = () => {
+          aiTurnTimeout = undefined;
+          if (aiWorker !== worker || aiToMove.value !== state) return;
+          const result = executeLocalCommand(createCommandFromIntent(state, data.intent, createCommandId()), true);
+          if (!result.accepted) fail();
+        };
+        aiTurnTimeout = setTimeout(play, Math.max(0, interval - (performance.now() - requestedAt)));
       };
       const request: AiTurnRequest = { state, terrains, challenge: match.challenge, pointSearch: match.pointSearch };
-      aiTurnTimeout = setTimeout(fail, 8_000);
+      aiTurnTimeout = setTimeout(fail, 12_000);
       worker.postMessage(request);
     } catch {
       fail();

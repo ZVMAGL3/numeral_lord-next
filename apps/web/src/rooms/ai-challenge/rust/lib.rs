@@ -879,10 +879,16 @@ fn time() -> f64 {
 }
 #[derive(Clone)]
 struct Edge {
-    plan: Plan,
+    moves: Path,
+    buys: Path,
+    winner: i32,
     next: usize,
 }
+// Turn edges share the child board. Only materialize a full plan for
+// the small set of replies retained after a decision.
 struct Node {
+    collision: usize,
+    winner: i32,
     b: Board,
     s: i32,
     f: usize,
@@ -899,6 +905,8 @@ impl Node {
             s,
             f,
             reply,
+            collision: 0,
+            winner: 0,
             paths,
             kids: vec![],
             preferred: 0,
@@ -1035,8 +1043,8 @@ struct Search {
     map: Map,
     root: Root,
     bank: usize,
-    tree: Vec<Node>,
-    index: HashMap<Key, usize>,
+    tree: Vec<Box<Node>>,
+    index: HashMap<u64, usize>,
     nodes: usize,
     budget: usize,
     end: f64,
@@ -1103,17 +1111,35 @@ impl Search {
                 + if id == 0 { self.bank } else { 0 }
         };
         let key = (plan.b.a, -s, funds, plan.winner);
-        let next = if let Some(&i) = self.index.get(&key) {
-            self.merged += 1;
-            i
+        // Hashes select a chain only. Check every field of the handoff key.
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut digest = DefaultHasher::new();
+        key.hash(&mut digest);
+        let head = self.index.entry(digest.finish()).or_default();
+        let mut next = *head;
+        while next != 0 {
+            let n = &self.tree[next];
+            if (n.b.a, n.s, n.f, n.winner) == key {
+                break;
+            }
+            next = n.collision;
+        }
+        if next == 0 {
+            next = self.tree.len();
+            let mut n = Box::new(Node::new(plan.b, -s, funds, id == 0, plan.replies));
+            n.collision = *head;
+            n.winner = plan.winner;
+            *head = next;
+            self.tree.push(n);
         } else {
-            let i = self.tree.len();
-            self.index.insert(key, i);
-            self.tree
-                .push(Node::new(plan.b, -s, funds, id == 0, plan.replies.clone()));
-            i
-        };
-        self.tree[id].kids.push(Edge { plan, next })
+            self.merged += 1
+        }
+        self.tree[id].kids.push(Edge {
+            moves: plan.moves,
+            buys: plan.buys,
+            winner: plan.winner,
+            next,
+        })
     }
     fn visit(&mut self, id: usize, left: usize, mut a: f64, mut b: f64) -> Option<ResultLine> {
         if self.nodes >= self.budget || time() >= self.end {
@@ -1125,7 +1151,7 @@ impl Search {
         }
         if self.tree[id].kids.is_empty() {
             // Bound persistent tree storage on low-branching positions.
-            if self.tree.len() >= 24000 {
+            if self.tree.len() >= 65530 {
                 return None;
             }
             self.expand(id);
@@ -1143,12 +1169,12 @@ impl Search {
                 self.cutoffs += 1;
                 break;
             }
-            let mut r = if e.plan.winner != 0 || left == 1 {
+            let mut r = if e.winner != 0 || left == 1 {
                 ResultLine {
-                    value: if e.plan.winner != 0 {
-                        e.plan.winner as f64
+                    value: if e.winner != 0 {
+                        e.winner as f64
                     } else {
-                        e.plan.b.ratio()
+                        self.tree[e.next].b.ratio()
                     },
                     pv: [0; DEPTH],
                 }
@@ -1196,7 +1222,7 @@ impl Search {
                     nodes: &mut self.nodes,
                     limit,
                     end: self.end,
-                    tested: root.kids.iter().map(|e| e.plan.b.a).collect(),
+                    tested: root.kids.iter().map(|e| self.tree[e.next].b.a).collect(),
                 };
                 if let Some(plan) = check.find(root.b, root.f) {
                     self.attach(0, 1, plan);
@@ -1211,7 +1237,7 @@ impl Search {
             let score = r.value.to_bits();
             history.extend([
                 self.nodes as i32,
-                self.index.len() as i32,
+                (self.tree.len() - 1) as i32,
                 (1000. * (time() - start)) as i32,
                 r.pv[d - 1] as i32,
                 score as i32,
@@ -1226,7 +1252,7 @@ impl Search {
         let mut out = vec![
             self.nodes as i32,
             depth as i32,
-            self.index.len() as i32,
+            (self.tree.len() - 1) as i32,
             self.hits as i32,
             self.cutoffs as i32,
             self.reused as i32,
@@ -1248,12 +1274,24 @@ impl Search {
                     if !n.kids.is_empty() {
                         memory.insert(
                             (n.b.a, n.s, n.f, 0),
-                            n.kids.iter().map(|v| v.plan.clone()).collect(),
+                            n.kids
+                                .iter()
+                                .map(|v| {
+                                    let child = &self.tree[v.next];
+                                    Plan {
+                                        b: child.b,
+                                        moves: v.moves.clone(),
+                                        buys: v.buys.clone(),
+                                        winner: v.winner,
+                                        replies: child.paths.clone(),
+                                    }
+                                })
+                                .collect(),
                         );
                     }
                 }
             }
-            let p = &e.plan;
+            let p = e;
             out.extend([p.winner, p.moves.len() as i32, p.buys.len() as i32]);
             out.extend(p.moves.iter().chain(&p.buys).map(|&x| x as i32));
             if p.winner != 0 {
@@ -1325,7 +1363,7 @@ pub extern "C" fn search() -> usize {
         root,
         rescue: data[9] != 0,
         bank: data[3] as usize,
-        tree: vec![Node::new(b, 1, data[2] as usize, false, vec![])],
+        tree: vec![Box::new(Node::new(b, 1, data[2] as usize, false, vec![]))],
         index: HashMap::new(),
         nodes: 0,
         budget: data[4] as usize,

@@ -32,7 +32,7 @@ it("plays both seats and both phases with the bundled Hunxiao policy", async () 
   } finally {
     vi.unstubAllGlobals();
   }
-}, 20_000);
+}, 45_000);
 
 it("uses the generic engine outside the standard rules", async () => {
   const root = createMatchFromMapCode(aiChallengeMap.code);

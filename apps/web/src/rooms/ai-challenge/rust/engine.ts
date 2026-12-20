@@ -7,6 +7,7 @@ type Options = {
   maxNodes: number;
   width?: number;
   continuation?: number;
+  trace?: boolean;
   rescue?: boolean;
   progressive?: boolean;
   fast?: boolean;
@@ -16,7 +17,7 @@ type Options = {
 
 export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
   const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env: { now: () => performance.now() } });
-  const wasm = instance.exports as unknown as { memory: WebAssembly.Memory; io(): number; search(): number };
+  const wasm = instance.exports as unknown as { memory: WebAssembly.Memory; io(): number; trace(): number; search(): number };
   let previous = "";
   const view = () => new Int32Array(wasm.memory.buffer, wasm.io(), 8192);
   return (state: GameState, sim: Simulation, options: Options) => {
@@ -35,7 +36,7 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
     // Header, then variable-length rows [stack, flags, counter, degree, ...neighbors], then legal roots.
     const input = view();
     input.set([phase === "action" ? (reuse ? 2 : 1) : 0, +pass, funds[1]!, funds[-1]!,
-      options.maxNodes, Math.ceil(options.maxTimeMs), order.length, options.width ?? 2, options.maxDepth ?? 12, Number(options.rescue ?? true) | (Number(options.progressive ?? true) << 1) | (Number(options.fast ?? true) << 2), options.continuation ?? -3]);
+      options.maxNodes, Math.ceil(options.maxTimeMs), order.length, options.width ?? 2, options.maxDepth ?? 12, Number(options.rescue ?? true) | (Number(options.progressive ?? true) << 1) | (Number(options.fast ?? true) << 2) | (Number(!!options.trace) << 3), options.continuation ?? -3]);
     let pos = 11;
     for (let i = 0; i < n; i++) {
       const adj = sim.adj[i]!;
@@ -65,7 +66,20 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
       i += moves + buys;
     }
     previous = signature(state.turn.round + 1);
-    return { settled: !!out[14], added: out[10]!, boundHits: out[11]!, firsts: out[12]!, plans: out[13]!, legalCount: allowed.size,
+    const work: { nodes: number; depth: number; value: number; moves: number[]; buys: number[] }[] = [];
+    if (options.trace) {
+      const address = wasm.trace();
+      const view = new DataView(out.buffer, address);
+      const words = new Int32Array(out.buffer, address, view.getInt32(0, true));
+      for (let i = 1; i < words.length;) {
+        const nodes = words[i]!, depth = words[i+1]!, value = view.getFloat64((i+2)*4, true);
+        const m = words[i+4]!, n = words[i+5]!;
+        i += 6;
+        work.push({ nodes, depth, value, moves: Array.from(words.subarray(i,i+m)), buys: Array.from(words.subarray(i+m,i+m+n)) });
+        i += m+n;
+      }
+    }
+    return { work, settled: !!out[14], added: out[10]!, boundHits: out[11]!, firsts: out[12]!, plans: out[13]!, legalCount: allowed.size,
       rescued: !!out[9], iterations, memoryBytes: out.buffer.byteLength, nodes: out[0]!, depth: out[1]!, positions: out[2]!, hits: out[3]!, cutoffs: out[4]!, reused: out[5]!,
       merged: out[6]!, score: out[1] ? new DataView(out.buffer, out.byteOffset).getFloat64(28, true) : undefined, pv };
   };

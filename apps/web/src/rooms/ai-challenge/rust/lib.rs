@@ -753,7 +753,16 @@ impl Rescue<'_> {
         None
     }
 }
+// Optional analysis accounting. Only charge work performed below a
+// root edge. Candidate generation and rescue probes are shared work.
+#[derive(Default)]
+struct EdgeWork {
+    nodes: usize,
+    depth: usize,
+    exact: f64,
+}
 struct Search {
+    work: Option<Vec<EdgeWork>>,
     map: Map,
     root: Root,
     bank: usize,
@@ -1120,10 +1129,31 @@ impl Search {
                 // beating the incumbent inside the window needs a full search.
                 let probe = self.fast && best.is_some() && alpha.next_up() < beta;
                 let high = if probe { alpha.next_up() } else { beta };
-                let mut child = self.visit(next, left - 1, -high, -alpha)?;
-                if probe && -child.value > alpha && -child.value < beta {
-                    child = self.visit(next, left - 1, -beta, -alpha)?;
+                let before = self.nodes;
+                let result = self.visit(next, left - 1, -high, -alpha).and_then(|child| {
+                    if probe && -child.value > alpha && -child.value < beta {
+                        self.visit(next, left - 1, -beta, -alpha)
+                    } else {
+                        Some(child)
+                    }
+                });
+                if id == 0 {
+                    if let Some(work) = &mut self.work {
+                        if work.len() <= i {
+                            work.resize_with(i + 1, EdgeWork::default);
+                        }
+                        let row = &mut work[i];
+                        row.nodes += self.nodes - before;
+                        if let Some(r) = result {
+                            // A fail-low or cutoff is not an exact estimate.
+                            if -r.value > alpha && -r.value < beta && left >= row.depth {
+                                row.depth = left;
+                                row.exact = -r.value;
+                            }
+                        }
+                    }
                 }
+                let mut child = result?;
                 child.value = -child.value;
                 child
             };
@@ -1299,6 +1329,11 @@ impl Search {
 }
 // One synchronous call per decision. The worker owns the sole instance.
 // Both directions use i32 words. No references survive a memory growth.
+thread_local! {static TRACE:std::cell::RefCell<Vec<i32>>=Default::default();}
+#[no_mangle]
+pub extern "C" fn trace() -> usize {
+    TRACE.with_borrow(|v| v.as_ptr() as usize)
+}
 const SIZE: usize = 8192;
 static mut IO: [i32; SIZE] = [0; SIZE];
 #[no_mangle]
@@ -1353,6 +1388,7 @@ pub extern "C" fn search() -> usize {
             .collect(),
     };
     let mut engine = Search {
+        work: (data[9] & 8 != 0).then(Vec::new),
         map,
         root,
         rescue: data[9] & 1 != 0,
@@ -1376,6 +1412,7 @@ pub extern "C" fn search() -> usize {
     };
     if let Some(old) = ACTIVE.with_borrow_mut(Option::take) {
         if data[10] == -4
+            && old.work.is_some() == engine.work.is_some()
             && old.map == engine.map
             && old.root == engine.root
             && old.bank == engine.bank
@@ -1398,6 +1435,26 @@ pub extern "C" fn search() -> usize {
         }
     }
     let out = engine.solve();
+    if let Some(work) = &engine.work {
+        TRACE.with_borrow_mut(|buf| {
+            buf.clear();
+            buf.push(0);
+            for (e, row) in engine.tree[0].kids.iter().zip(work) {
+                // Keep zero-cost slots so indices stay stable across slices.
+                let bits = row.exact.to_bits();
+                buf.extend([
+                    row.nodes as i32,
+                    row.depth as i32,
+                    bits as i32,
+                    (bits >> 32) as i32,
+                    e.moves.len() as i32,
+                    e.buys.len() as i32,
+                ]);
+                buf.extend(e.moves.iter().chain(&e.buys).map(|&v| v as i32));
+            }
+            buf[0] = buf.len() as i32;
+        });
+    }
     // -3 denotes an independent benchmark. -2 starts a new turn.
     if data[10] != -3 {
         ACTIVE.with_borrow_mut(|x| *x = Some(engine));

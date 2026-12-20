@@ -8,7 +8,11 @@ import { BOARD_COLUMNS, BOARD_ROWS, encodePosition } from "./encode-position";
 import { createHexPolicy } from "./policy";
 import { chooseAiIntent } from "./tree/choose.js";
 import { choosePointTurn } from "./tree/point-search.js";
+import pointUrl from "./rust/point.wasm?url&inline";
+import { createPointEngine } from "./rust/engine";
 
+let engine: ReturnType<typeof createPointEngine> | undefined;
+let disabled = false;
 const queue = createTurnQueue();
 const memory = new Map<string, unknown>();
 const legacyMemory = new Map<string, unknown>();
@@ -67,8 +71,9 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
       return fallback();
     }
   }
+  let sim: ReturnType<typeof createRoamerSimulation>;
   try {
-    const sim = createRoamerSimulation(state, { patterns: coreTerrainMod.spatialPatterns ?? [], rules: coreTerrainMod.rules ?? [] });
+    sim = createRoamerSimulation(state, { patterns: coreTerrainMod.spatialPatterns ?? [], rules: coreTerrainMod.rules ?? [] });
     if (state.turn.phase === "action") {
       const result = findFinish(sim, Math.min(started + maxTime, performance.now() + 24), 320);
       tacticalNodes = result.nodes;
@@ -99,6 +104,25 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
     }
   }
   try {
+    if (points && !disabled) {
+      try {
+        if (!engine) {
+          const bytes = pointUrl.startsWith("data:")
+            ? Uint8Array.from(atob(pointUrl.split(",")[1]!), c => c.charCodeAt(0))
+            : new Uint8Array(await (await fetch(pointUrl)).arrayBuffer());
+          engine = createPointEngine(bytes);
+        }
+        const plan = engine(state, sim, { ...options(), legal: intents })?.pv[0];
+        if (plan) {
+          queue.prepare(state, terrains, plan, [], checked);
+          const first = queue.take(state, terrains);
+          if (first) return first;
+        }
+      } catch (error) {
+        disabled = true;
+        console.warn("Point search switching to JavaScript", error);
+      }
+    }
     const params = {
       ...options(), memory: points ? memory : legacyMemory, legal: intents,
       onPlan: (plan: TurnPlan, alternatives: TurnPlan[]) => queue.prepare(state, terrains, plan, alternatives, checked)

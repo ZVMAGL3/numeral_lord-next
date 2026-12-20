@@ -7,6 +7,11 @@ import { chooseAiIntent } from "./tree/choose.js";
 import { createTurnQueue } from "./turn-queue";
 import { chooseChallengeMove } from "./choose-move";
 
+vi.mock("./rust/point.wasm?url&inline", async () => {
+  const bytes = await readFile(new URL("./rust/point.wasm", import.meta.url));
+  return { default: "data:application/wasm;base64," + bytes.toString("base64") };
+});
+
 it("plays both seats and both phases with the bundled Hunxiao policy", async () => {
   const bytes = await readFile(new URL("./web-policy.bin", import.meta.url));
   const fetchWeights = vi.fn(async () => new Response(new Uint8Array(bytes)));

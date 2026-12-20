@@ -1,0 +1,1167 @@
+// Standard 9x9 roamer projection. No IDs, UI state or network protocol.
+use std::collections::{HashMap, HashSet};
+const N: usize = 81;
+const WIN: i32 = 1_000_000_000;
+type Cells = [i32; N];
+type Path = Vec<usize>;
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Board {
+    a: Cells,
+    power: u128,
+    spent: u128,
+    counter: [u8; N],
+}
+fn bit(i: usize) -> u128 {
+    1 << i
+}
+impl Board {
+    fn p(&self, i: usize) -> i32 {
+        (self.power & bit(i) != 0) as i32
+    }
+    fn live(&self, i: usize, s: i32) -> bool {
+        self.a[i] * s > self.p(i) && self.spent & bit(i) == 0
+    }
+    fn fresh(&mut self) {
+        self.spent = 0;
+        self.counter = [0; N];
+    }
+    fn ratio(&self) -> f64 {
+        let mut d = 0;
+        let mut total = 0;
+        for v in self.a {
+            d += v;
+            total += v.abs()
+        }
+        d as f64 / total.max(1) as f64
+    }
+}
+struct Map {
+    adj: [Vec<usize>; N],
+    land: u128,
+    hubs: u128,
+    sea: u128,
+}
+fn bits(mut set: u128) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if set == 0 {
+            None
+        } else {
+            let i = set.trailing_zeros() as usize;
+            set &= set - 1;
+            Some(i)
+        }
+    })
+}
+impl Map {
+    fn enemy_base(&self, b: &Board, j: usize, s: i32) -> bool {
+        self.adj[j]
+            .iter()
+            .any(|&k| self.hubs & bit(k) != 0 && b.a[k] * s < 0)
+    }
+    fn owns(&self, b: &Board, s: i32) -> bool {
+        bits(self.hubs).any(|i| b.a[i] * s > 0)
+    }
+    // Only components adjacent to a removed powered cell can be cut.
+    fn disconnected(&self, b: &Board, i: usize, s: i32) -> u128 {
+        let mut seen = bit(i);
+        let mut lost = 0;
+        for &j in &self.adj[i] {
+            if (seen & bit(j)) != 0 || b.p(j) == 0 || b.a[j] * s <= 0 {
+                continue;
+            }
+            let mut front = bit(j);
+            let mut group = front;
+            while front != 0 {
+                let k = front.trailing_zeros() as usize;
+                front &= front - 1;
+                for &l in &self.adj[k] {
+                    if (group | seen) & bit(l) == 0 && b.p(l) != 0 && b.a[l] * s > 0 {
+                        group |= bit(l);
+                        front |= bit(l)
+                    }
+                }
+            }
+            seen |= group;
+            if group & self.hubs == 0 {
+                lost |= group
+            }
+        }
+        lost
+    }
+    fn step(&self, b: &Board, code: usize) -> Board {
+        let (i, j) = (code / N, code % N);
+        let mut t = *b;
+        let s = b.a[i].signum();
+        let v = b.a[i].abs();
+        let guard = b.a[j].abs();
+        let counter = guard > 0
+            && b.spent & bit(j) == 0
+            && b.counter[j] < if self.hubs & bit(j) != 0 { 6 } else { 1 };
+        if counter {
+            t.counter[j] += 1
+        }
+        let force = v - b.p(i);
+        if guard == 0 || force >= guard {
+            t.a[i] = s * b.p(i);
+            t.a[j] = s * if guard == 0 {
+                (v - 1).max(1)
+            } else if counter {
+                force - guard
+            } else {
+                force
+            };
+        } else {
+            t.a[j] = -s * (guard - force);
+            if counter {
+                t.a[i] = 0
+            } else {
+                t.spent |= bit(i)
+            }
+        }
+        for (k, owner) in [(i, s), (j, -s)] {
+            if b.p(k) > 0 && t.a[k] * owner <= 0 {
+                let lost = self.disconnected(b, k, owner);
+                t.power &= !(lost | bit(k));
+                for l in bits(lost) {
+                    t.a[l] -= owner;
+                    if t.a[l] == 0 {
+                        t.spent &= !bit(l)
+                    }
+                }
+            }
+        }
+        if t.a[j] * s > 0 {
+            if self.land & bit(j) != 0
+                && (self.hubs & bit(j) != 0
+                    || self.adj[j].iter().any(|&k| t.p(k) > 0 && t.a[k] * s > 0))
+            {
+                let mut front = bit(j);
+                t.power |= front;
+                while front != 0 {
+                    let k = front.trailing_zeros() as usize;
+                    front &= front - 1;
+                    for &l in &self.adj[k] {
+                        if t.p(l) == 0 && self.land & bit(l) != 0 && t.a[l] * s > 0 {
+                            front |= bit(l);
+                            t.power |= bit(l)
+                        }
+                    }
+                }
+            }
+            if v <= 1
+                || (self.sea & bit(i) != 0 && self.sea & bit(j) == 0)
+                || (guard > 0 && t.p(j) == 0)
+                || self.enemy_base(&t, j, s)
+            {
+                t.spent |= bit(j)
+            } else {
+                t.spent &= !bit(j)
+            }
+        }
+        for k in [i, j] {
+            if t.a[k] == 0 {
+                t.spent &= !bit(k)
+            }
+        }
+        t
+    }
+    fn moves(&self, b: &Board, s: i32) -> Path {
+        let mut moves = vec![];
+        for i in 0..N {
+            if b.live(i, s) {
+                for &j in &self.adj[i] {
+                    if b.a[j] * s <= 0 {
+                        moves.push(i * N + j)
+                    }
+                }
+            }
+        }
+        moves
+    }
+    fn swing(&self, b: &Board, s: i32) -> i32 {
+        if !self.owns(b, s) {
+            return -WIN;
+        }
+        if !self.owns(b, -s) {
+            return WIN;
+        }
+        let mut d = 0;
+        for i in 0..N {
+            d += b.a[i] + b.a[i].signum() * b.p(i)
+        }
+        d * s
+    }
+}
+// Shared graph for broad search and continuations. Full board equality
+// resolves hash collisions. Edges are owned by the parent state.
+struct Graph<'a> {
+    map: &'a Map,
+    s: i32,
+    states: Vec<Board>,
+    index: HashMap<u64, usize>,
+    collision: Vec<usize>,
+    edges: HashMap<(usize, usize), usize>,
+    scores: Vec<i32>,
+}
+#[derive(Clone)]
+struct Line {
+    at: usize,
+    parent: usize,
+    path: Path,
+    score: i32,
+}
+impl<'a> Graph<'a> {
+    fn new(map: &'a Map, b: Board, s: i32) -> Self {
+        Self {
+            map,
+            s,
+            states: vec![b],
+            collision: vec![0],
+            index: HashMap::new(),
+            edges: HashMap::new(),
+            scores: vec![map.swing(&b, s)],
+        }
+    }
+    fn step(&mut self, id: usize, m: usize, nodes: &mut usize) -> usize {
+        if let Some(&next) = self.edges.get(&(id, m)) {
+            return next;
+        }
+        *nodes += 1;
+        let b = self.map.step(&self.states[id], m);
+        // Store a board only once. Index zero terminates each collision chain.
+        let mut h = b.spent as u64 ^ (b.spent >> 64) as u64;
+        for i in 0..N {
+            h = h.wrapping_mul(16777619) ^ (b.a[i] as u64).wrapping_mul(256) ^ b.counter[i] as u64;
+        }
+        let head = self.index.entry(h).or_default();
+        let mut next = *head;
+        while next != 0 && self.states[next] != b {
+            next = self.collision[next];
+        }
+        if next == 0 {
+            next = self.states.len();
+            self.collision.push(*head);
+            *head = next;
+            self.states.push(b);
+            self.scores.push(self.map.swing(&b, self.s));
+        }
+        self.edges.insert((id, m), next);
+        next
+    }
+    fn beam(
+        &mut self,
+        start: usize,
+        width: usize,
+        limit: usize,
+        nodes: &mut usize,
+        root: Option<&Path>,
+    ) -> Vec<Line> {
+        let mut active = vec![Line {
+            at: start,
+            parent: start,
+            path: vec![],
+            score: self.scores[start],
+        }];
+        let mut lines = active.clone();
+        let mut seen = HashSet::new();
+        for d in 0..N {
+            if active.is_empty() || *nodes >= limit {
+                break;
+            }
+            let mut layer = Vec::new();
+            for (h, row) in active.iter().enumerate() {
+                if *nodes >= limit {
+                    break;
+                }
+                let list = if d == 0 && root.is_some() {
+                    root.unwrap().clone()
+                } else {
+                    self.map.moves(&self.states[row.at], self.s)
+                };
+                let count = (limit - *nodes).div_ceil(active.len() - h);
+                for m in list.into_iter().take(count) {
+                    if *nodes >= limit {
+                        break;
+                    }
+                    // Two distinct powered sources expanding into separate empty
+                    // plains commute. Reuse the reverse order only if already visited.
+                    let next = if let Some(&prev) = row.path.last() {
+                        let p = &self.states[row.parent];
+                        let (a, b, c, d) = (prev / N, prev % N, m / N, m % N);
+                        let dest = bit(b) | bit(d);
+                        if a != c
+                            && b != d
+                            && p.p(a) != 0
+                            && p.p(c) != 0
+                            && p.a[b] == 0
+                            && p.a[d] == 0
+                            && dest & (self.map.land & !self.map.hubs) == dest
+                            && !self.edges.contains_key(&(row.at, m))
+                        {
+                            if let Some(&id) = self
+                                .edges
+                                .get(&(row.parent, m))
+                                .and_then(|&i| self.edges.get(&(i, prev)))
+                            {
+                                *nodes += 1;
+                                self.edges.insert((row.at, m), id);
+                                id
+                            } else {
+                                self.step(row.at, m, nodes)
+                            }
+                        } else {
+                            self.step(row.at, m, nodes)
+                        }
+                    } else {
+                        self.step(row.at, m, nodes)
+                    };
+                    let score = self.scores[next];
+                    if !seen.insert(next) || score == -WIN {
+                        continue;
+                    }
+                    let mut path = row.path.clone();
+                    path.push(m);
+                    let line = Line {
+                        at: next,
+                        parent: row.at,
+                        path,
+                        score,
+                    };
+                    if score == WIN {
+                        return vec![line];
+                    }
+                    layer.push(line);
+                }
+            }
+            layer.sort_by_key(|l| -l.score);
+            layer.truncate(width);
+            active = layer;
+            lines.extend(active.iter().cloned())
+        }
+        lines.sort_by_key(|l| -l.score);
+        lines
+    }
+}
+// Assault witnesses are legal sequences with at most one approach move.
+#[derive(Default)]
+struct Assault {
+    peak: i32,
+    path: Path,
+    win: Path,
+}
+impl Map {
+    fn assault(
+        &self,
+        b: &Board,
+        s: i32,
+        target: usize,
+        nodes: &mut usize,
+        limit: usize,
+    ) -> Assault {
+        let ring = self.adj[target].iter().fold(0, |m, &j| m | bit(j));
+        let mut near = ring;
+        for i in bits(ring) {
+            for &j in &self.adj[i] {
+                near |= bit(j)
+            }
+        }
+        let mut stack = Vec::new();
+        let mut result = Assault::default();
+        self.strike(
+            b,
+            s,
+            target,
+            ring,
+            near,
+            false,
+            0,
+            &mut stack,
+            &mut result,
+            nodes,
+            limit,
+        );
+        result
+    }
+    fn strike(
+        &self,
+        b: &Board,
+        s: i32,
+        target: usize,
+        ring: u128,
+        near: u128,
+        moved: bool,
+        force: i32,
+        stack: &mut Path,
+        result: &mut Assault,
+        nodes: &mut usize,
+        limit: usize,
+    ) {
+        if stack.len() >= 7 || *nodes >= limit {
+            return;
+        }
+        for i in bits(near) {
+            if !b.live(i, s) {
+                continue;
+            }
+            for &j in &self.adj[i] {
+                if *nodes >= limit {
+                    return;
+                }
+                let walk = b.a[j] == 0;
+                if walk {
+                    if moved || ring & bit(j) == 0 || stack.len() + 2 > 7 {
+                        continue;
+                    }
+                } else if j != target {
+                    continue;
+                }
+                let code = i * N + j;
+                let t = self.step(b, code);
+                *nodes += 1;
+                stack.push(code);
+                let f = force + if walk { 0 } else { b.a[i].abs() - b.p(i) };
+                if !walk && f > result.peak {
+                    result.peak = f;
+                    result.path = stack.clone()
+                }
+                if self.owns(&t, s) {
+                    if !self.owns(&t, -s) {
+                        if result.win.is_empty() || result.win.len() > stack.len() {
+                            result.win = stack.clone()
+                        }
+                    } else if t.a[target] * s < 0 {
+                        self.strike(
+                            &t,
+                            s,
+                            target,
+                            ring,
+                            near,
+                            moved || walk,
+                            f,
+                            stack,
+                            result,
+                            nodes,
+                            limit,
+                        )
+                    }
+                }
+                stack.pop();
+            }
+        }
+    }
+    // Breadth first movement costs. Walkers stop after sea exits and inside
+    // enemy stronghold zones. Keep only the shortest arrival per source.
+    fn routes(
+        &self,
+        b: &Board,
+        start: usize,
+        s: i32,
+        threat: bool,
+        mut emit: impl FnMut(usize, i32, i32),
+    ) {
+        let mut q = [(0usize, 0i32, 0i32); N];
+        q[0] = (start, 0, b.p(start));
+        let mut seen = bit(start);
+        let mut tail = 1;
+        let mut head = 0;
+        while head < tail {
+            let (i, d, p) = q[head];
+            head += 1;
+            let force = (b.a[start].abs() - d).max(1) - p;
+            if threat && force <= 0 {
+                continue;
+            }
+            for &j in &self.adj[i] {
+                if seen & bit(j) != 0 || b.a[j] * s > 0 {
+                    continue;
+                }
+                seen |= bit(j);
+                if threat {
+                    emit(j, force, d)
+                } else if b.a[j] != 0 {
+                    emit(j, d + p, d)
+                }
+                if b.a[j] != 0 {
+                    continue;
+                }
+                let connected = self.land & bit(j) != 0
+                    && (p != 0
+                        || self.hubs & bit(j) != 0
+                        || self.adj[j].iter().any(|&k| b.a[k] * s > 0 && b.p(k) > 0));
+                if !threat && connected {
+                    emit(j, d + 1, d)
+                }
+                if d >= 4
+                    || (threat && b.a[start].abs() <= d + 1)
+                    || (self.sea & bit(i) != 0 && self.sea & bit(j) == 0)
+                    || self.enemy_base(b, j, s)
+                {
+                    continue;
+                }
+                q[tail] = (j, d + 1, connected as i32);
+                tail += 1;
+            }
+        }
+    }
+    fn purchases(
+        &self,
+        b: &Board,
+        s: i32,
+        f: usize,
+        k: usize,
+        nodes: &mut usize,
+        limit: usize,
+    ) -> (Vec<Path>, Vec<(usize, Path)>) {
+        if f == 0 {
+            return (vec![vec![]], vec![]);
+        }
+        let mut cuts = [0; N];
+        let mut danger = [0; N];
+        let mut pressure = [0; N];
+        for i in bits(b.power) {
+            cuts[i] = self.disconnected(b, i, b.a[i].signum()).count_ones() as i32
+        }
+        for i in 0..N {
+            if -s * b.a[i] > b.p(i) {
+                self.routes(b, i, -s, true, |j, v, d| {
+                    danger[j] = danger[j].max(v);
+                    if d == 0 {
+                        pressure[j] += v
+                    }
+                })
+            }
+        }
+        let own: Vec<_> = bits(b.power).filter(|&i| s * b.a[i] > 0).collect();
+        let mut targets = Vec::new();
+        for &i in &own {
+            danger[i] = danger[i].max(pressure[i]);
+            if pressure[i] == 0 || (cuts[i] == 0 && self.hubs & bit(i) == 0) {
+                continue;
+            }
+            let active = |j: usize| -s * b.a[j] > b.p(j);
+            let first = self.adj[i].iter().copied().find(|&j| active(j)).unwrap();
+            if self.adj[i].iter().any(|&j| {
+                (j != first && active(j))
+                    || (s * b.a[j] <= 0 && self.adj[j].iter().any(|&l| l != first && active(l)))
+            }) {
+                targets.push(i)
+            }
+        }
+        targets.sort_by_key(|&i| (self.hubs & bit(i) == 0, -cuts[i]));
+        let mut replies = vec![];
+        for (r, &i) in targets.iter().enumerate() {
+            if *nodes >= limit {
+                break;
+            }
+            let mut t = *b;
+            t.fresh();
+            t.a[i] += s * f as i32;
+            let cap = *nodes + 48.min((limit - *nodes).div_ceil(targets.len() - r));
+            let a = self.assault(&t, -s, i, nodes, cap);
+            if a.peak > danger[i] {
+                danger[i] = a.peak;
+                replies.push((i, a.path))
+            }
+        }
+        // K-best multiple-choice knapsack. Stable tie order: spend, then rank.
+        let stride = (f + 1) * k;
+        let mut take = vec![0; stride * own.len()];
+        let mut prev = vec![-WIN; stride];
+        prev[0] = 0;
+        let mut next = prev.clone();
+        let mut gain = vec![0; f + 1];
+        for (r, &i) in own.iter().enumerate() {
+            gain.fill(0);
+            self.routes(b, i, s, false, |j, cost, _| {
+                let needed = cost + b.a[j].abs() - b.a[i].abs();
+                let loss = b.p(j) + 2 * cuts[j];
+                if b.a[j] == 0 {
+                    let x = (needed + 1).max(0) as usize;
+                    if x <= f {
+                        gain[x] = gain[x].max(cost)
+                    }
+                } else {
+                    let x = needed.max(0) as usize;
+                    if x <= f {
+                        gain[x] = gain[x].max(loss)
+                    }
+                    let y = (needed + 1).max(0) as usize;
+                    if y <= f {
+                        gain[y] = gain[y].max(loss + (self.land & bit(j) != 0) as i32)
+                    }
+                }
+            });
+            let mut best = 0;
+            for x in 0..=f {
+                best = best.max(gain[x]);
+                gain[x] = if b.a[i].abs() + x as i32 > danger[i] {
+                    best
+                } else {
+                    -(1 + 2 * cuts[i])
+                }
+            }
+            next.fill(-WIN);
+            for budget in (if r + 1 == own.len() { f } else { 0 })..=f {
+                let lo = budget * k;
+                let hi = lo + k - 1;
+                for x in (if r == 0 { budget } else { 0 })..=budget {
+                    let base = (budget - x) * k;
+                    for rank in 0..k {
+                        let val = prev[base + rank];
+                        if val == -WIN || val + gain[x] <= next[hi] {
+                            break;
+                        }
+                        let mut j = hi;
+                        while j > lo && next[j - 1] < val + gain[x] {
+                            next[j] = next[j - 1];
+                            take[r * stride + j] = take[r * stride + j - 1];
+                            j -= 1
+                        }
+                        next[j] = val + gain[x];
+                        take[r * stride + j] = base + rank;
+                    }
+                }
+            }
+            std::mem::swap(&mut prev, &mut next);
+        }
+        let mut options = vec![];
+        for end in f * k..stride {
+            if prev[end] == -WIN {
+                break;
+            }
+            let mut plan = vec![];
+            let mut j = end;
+            for r in (0..own.len()).rev() {
+                let p = take[r * stride + j];
+                plan.extend(std::iter::repeat_n(own[r], j / k - p / k));
+                j = p
+            }
+            options.push(plan)
+        }
+        (options, replies)
+    }
+}
+
+type Replies = Vec<(usize, Path)>;
+#[derive(Clone)]
+struct Plan {
+    b: Board,
+    moves: Path,
+    buys: Path,
+    winner: i32,
+    replies: Replies,
+}
+impl Plan {
+    fn win(b: Board, moves: Path, s: i32) -> Self {
+        Self {
+            b,
+            moves,
+            buys: vec![],
+            winner: s,
+            replies: vec![],
+        }
+    }
+}
+struct Root {
+    action: bool,
+    order: Path,
+    pass: bool,
+}
+impl Map {
+    fn plans(
+        &self,
+        b: Board,
+        s: i32,
+        f: usize,
+        nodes: &mut usize,
+        limit: usize,
+        width: usize,
+        capacity: usize,
+        root: Option<&Root>,
+        replies: &Replies,
+    ) -> Vec<Plan> {
+        let action = root.is_none_or(|r| r.action);
+        let allowed =
+            |m: Option<&usize>| root.is_none_or(|r| m.map_or(r.pass, |i| r.order.contains(i)));
+        let finish = limit - ((limit - *nodes) / 2).min(f * width * 2);
+        if action {
+            let mut bases = bits(self.hubs).filter(|&i| b.a[i] * s < 0);
+            if let Some(i) = bases.next() {
+                if bases.next().is_none() && self.adj[i].iter().any(|&j| b.live(j, s)) {
+                    let path = self
+                        .assault(&b, s, i, nodes, *nodes + (finish - *nodes) / 5)
+                        .win;
+                    if !path.is_empty() && allowed(path.first()) {
+                        *nodes += path.len();
+                        return vec![Plan::win(
+                            path.iter().fold(b, |v, &m| self.step(&v, m)),
+                            path,
+                            s,
+                        )];
+                    }
+                }
+            }
+        }
+        let mut g = Graph::new(self, b, s);
+        let mut lines = g.beam(
+            0,
+            width,
+            if action {
+                *nodes + (finish - *nodes) * 65 / 100
+            } else {
+                *nodes
+            },
+            nodes,
+            root.map(|r| &r.order),
+        );
+        for (target, path) in replies {
+            let mut at = 0;
+            for (k, &m) in path.iter().enumerate() {
+                if *nodes >= finish || !self.moves(&g.states[at], s).contains(&m) {
+                    break;
+                }
+                at = g.step(at, m, nodes);
+                if g.states[at].a[*target] * s >= 0 || k + 1 == path.len() {
+                    lines.push(Line {
+                        at,
+                        parent: 0,
+                        path: path[..=k].to_vec(),
+                        score: g.scores[at],
+                    });
+                    break;
+                }
+            }
+        }
+        if !replies.is_empty() {
+            lines.sort_by_key(|l| -l.score)
+        }
+        let mut selected: Vec<Line> = vec![];
+        for l in &lines {
+            if action && !allowed(l.path.first()) {
+                continue;
+            }
+            if l.score == WIN {
+                return vec![Plan::win(g.states[l.at], l.path.clone(), s)];
+            }
+            if !selected.iter().any(|v| v.path.first() == l.path.first()) {
+                selected.push(l.clone())
+            }
+            if selected.len() == width {
+                break;
+            }
+        }
+        let mut extra = vec![];
+        for l in &lines {
+            let Some(m) = l.path.first() else { continue };
+            if extra.contains(m) {
+                continue;
+            }
+            if let Some(best) = selected.iter().find(|v| v.path.first() == Some(m)) {
+                if best.path.get(1) != l.path.get(1) {
+                    extra.push(*m);
+                    selected.push(l.clone());
+                    if extra.len() == 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        let len = selected.len();
+        for (i, l) in selected.iter_mut().enumerate() {
+            let cap = *nodes + (finish - *nodes) / (len - i);
+            if l.path.is_empty() || cap == *nodes {
+                continue;
+            }
+            let tail = g.beam(l.at, 1, cap, nodes, None).remove(0);
+            l.at = tail.at;
+            l.path.extend(tail.path);
+            if tail.score == WIN {
+                return vec![Plan::win(g.states[l.at], l.path.clone(), s)];
+            }
+        }
+        let mut seen = HashSet::new();
+        selected.retain(|l| seen.insert(g.states[l.at].a));
+        seen.clear();
+        let size = selected.len().max(1);
+        let k = capacity.div_ceil(size);
+        let share = ((limit - *nodes) / size).saturating_sub(f);
+        let mut sets = vec![];
+        let mut plans = vec![];
+        for rank in 0..k {
+            let mut any = false;
+            for (i, l) in selected.iter().enumerate() {
+                if plans.len() >= capacity || *nodes >= limit {
+                    return plans;
+                }
+                if limit - *nodes < f {
+                    continue;
+                }
+                let mut t = g.states[l.at];
+                if rank == 0 {
+                    sets.push(self.purchases(&t, s, f, k, nodes, (*nodes + share).min(limit - f)))
+                }
+                let Some((options, witness)) = sets.get(i) else {
+                    continue;
+                };
+                let Some(plan) = options.get(rank) else {
+                    continue;
+                };
+                let mut start = 0;
+                while start < f {
+                    let cell = plan[start];
+                    let mut end = start + 1;
+                    while end < f && plan[end] == cell {
+                        end += 1
+                    }
+                    if *nodes + end - start > limit {
+                        break;
+                    }
+                    if !options[..rank]
+                        .iter()
+                        .any(|prev| prev[..end] == plan[..end] && prev.get(end) != Some(&cell))
+                    {
+                        *nodes += end - start
+                    }
+                    t.a[cell] += s * (end - start) as i32;
+                    start = end
+                }
+                if start != f {
+                    continue;
+                }
+                any = true;
+                let mut buys = plan.clone();
+                if !action {
+                    let order = &root.unwrap().order;
+                    buys.sort_by_key(|i| {
+                        order
+                            .iter()
+                            .position(|m| *m == i * (N + 1))
+                            .unwrap_or(usize::MAX)
+                    });
+                    if !allowed(buys.first().map(|i| i * (N + 1)).as_ref()) {
+                        continue;
+                    }
+                }
+                if seen.insert(t.a) {
+                    t.fresh();
+                    plans.push(Plan {
+                        b: t,
+                        moves: l.path.clone(),
+                        buys,
+                        winner: 0,
+                        replies: witness.clone(),
+                    })
+                }
+            }
+            if !any || f == 0 {
+                break;
+            }
+        }
+        plans
+    }
+}
+
+#[link(wasm_import_module = "env")]
+extern "C" {
+    fn now() -> f64;
+}
+fn time() -> f64 {
+    unsafe { now() }
+}
+#[derive(Clone)]
+struct Edge {
+    plan: Plan,
+    next: usize,
+}
+struct Node {
+    b: Board,
+    s: i32,
+    f: usize,
+    reply: bool,
+    paths: Replies,
+    kids: Vec<Edge>,
+    preferred: usize,
+    exact: Vec<(usize, ResultLine)>,
+}
+impl Node {
+    fn new(b: Board, s: i32, f: usize, reply: bool, paths: Replies) -> Self {
+        Self {
+            b,
+            s,
+            f,
+            reply,
+            paths,
+            kids: vec![],
+            preferred: 0,
+            exact: vec![],
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct ResultLine {
+    value: f64,
+    pv: [usize; 12],
+}
+type Key = (Cells, i32, usize, i32);
+type Memory = HashMap<Key, Vec<Plan>>;
+thread_local! {static LAST:std::cell::RefCell<Memory>=Default::default();}
+struct Search {
+    map: Map,
+    root: Root,
+    bank: usize,
+    tree: Vec<Node>,
+    index: HashMap<Key, usize>,
+    nodes: usize,
+    budget: usize,
+    end: f64,
+    reuse: bool,
+    hits: usize,
+    cutoffs: usize,
+    reused: usize,
+    merged: usize,
+}
+impl Search {
+    fn expand(&mut self, id: usize) {
+        let n = &self.tree[id];
+        let (b, s, f) = (n.b, n.s, n.f);
+        let (budget, width, cap) = if id == 0 {
+            (3200, 5, 7)
+        } else if n.reply {
+            (1600, 5, 3)
+        } else {
+            (240.max(f * 20), 2, 2)
+        };
+        let limit = self.budget.min(self.nodes + budget);
+        let mut plans = self.map.plans(
+            b,
+            s,
+            f,
+            &mut self.nodes,
+            limit,
+            width,
+            cap,
+            (id == 0).then_some(&self.root),
+            &n.paths,
+        );
+        if id == 0 && self.reuse && plans.first().is_none_or(|p| p.winner == 0) {
+            if let Some(previous) = LAST.with_borrow_mut(|m| m.remove(&(b.a, s, f, 0))) {
+                for p in previous {
+                    if p.moves
+                        .first()
+                        .map_or(self.root.pass, |m| self.root.order.contains(m))
+                        && !plans.iter().any(|v| v.b.a == p.b.a)
+                    {
+                        plans.push(p);
+                        self.reused += 1
+                    }
+                }
+            }
+        }
+        for plan in plans {
+            let funds = if plan.winner != 0 {
+                0
+            } else {
+                bits(plan.b.power).filter(|&i| plan.b.a[i] * s < 0).count()
+                    + if id == 0 { self.bank } else { 0 }
+            };
+            let key = (plan.b.a, -s, funds, plan.winner);
+            let next = if let Some(&i) = self.index.get(&key) {
+                self.merged += 1;
+                i
+            } else {
+                let i = self.tree.len();
+                self.index.insert(key, i);
+                self.tree
+                    .push(Node::new(plan.b, -s, funds, id == 0, plan.replies.clone()));
+                i
+            };
+            self.tree[id].kids.push(Edge { plan, next })
+        }
+    }
+    fn visit(&mut self, id: usize, left: usize, mut a: f64, mut b: f64) -> Option<ResultLine> {
+        if self.nodes >= self.budget || time() >= self.end {
+            return None;
+        }
+        if let Some((_, v)) = self.tree[id].exact.iter().find(|x| x.0 == left) {
+            self.hits += 1;
+            return Some(*v);
+        }
+        if self.tree[id].kids.is_empty() {
+            self.expand(id);
+            if self.nodes >= self.budget || time() >= self.end {
+                return None;
+            }
+        }
+        let n = &self.tree[id];
+        let (s, first, len) = (n.s, n.preferred, n.kids.len());
+        let (lo, hi) = (a, b);
+        let mut best: Option<ResultLine> = None;
+        for i in std::iter::once(first).chain((0..len).filter(|&x| x != first)) {
+            let e = self.tree[id].kids.get(i)?;
+            if a >= b {
+                self.cutoffs += 1;
+                break;
+            }
+            let mut r = if e.plan.winner != 0 || left == 1 {
+                ResultLine {
+                    value: if e.plan.winner != 0 {
+                        e.plan.winner as f64
+                    } else {
+                        e.plan.b.ratio()
+                    },
+                    pv: [0; 12],
+                }
+            } else {
+                self.visit(e.next, left - 1, a, b)?
+            };
+            if best.is_none_or(|x| s as f64 * (r.value - x.value) > 0.) {
+                r.pv[left - 1] = i;
+                best = Some(r);
+                if s > 0 {
+                    a = a.max(r.value)
+                } else {
+                    b = b.min(r.value)
+                }
+            }
+        }
+        let result = best?;
+        let n = &mut self.tree[id];
+        n.preferred = result.pv[left - 1];
+        if result.value > lo && result.value < hi {
+            n.exact.push((left, result))
+        }
+        Some(result)
+    }
+    fn solve(&mut self) -> Vec<i32> {
+        let mut depth = 0;
+        let mut result = ResultLine {
+            value: 0.,
+            pv: [0; 12],
+        };
+        for d in (2..=12).step_by(2) {
+            let Some(r) = self.visit(0, d, -2., 2.) else {
+                break;
+            };
+            depth = d;
+            result = r;
+            if r.value.abs() == 1. {
+                break;
+            }
+        }
+        let mut out = vec![
+            self.nodes as i32,
+            depth as i32,
+            self.index.len() as i32,
+            self.hits as i32,
+            self.cutoffs as i32,
+            self.reused as i32,
+            self.merged as i32,
+        ];
+        let bytes = result.value.to_bits();
+        out.extend([bytes as i32, (bytes >> 32) as i32]);
+        let mut id = 0;
+        let mut memory = Memory::new();
+        for j in (0..depth.max(1)).rev() {
+            let Some(e) = self.tree[id].kids.get(result.pv[j]) else {
+                break;
+            };
+            if id == 0 && depth > 0 {
+                for reply in &self.tree[e.next].kids {
+                    let n = &self.tree[reply.next];
+                    if !n.kids.is_empty() {
+                        memory.insert(
+                            (n.b.a, n.s, n.f, 0),
+                            n.kids.iter().map(|v| v.plan.clone()).collect(),
+                        );
+                    }
+                }
+            }
+            let p = &e.plan;
+            out.extend([p.winner, p.moves.len() as i32, p.buys.len() as i32]);
+            out.extend(p.moves.iter().chain(&p.buys).map(|&x| x as i32));
+            if p.winner != 0 {
+                break;
+            }
+            id = e.next;
+        }
+        LAST.with_borrow_mut(|m| *m = memory);
+        out
+    }
+}
+// One synchronous call per decision. The worker owns the sole instance.
+// Both directions use i32 words. No references survive a memory growth.
+const SIZE: usize = 8192;
+static mut IO: [i32; SIZE] = [0; SIZE];
+#[no_mangle]
+pub extern "C" fn io() -> *mut i32 {
+    std::ptr::addr_of_mut!(IO).cast()
+}
+#[no_mangle]
+pub extern "C" fn search() -> usize {
+    let data = unsafe { std::slice::from_raw_parts(io(), SIZE) }.to_vec();
+    let mut b = Board {
+        a: [0; N],
+        power: 0,
+        spent: 0,
+        counter: [0; N],
+    };
+    let mut map = Map {
+        adj: std::array::from_fn(|_| vec![]),
+        land: 0,
+        sea: 0,
+        hubs: 0,
+    };
+    let mut pos = 7;
+    for i in 0..N {
+        let flags = data[pos + 1];
+        b.a[i] = data[pos];
+        b.counter[i] = data[pos + 2] as u8;
+        for (k, set) in [
+            &mut b.power,
+            &mut b.spent,
+            &mut map.land,
+            &mut map.sea,
+            &mut map.hubs,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if flags & (1 << k) != 0 {
+                *set |= bit(i)
+            }
+        }
+        let len = data[pos + 3] as usize;
+        pos += 4;
+        map.adj[i] = data[pos..pos + len].iter().map(|&j| j as usize).collect();
+        pos += len;
+    }
+    let root = Root {
+        action: data[0] != 0,
+        pass: data[1] != 0,
+        order: data[pos..pos + data[6] as usize]
+            .iter()
+            .map(|&x| x as usize)
+            .collect(),
+    };
+    let mut engine = Search {
+        map,
+        root,
+        bank: data[3] as usize,
+        tree: vec![Node::new(b, 1, data[2] as usize, false, vec![])],
+        index: HashMap::new(),
+        nodes: 0,
+        budget: data[4] as usize,
+        end: time() + data[5] as f64,
+        reuse: data[0] == 2,
+        hits: 0,
+        cutoffs: 0,
+        reused: 0,
+        merged: 0,
+    };
+    let out = engine.solve();
+    if out.len() > SIZE {
+        return 0;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), io(), out.len()) }
+    out.len()
+}

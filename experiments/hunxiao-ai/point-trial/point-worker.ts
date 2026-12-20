@@ -45,6 +45,8 @@ class Arena{
   if(!child){
    child=this.intern(this.sim.step(n.x,this.legal(n).get(k)))
    n.edges.set(k,child)
+   // Store every incoming command, including convergent action orders.
+   ;(child.parents??=[]).push({node:n,k})
   }
   return child
  }
@@ -114,34 +116,50 @@ class Layer{
 
 const history=new Map()
 let current,epoch
-// IDs are local to an arena. Relay only newly discovered leaves, with
-// their original distance measured in handoffs, through the played edges.
+// Follow the graph, including unplayed paths. Distinct incoming edges must
+// update their own rows even if their parent's union already contains an ID.
 function propagate(session){
- const changed=[]
- let ids=session.layer.delta,depth=session.layer.depth
+ const ids=session.layer.delta
  session.layer.delta=[]
- const seen=new Set([session.key])
- while(ids.length&&session.parentKey&&!seen.has(session.parentKey)){
-  const parent=history.get(session.parentKey)
-  if(!parent||parent.arena!==session.arena)break
-  seen.add(parent.key)
-  depth+=Number(parent.root.x.side!==session.root.x.side)
-  const index=parent.moves.findIndex(m=>m.k===session.moveKey)
-  if(index<0||parent.root.edges.get(session.moveKey)!==session.root)break
-  if(depth>=parent.layer.depth){
-   let target=parent.layer
-   if(depth>target.depth){
-    if(!parent.future.has(depth))parent.future.set(depth,new Layer(parent.arena,parent.root,parent.moves,depth))
-    target=parent.future.get(depth)
-   }
-   const row=target.rows[index],before=row.ends.size
-   for(const id of ids)target.add(row,id)
-   ids=target.delta;target.delta=[]
-   if(row.ends.size>before){const update=snapshot(parent,target);update.key=parent.key;changed.push(update)}
-  }
-  session=parent
+ if(!ids.length)return []
+ const roots=new Map(),dirty=new Set()
+ let maxBack=0
+ for(const s of history.values()){
+  if(s===session||s.arena!==session.arena||s.turn>session.turn)continue
+  if(!roots.has(s.root))roots.set(s.root,[])
+  roots.get(s.root).push(s)
+  maxBack=Math.max(maxBack,session.turn-s.turn)
  }
- return changed
+ if(!roots.size)return []
+ const stack=[[session.root,0]],seen=new Set()
+ while(stack.length){
+  const [child,back]=stack.pop()
+  const mark=child.id*(maxBack+1)+back
+  if(seen.has(mark))continue
+  seen.add(mark)
+  for(const {node,k} of child.parents??[]){
+   const turns=back+Number(node.x.side!==child.x.side)
+   if(turns>maxBack)continue
+   stack.push([node,turns])
+   for(const parent of roots.get(node)??[]){
+    if(session.turn-parent.turn!==turns)continue
+    const depth=session.layer.depth+turns
+    if(depth<parent.layer.depth)continue
+    const index=parent.moves.findIndex(m=>m.k===k)
+    if(index<0)continue
+    let target=parent.layer
+    if(depth>target.depth){
+     if(!parent.future.has(depth))parent.future.set(depth,new Layer(parent.arena,parent.root,parent.moves,depth))
+     target=parent.future.get(depth)
+    }
+    const row=target.rows[index],before=row.ends.size
+    for(const id of ids)target.add(row,id)
+    target.delta=[]
+    if(row.ends.size>before)dirty.add(parent)
+   }
+  }
+ }
+ return [...dirty].map(s=>snapshot(s))
 }
 function matches(x,y){
  if(x.side===1)return identity(x)===identity(y)
@@ -155,18 +173,20 @@ function open(data){
  const sim=createRoamerSimulation(state,rules)
  const moves=getLegalIntents(state,terrain,units).map(move=>({move,k:sim.key(state,move)}))
  const parent=history.get(parentKey)
- let arena,root,depth=1,moveKey
+ let arena,root,depth=1,turn=0
  if(parent&&move){
   const prior=parent.moves.find(m=>JSON.stringify(m.move)===JSON.stringify(move))
   if(prior){
    const reached=parent.arena.follow(parent.root,prior.k)
    if(matches(reached.x,sim.root)){
-    arena=parent.arena;root=reached;depth=Math.max(1,parent.layer.depth-Number(parent.root.x.side!==reached.x.side));moveKey=prior.k
+    arena=parent.arena;root=reached;depth=Math.max(1,parent.layer.depth-Number(parent.root.x.side!==reached.x.side));turn=parent.turn+Number(parent.root.x.side!==reached.x.side)
    }
   }
  }
  if(!arena){arena=new Arena(sim);root=arena.root}
- const session={future:new Map(),arena,root,moves,layer:new Layer(arena,root,moves,depth),key,depth:0,parentKey:moveKey?parentKey:null,moveKey}
+ const session={future:new Map(),arena,root,moves,layer:new Layer(arena,root,moves,depth),key,depth:0,turn}
+ // Register all legal first edges before any one branch gets CPU time.
+ for(const {k} of moves)arena.follow(root,k)
  // Replay only cached edges for a paused child. This preserves the parent's
  // discovered endpoints without generating or charging new moves.
  if(parent&&arena===parent.arena){
@@ -199,7 +219,7 @@ function open(data){
  }
  history.set(key,session)
  // Bound inactive history, never trim candidates from an active traversal.
- while(history.size>12||new Set([...history.values()].map(s=>s.arena)).size>2)
+ while(new Set([...history.values()].map(s=>s.arena)).size>2)
   history.delete(history.keys().next().value)
  return session
 }
@@ -222,8 +242,8 @@ function advance(run,next=false){
  const changed=propagate(s)
  self.postMessage({...snapshot(s),epoch,changed})
 }
-function snapshot(s,shown=s.layer){
- const l=shown
+function snapshot(s){
+ const l=s.layer
  let display=l
  for(const layer of s.future.values())if(layer.depth>display.depth)display=layer
  const rows=l.rows.map((r,i)=>{

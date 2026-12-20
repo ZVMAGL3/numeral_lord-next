@@ -80,11 +80,7 @@ class Layer{
  }
  add(row,id){
   row.ends.add(id)
-  if(!row.totals.ends.has(id)){
-   row.totals.ends.add(id)
-   row.totals.group.add(id)
-   this.counts.union.add(id)
-  }
+  include(row.totals,this.counts,id)
   if(!this.union.has(id)){this.union.add(id);this.delta.push(id)}
  }
  // Membership belongs to a first move. Transitions and minimax values
@@ -133,11 +129,22 @@ const history=new Map()
 let current,epoch
 // Follow the graph, including unplayed paths. Distinct incoming edges must
 // update their own rows even if their parent's union already contains an ID.
+// Accumulated endpoints are independent of a particular search horizon.
+function include(row,counts,id){
+ if(row.ends.has(id))return
+ row.ends.add(id);row.group.add(id);counts.union.add(id)
+}
 function propagate(session){
  const ids=session.layer.delta
  session.layer.delta=[]
- if(!ids.length)return []
- const roots=new Map(),dirty=new Set()
+ const totals=session.backfill
+ session.backfill=null
+ const dirty=new Set()
+ if(ids.length||totals?.size||session.analysis.views.size>1){
+  for(const view of session.analysis.views)if(view!==session)dirty.add(view)
+ }
+ if(!ids.length&&!totals?.size)return [...dirty].map(snapshot)
+ const roots=new Map()
  let maxBack=0
  for(const s of history.values()){
   if(s===session||s.arena!==session.arena||s.turn>session.turn)continue
@@ -145,7 +152,7 @@ function propagate(session){
   roots.get(s.root).push(s)
   maxBack=Math.max(maxBack,session.turn-s.turn)
  }
- if(!roots.size)return []
+ if(!roots.size)return [...dirty].map(snapshot)
  const stack=[[session.root,0]],seen=new Set()
  while(stack.length){
   const [child,back]=stack.pop()
@@ -159,9 +166,14 @@ function propagate(session){
    for(const parent of roots.get(node)??[]){
     if(session.turn-parent.turn!==turns)continue
     const depth=session.layer.depth+turns
-    if(depth<parent.layer.depth)continue
     const index=parent.moves.findIndex(m=>m.k===k)
     if(index<0)continue
+    const current=parent.layer.rows[index].totals
+    const size=current.ends.size
+    if(totals)for(const id of totals)include(current,parent.counts,id)
+    if(depth<parent.layer.depth)for(const id of ids)include(current,parent.counts,id)
+    if(size!==current.ends.size)for(const view of parent.analysis.views)dirty.add(view)
+    if(depth<parent.layer.depth||!ids.length)continue
     let target=parent.layer
     if(depth>target.depth){
      if(!parent.future.has(depth))parent.future.set(depth,new Layer(parent.arena,parent.root,parent.moves,depth,parent.counts))
@@ -170,7 +182,7 @@ function propagate(session){
     const row=target.rows[index],before=row.ends.size
     for(const id of ids)target.add(row,id)
     target.delta=[]
-    if(row.ends.size>before)dirty.add(parent)
+    if(row.ends.size>before)for(const view of parent.analysis.views)dirty.add(view)
    }
   }
  }
@@ -217,16 +229,35 @@ function open(data){
   }
  }
  if(!arena){arena=new Arena(sim);root=arena.root}
- const counts=new Counts(moves)
- const session={counts,future:new Map(),arena,root,moves,layer:new Layer(arena,root,moves,depth,counts),key,depth:0,turn,route}
+ // A route owns UI unit IDs only. Equal physical states share the
+ // actual generator, minimax results, current horizon and all counts.
+ const fresh=!root.analysis
+ if(fresh){
+  const counts=new Counts(moves)
+  root.analysis={counts,future:new Map(),layer:new Layer(arena,root,moves,depth,counts),depth:0,views:new Set()}
+ }
+ const analysis=root.analysis
+ const commands=new Map(moves.map(m=>[m.k,m]))
+ const ordered=analysis.layer.rows.map(r=>commands.get(r.k))
+ if(ordered.some(m=>!m)||ordered.length!==moves.length)throw Error('同局面合法指令不一致')
+ const session={analysis,arena,root,moves:ordered,key,turn,route,
+  get layer(){return analysis.layer},get counts(){return analysis.counts},
+  get depth(){return analysis.depth},get future(){return analysis.future},
+  get values(){return analysis.values},get finished(){return analysis.finished}}
+ analysis.views.add(session)
  // Register all legal first edges before any one branch gets CPU time.
  for(const {k} of moves)arena.follow(root,k)
  // Replay only cached edges for a paused child. This preserves the parent's
  // discovered endpoints without generating or charging new moves.
- if(parent&&arena===parent.arena){
+ if(fresh&&parent&&arena===parent.arena){
   for(const row of session.layer.rows){
    const child=root.edges.get(row.k)
    if(!child)continue
+   // The edge may have been registered after the child was analyzed.
+   // Recover its entire history, not just the parent's current horizon.
+   if(child.analysis){
+    for(const id of child.analysis.counts.union)include(row.totals,session.counts,id)
+   }
    const stack=[[child,depth-Number(child.x.side!==root.x.side)]],seen=new Set()
    while(stack.length){
     const [n,left]=stack.pop()
@@ -248,9 +279,10 @@ function open(data){
     const left=inherited-Number(n.x.side!==root.x.side)
     return !left||n.x.winner?value(n.x):n.values.get(left)
    })
-   if(values.every(Number.isFinite)){session.depth=inherited;session.values=values}
+   if(values.every(Number.isFinite)){analysis.depth=inherited;analysis.values=values}
   }
  }
+ session.backfill=session.counts.union
  history.set(key,session)
  // Bound inactive history, never trim candidates from an active traversal.
  while(new Set([...history.values()].map(s=>s.arena)).size>2)
@@ -263,15 +295,15 @@ function advance(run,next=false){
   const d=s.layer.depth
   const nextDepth=d===1||d%2?d+1:d+2
   const target=s.future.has(d+1)?d+1:nextDepth
-  s.layer=s.future.get(target)??new Layer(s.arena,s.root,s.moves,target,s.counts)
+  s.analysis.layer=s.future.get(target)??new Layer(s.arena,s.root,s.moves,target,s.counts)
   s.future.delete(target)
  }
  const l=s.layer
  if(run&&l.pending)l.step(80)
  if(!l.pending){
-  s.depth=l.depth
-  s.values=l.rows.map(r=>r.value)
-  s.finished=l.rows.every(r=>r.onlyTerminal)
+  s.analysis.depth=l.depth
+  s.analysis.values=l.rows.map(r=>r.value)
+  s.analysis.finished=l.rows.every(r=>r.onlyTerminal)
  }
  const changed=propagate(s)
  self.postMessage({...snapshot(s),epoch,changed})
@@ -280,7 +312,7 @@ function snapshot(s){
  const l=s.layer
  const rows=l.rows.map((r,i)=>{
   const v=s.values?.[i]??(r.done?r.value:null)
-  return {move:r.move,ends:r.ends.size,branchCount:r.totals.ends.size,groupCount:r.totals.group.size,
+  return {move:s.moves[i].move,ends:r.ends.size,branchCount:r.totals.ends.size,groupCount:r.totals.group.size,
    score:odds(v==null?null:v*s.root.x.side,s.depth||l.depth)}
  })
  return {key:s.key,rows,depth:s.depth,horizon:l.depth,

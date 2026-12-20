@@ -61,7 +61,10 @@ export function planner(state, options = {}) {
     const analysis = createAssaultAnalyzer(engine, x)(target, { commands: 7, transitions: limit - nodes });
     nodes += analysis.edges;
     if (analysis.best?.value !== Number.MAX_SAFE_INTEGER) return;
-    return analysis.best.path.map(key => {
+    return encodePath(analysis.best.path);
+  }
+  function encodePath(path) {
+    return path.map(key => {
       const [, from, to] = key.split("|");
       return idx.get(from) * n + idx.get(to);
     });
@@ -175,5 +178,37 @@ export function planner(state, options = {}) {
     contexts.set(t.p, context);
     return context;
   }
-  return { root, stats, cuts, deployment, valid, charge, renew, apply, code, actions, evaluate, finish, n, adj, land, base, sea, idx, budget, get nodes() { return nodes; } };
+  // Test one fully reinforced target at a time. A weak guard would end
+  // the search on the first capture, hiding attacks through vacated cells.
+  // Only the force and path transfer to other allocations, never the score.
+  const replies = new WeakMap();
+  function defense(t, side, funds, limit, ctx) {
+    if (ctx.guard?.t === t && ctx.guard.funds === funds) return ctx.guard;
+    const force = fresh(), paths = [];
+    const guard = ctx.guard = { t, funds, force, paths };
+    if (!valid(limit)) return guard;
+    const active = j => -side * t.a[j] > t.p[j];
+    const targets = ctx.routes.filter(({ i }) => {
+      if ((!ctx.cuts[i] && !base[i]) || !ctx.pressure[i]) return false;
+      const first = adj[i].find(active);
+      return adj[i].some(j => (j !== first && active(j)) ||
+        (t.a[j] * side <= 0 && adj[j].some(k => k !== first && active(k))));
+    }).sort((a, b) => Number(base[b.i]) - Number(base[a.i]) || ctx.cuts[b.i] - ctx.cuts[a.i]);
+    if (!targets.length) return guard;
+    const freshTurn = renew(t);
+    let left = targets.length;
+    for (const { i } of targets) {
+      if (!valid(limit)) break;
+      const x = { ...engine.root, phase: "action", side: -side, t: board.charge(freshTurn, i, side * funds) };
+      const transitions = Math.min(48, Math.ceil((limit - nodes) / left--));
+      const result = createAssaultAnalyzer(engine, x)(i, { commands: 7, transitions });
+      nodes += result.edges;
+      // A bounded search proves a lower bound even when truncated.
+      force[i] = result.peakForce;
+      if (result.strongest && force[i] > Math.max(ctx.pressure[i], ctx.exposure[i]))
+        paths.push({ target: i, moves: encodePath(result.strongest.path) });
+    }
+    return guard;
+  }
+  return { root, stats, cuts, deployment, defense, replies, valid, charge, renew, apply, code, actions, evaluate, finish, n, adj, land, base, sea, idx, budget, get nodes() { return nodes; } };
 }

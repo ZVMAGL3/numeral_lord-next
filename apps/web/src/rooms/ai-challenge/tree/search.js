@@ -1,8 +1,8 @@
 import { actionGraph } from "./action-graph.js";
 import { allocations } from "./allocations.js";
 
-function allocate(t, sim, side, points, rank, limit, count) {
-  const options = allocations(sim, t, side, points, limit, count);
+function allocate(t, sim, side, points, rank, limit, count, guardLimit) {
+  const options = allocations(sim, t, side, points, limit, count, guardLimit);
   const plan = options[rank] ?? [];
   let next = t;
   for (let k = 0; k < plan.length;) {
@@ -12,7 +12,10 @@ function allocate(t, sim, side, points, rank, limit, count) {
     next = sim.charge(next, plan[k], side * (end - k));
     k = end;
   }
-  return { t: sim.renew(next), plan };
+  next = sim.renew(next);
+  const paths = sim.replies.get(t);
+  if (paths) sim.replies.set(next, paths);
+  return { t: next, plan };
 }
 
 function beamSearch(sim, t, side, limit, width, depth, rootFilter, order, graph = actionGraph(sim, side)) {
@@ -70,6 +73,23 @@ export function plans(sim, t, side, funds, limit, width, root) {
   const lines = action
     ? beamSearch(sim, t, side, Math.floor(sim.nodes + (finishLimit - sim.nodes) * 0.65), width, sim.n, root?.moves, root?.hints, graph).lines
     : [{ t, score: 0, moves: [] }];
+  // Replay the opponent's discovered combinations on this actual purchase.
+  // Stop on an earlier capture. Share edges and values with the normal beam.
+  if (!root && sim.replies.has(t)) {
+    for (const { target, moves } of sim.replies.get(t)) {
+      let after = t;
+      for (let k = 0; k < moves.length && sim.valid(finishLimit); k++) {
+        const edge = graph.moves(after).find(m => m.code === moves[k]);
+        if (!edge) break;
+        after = graph.step(after, edge);
+        if (side * after.a[target] >= 0 || k + 1 === moves.length) {
+          lines.push({ t: after, score: graph.score(after), moves: moves.slice(0, k + 1) });
+          break;
+        }
+      }
+    }
+    lines.sort((a, b) => b.score - a.score);
+  }
   const distinct = new Map();
   for (const line of lines) {
     const first = line.moves[0] ?? -1;
@@ -110,11 +130,13 @@ export function plans(sim, t, side, funds, limit, width, root) {
   // Interleave independent action lines before spending the remaining
   // budget on the next best allocations for each line.
   const count = Math.ceil(width * 2 / Math.max(1, distinct.size));
+  // Share tactical work across lines, reserving at least one purchase per line.
+  const guardShare = Math.max(0, Math.floor((limit - sim.nodes) / Math.max(1, distinct.size)) - funds);
   for (let rank = 0; rank < count; rank++) {
     let any = false;
     for (const line of distinct.values()) {
       if (candidates.length >= width * 2 || !sim.valid(limit)) return candidates;
-      const { t: next, plan } = allocate(line.t, sim, side, funds, rank, limit, count);
+      const { t: next, plan } = allocate(line.t, sim, side, funds, rank, limit, count, sim.nodes + guardShare);
       if (plan.length !== funds) continue;
       any = true;
       if (!action && plan.length) plan.sort((a, b) =>

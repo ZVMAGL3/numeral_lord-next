@@ -34,16 +34,18 @@ export function topAllocations(rows, funds, k, valid = () => true) {
 // one projected route. Loss of supply costs a payment and at most one
 // soldier per dependent stack. Overlapping routes are not independent,
 // so only use this separable approximation to propose complete plans.
-export function allocations(sim, t, side, funds, limit, count) {
+export function allocations(sim, t, side, funds, limit, count, guardLimit = limit - funds) {
   if (!funds) return [[]];
   if (funds > limit - sim.nodes || !sim.valid(limit)) return [];
   const ctx = sim.deployment(t, side);
   if (ctx.board === t && ctx.funds === funds && ctx.count >= count) return ctx.options;
   const { cuts, routes, exposure, pressure } = ctx;
+  const { force, paths } = sim.defense(t, side, funds, guardLimit, ctx);
+  if (paths.length) sim.replies.set(t, paths);
   const rows = [];
   for (const { i, hits, growth } of routes) {
     const before = t.a[i] * side;
-    const danger = Math.max(exposure[i], pressure[i]);
+    const danger = Math.max(exposure[i], pressure[i], force[i]);
     const gain = [];
     for (let x = 0; x <= funds; x++) {
       const strength = before + x;

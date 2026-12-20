@@ -1,5 +1,8 @@
 import { expect, it } from "vitest";
-import { topAllocations } from "./allocations.js";
+import { createMatchFromMapCode } from "@numeral-lord/core-content";
+import map from "../../ai-challenge-map.json";
+import { planner } from "./planner.js";
+import { allocations, topAllocations } from "./allocations.js";
 
 it("finds multi-point thresholds and ranks distinct distributions like enumeration", () => {
   const gain = [[0, 1, 2, 10, 10], [0, 4, 4, 4, 4], [0, 0, 7, 7, 7]];
@@ -11,4 +14,30 @@ it("finds multi-point thresholds and ranks distinct distributions like enumerati
     .toEqual(exact.sort((a, b) => b - a).slice(0, 10));
   expect(new Set(plans.map(plan => plan.join(","))).size).toBe(10);
   expect(plans.every(p => p.length === 4)).toBe(true);
+});
+
+it("sees a second attack through the square vacated by a counterattack", () => {
+  const state = createMatchFromMapCode(JSON.stringify(map));
+  const sample = Object.values(state.units)[0];
+  state.units = {};
+  for (const cell of Object.values(state.cells)) delete cell.unitId;
+  function put(cellId, strength) {
+    const id = "unit-" + cellId;
+    state.cells[cellId].unitId = id;
+    state.units[id] = { ...sample, id, cellId, ownerId: strength > 0 ? "player-1" : "player-2", strength: Math.abs(strength) };
+  }
+  for (const cell of ["3,3", "4,3", "4,2", "5,1", "5,0", "4,0"]) put(cell, 1);
+  put("1,1", -1);
+  put("3,0", -4);
+  put("4,1", -1);
+  state.turn.counterattacksUsed["4,2"] = 1;
+  const sim = planner(state);
+  const i = sim.idx.get("4,2");
+  const ctx = sim.deployment(sim.root, 1);
+  const [plan] = allocations(sim, sim.root, 1, 4, 100, 1);
+  expect(ctx.pressure[i]).toBe(1);
+  expect(ctx.guard.force[i]).toBe(4);
+  expect(plan).toEqual([i, i, i, i]);
+  expect(sim.root.a[i]).toBe(1);
+  expect(sim.root.counter[i]).toBe(1);
 });

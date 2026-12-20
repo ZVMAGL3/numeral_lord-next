@@ -1,11 +1,9 @@
 import type { createRoamerSimulation, GameIntent, GameState } from "@numeral-lord/game-core";
-import { aiIntentKey } from "../search.js";
 import type { TurnPlan } from "../turn-queue.js";
 
 type Simulation = ReturnType<typeof createRoamerSimulation>;
 type Options = {
   legal: readonly GameIntent[];
-  rootHints?: ReadonlyMap<string, number>;
   maxNodes: number;
   width?: number;
   continuation?: number;
@@ -27,14 +25,13 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
       Object.values(state.cells).map(c => [c.id, c.terrainId])]);
     const reuse = !funds[-1] && !t.counter.some(Boolean) && !t.spent.some(Boolean) && previous === signature(state.turn.round);
     previous = "";
-    const hints = new Map(options.legal.map(m => [sim.key(state, m), options.rootHints?.get(aiIntentKey(m)) ?? 0]));
-    const roots = [...sim.legal(sim.root)].filter(([key, m]) => hints.has(key) && m.i !== undefined);
+    const allowed = new Set(options.legal.map(m => sim.key(state, m)));
+    const roots = [...sim.legal(sim.root)].filter(([key, m]) => allowed.has(key) && m.i !== undefined);
     // Knapsack reconstruction visits stacks in descending index order.
-    // Preserve that tie order when sorting purchases by policy probability.
     if (phase === "reinforcement") roots.reverse();
-    const order = roots.sort(([a], [b]) => hints.get(b)! - hints.get(a)!)
+    const order = roots
       .map(([, m]) => m.i! * n + (m.j ?? m.i!));
-    const pass = hints.has(phase === "action" ? "end-action-phase" : "end-reinforcement-phase");
+    const pass = allowed.has(phase === "action" ? "end-action-phase" : "end-reinforcement-phase");
     // Header, then variable-length rows [stack, flags, counter, degree, ...neighbors], then legal roots.
     const input = view();
     input.set([phase === "action" ? (reuse ? 2 : 1) : 0, +pass, funds[1]!, funds[-1]!,

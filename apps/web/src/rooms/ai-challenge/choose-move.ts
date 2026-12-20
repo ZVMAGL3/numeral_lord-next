@@ -72,7 +72,7 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
     maxNodes: (points ? MAX_NODES : 12_000) - tacticalNodes,
     maxTimeMs: Math.max(1, maxTime - (performance.now() - started)),
     ...(allowedRootKeys ? { allowedRootKeys } : {}),
-    rootHints
+    ...(!points ? { rootHints } : {})
   });
   const fallback = () => genericSearch(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, { ...options(), maxNodes: 2400 });
   if (state.board.columns !== BOARD_COLUMNS || state.board.rows !== BOARD_ROWS) return fallback();
@@ -101,7 +101,7 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
     if (!(error instanceof OutsideModel)) throw error;
     return fallback();
   }
-  if (intents.length > 1) {
+  if (!points && intents.length > 1) {
     const policy = await loadPolicy().catch(() => undefined);
     const logits = policy?.score(encodePosition(state, intents));
     if (logits) {

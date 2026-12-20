@@ -1,4 +1,4 @@
-import { planner, aiIntentKey } from "./planner.js";
+import { planner } from "./planner.js";
 import { plans } from "./search.js";
 
 // Measured immediately after both sides have spent their points, before
@@ -69,7 +69,7 @@ export function choosePointTurn(state, options) {
   const sim = planner(state, { ...options, pointsOnly: true });
   const actor = state.turn.currentPlayerId;
   const moves = new Map(options.legal.map(m => [sim.code(m), m]));
-  const hints = new Map(options.legal.map(m => [sim.code(m), options.rootHints?.get(aiIntentKey(m)) ?? 0]));
+  const hints = new Map();
   const bank = Object.values(state.players).find(p => p.id !== actor).reinforcementPoints;
   const root = { t: sim.root, phase: state.turn.phase, side: 1, funds: state.players[actor].reinforcementPoints };
   // Re-root only a fresh, exact handoff, never reuse a prior depth's value.

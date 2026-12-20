@@ -7,7 +7,6 @@ interface PointOptions {
   maxTimeMs?: number;
   maxDepth?: number;
   legal: readonly GameIntent[];
-  rootHints?: ReadonlyMap<string, number>;
   onPlan?: (plan: TurnPlan, alternatives: TurnPlan[]) => void;
   inspect?: (result: {
     machine: Readonly<Record<string, number>>;

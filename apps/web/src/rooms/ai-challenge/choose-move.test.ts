@@ -12,9 +12,8 @@ vi.mock("./rust/point.wasm?url&inline", async () => {
   return { default: "data:application/wasm;base64," + bytes.toString("base64") };
 });
 
-it("plays both seats and both phases with the bundled Hunxiao policy", async () => {
-  const bytes = await readFile(new URL("./web-policy.bin", import.meta.url));
-  const fetchWeights = vi.fn(async () => new Response(new Uint8Array(bytes)));
+it("plays both seats and phases without loading neural policy weights", async () => {
+  const fetchWeights = vi.fn();
   vi.stubGlobal("fetch", fetchWeights);
   try {
     let state = createMatchFromMapCode(aiChallengeMap.code);
@@ -28,7 +27,7 @@ it("plays both seats and both phases with the bundled Hunxiao policy", async () 
       state = result.state;
     }
     expect(phases.size).toBe(4);
-    expect(fetchWeights).toHaveBeenCalledTimes(1);
+    expect(fetchWeights).not.toHaveBeenCalled();
   } finally {
     vi.unstubAllGlobals();
   }

@@ -18,19 +18,18 @@ function load(dir) {
   const script = compileFunction(readFileSync(join(dir, name), "utf8"), ["self", "fetch"]);
   const weights = new Map();
   return () => {
-    let reply, fetched = false;
+    let reply;
     const self = { postMessage(data) { reply = data; } };
     script(self, async url => {
       const file = url.split("/").pop();
       if (!/^web-policy-[\w-]+[.]bin$/.test(file)) throw Error("Unexpected asset " + url);
       if (!weights.has(file)) weights.set(file, readFileSync(join(dir, file)));
-      fetched = true;
       return new Response(weights.get(file));
     });
     return async state => {
       reply = undefined;
       await self.onmessage({ data: { state, terrains, challenge: true } });
-      if (!reply?.intent || !fetched && state.turn.round > 3) throw Error("Worker or policy failed");
+      if (!reply?.intent) throw Error("Worker failed");
       return reply.intent;
     };
   };

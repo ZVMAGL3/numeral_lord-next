@@ -3,29 +3,23 @@ import { coreTerrainCatalog, coreTerrainMod } from "../../packages/core-content/
 import { createRoamerSimulation, type GameIntent, type GameState } from "../../packages/game-core/src/index.js";
 import { createPointEngine } from "../../apps/web/src/rooms/ai-challenge/rust/engine.js";
 import { createTurnQueue } from "../../apps/web/src/rooms/ai-challenge/turn-queue.js";
-import { createHexPolicy } from "../../apps/web/src/rooms/ai-challenge/policy.js";
-import { encodePosition } from "../../apps/web/src/rooms/ai-challenge/encode-position.js";
-import { aiIntentKey } from "../../apps/web/src/rooms/ai-challenge/search.js";
 
 const asset = (path: string) => new Uint8Array(readFileSync(new URL("../../apps/web/src/rooms/ai-challenge/" + path, import.meta.url)));
 
 export function createLabSearch() {
   const engine = createPointEngine(asset("rust/point.wasm"));
-  const policy = createHexPolicy(asset("web-policy.bin").buffer);
   const queue = createTurnQueue();
   let previousCode = -2;
   let priorDepth = 0;
   return (state: GameState, legal: readonly GameIntent[], width: number) => {
     const sim = createRoamerSimulation(state, { patterns: coreTerrainMod.spatialPatterns ?? [], rules: coreTerrainMod.rules ?? [] });
     const queued = queue.take(state, coreTerrainCatalog);
-    const logits = policy.score(encodePosition(state, legal));
-    const rootHints = new Map(legal.map((m,i) => [aiIntentKey(m), logits[i]!]));
     let first = true;
     let elapsed = 0;
     const iterations = new Map<number, { depth: number; score: number; nodes: number; ms: number }>();
     return (ms: number) => {
       const before = performance.now();
-      const result = engine(state, sim, { legal, width, rootHints, maxDepth: 24, maxNodes: 20_000_000,
+      const result = engine(state, sim, { legal, width, maxDepth: 24, maxNodes: 20_000_000,
         maxTimeMs: ms, continuation: first ? (queued ? previousCode : -2) : -4 });
       first = false;
       elapsed += performance.now() - before;

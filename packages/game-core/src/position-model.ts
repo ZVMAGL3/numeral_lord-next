@@ -150,22 +150,24 @@ interface Bound {
 }
 
 /** Fixed-command minimax. Only cache proved values. The actor, not depth
- * parity, determines who controls every successive decision. */
+ * parity, determines who controls every successive decision. Custom callbacks
+ * receive persistent snapshots; the internal evaluator borrows a cursor. */
 export function optimizeSequence(sim: Simulation, start: RoamerPosition, limits: ModelLimits,
-  evaluate: (x: RoamerPosition) => number = x => positionValue(sim, x).score,
+  evaluate?: (x: RoamerPosition) => number,
   boundary?: (x: RoamerPosition) => boolean) {
   validate(limits);
+  const cursor = evaluate || boundary ? undefined : sim.cursor(start);
   const cache = new Map<string, Bound>();
   let transitions = 0, hits = 0;
   function visit(x: RoamerPosition, left: number): Bound {
-    const id = left + ":" + identity(x);
+    const id = left + ":" + (cursor ? cursor.identity() : identity(x));
     const prior = cache.get(id);
     if (prior) {
       hits++;
       return prior;
     }
     if (!left || x.phase === "finished" || boundary?.(x)) {
-      const v = x.winner ? Math.sign(x.winner) * Infinity : evaluate(x);
+      const v = x.winner ? Math.sign(x.winner) * Infinity : evaluate ? evaluate(x) : positionValue(sim, x).score;
       if (!x.winner && !Number.isFinite(v)) throw new RangeError("Non-finite evaluation");
       const leaf = { lower: v, upper: v, line: [] };
       cache.set(id, leaf);
@@ -183,7 +185,12 @@ export function optimizeSequence(sim: Simulation, start: RoamerPosition, limits:
         break;
       }
       transitions++;
-      const child = visit(sim.step(x, edge), left - 1);
+      let child: Bound;
+      if (cursor) {
+        cursor.push(edge);
+        try { child = visit(cursor.position, left - 1); }
+        finally { cursor.pop(); }
+      } else child = visit(sim.step(x, edge), left - 1);
       if (child.lower === child.upper && (witness === undefined ||
           (max ? child.lower > witness : child.lower < witness) ||
           (child.lower === witness && child.line.length + 1 < line.length))) {
@@ -198,7 +205,7 @@ export function optimizeSequence(sim: Simulation, start: RoamerPosition, limits:
     if (lower === upper) cache.set(id, result);
     return result;
   }
-  const bound = visit(start, limits.commands);
+  const bound = visit(cursor?.position ?? start, limits.commands);
   const exact = bound.lower === bound.upper;
   return { ...bound, exact, line: exact ? bound.line : undefined, transitions, hits };
 }

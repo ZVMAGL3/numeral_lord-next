@@ -8,6 +8,7 @@ import { createRoamerSimulation, type RoamerPosition } from "./roamer.js";
 import { getPoweredUnitIds } from "./engine.js";
 import { applyIntent, getLegalIntents } from "./simulation.js";
 import type { GameState } from "./state.js";
+import { createAssaultAnalyzer } from "./roamer-tactics.js";
 import { optimizeSequence, positionValue, powerCuts, projectForce } from "./position-model.js";
 
 function setup(terrain: string, soldiers: MapSoldier[], columns = terrain.length) {
@@ -165,4 +166,100 @@ it("matches unmerged official command trees across handoffs and bounds interrupt
     expect(partial.transitions).toBe(transitions);
   }
   expect(projectForce(sim, sim.root, { commands: 2, transitions: 0 }).complete).toBe(false);
+});
+
+it("distinguishes clearing a cell from occupying it, including the simultaneous downstream loss", () => {
+  const { sim, replay } = setup("SMMMSMMMMM", [[0,2,1],[1,2,2],[2,2,1],[3,2,2],[4,1,1],[7,1,2]], 5);
+  const analyze = createAssaultAnalyzer(sim, sim.root);
+  const result = analyze(1, { commands: 1, transitions: 10 });
+  expect(result.downstream).toBe(2);
+  expect(result.best?.neutralized).toBe(true);
+  expect(result.preferred?.disconnected).toBe(2);
+  expect(result.fastest).toBeUndefined();
+  expect(result.best!.value - result.initial).toBe(5);
+  const state = replay(result.best!.path);
+  expect(state.cells[sim.cells[1]!]!.unitId).toBeUndefined();
+  expect(state.cells[sim.cells[2]!]!.unitId).toBeUndefined();
+});
+
+it("can move into range before attacking and reuse the workspace after a cutoff", () => {
+  const { sim, replay } = setup("SMMMS", [[0,1,6],[2,2,2],[4,2,1]]);
+  const analyze = createAssaultAnalyzer(sim, sim.root);
+  expect(analyze(2, { commands: 1, transitions: 100 }).best).toBeUndefined();
+  const partial = analyze(2, { commands: 2, transitions: 1 });
+  expect(partial.complete).toBe(false);
+  expect(partial.edges).toBe(1);
+  const r = analyze(2, { commands: 2, transitions: 100 });
+  expect(r.complete).toBe(true);
+  expect(r.fastest!.path).toEqual(["move-unit|0,0|1,0", "attack-unit|1,0|2,0"]);
+  expect(r.peakForce).toBe(4);
+  const end = replay(r.fastest!.path);
+  expect(end.units[end.cells[sim.cells[2]!]!.unitId!]!.strength).toBe(2);
+  expect(analyze(2, { commands: 2, transitions: 100 })).toEqual(r);
+});
+
+it("agrees with unfiltered native trees on attacks interleaved with a single deployment", () => {
+  for (const terrain of ["SMMMMS", "SOMMMS", "SMMOMS", "SSMMMS"]) {
+    const { sim, state, replay } = setup(terrain, [[0,1,4],[3,1,3],[2,2,3],[5,2,1]], 3);
+    const analyze = createAssaultAnalyzer(sim, sim.root);
+    for (const target of [2,5]) {
+      let force = 0, shortest = Infinity, best = -Infinity;
+      function walk(s: GameState, depth: number, moved: boolean, total: number) {
+        if (depth >= 4 || s.turn.phase !== "action" || s.result) return;
+        const lit = getPoweredUnitIds(s, terrains);
+        for (const a of getLegalIntents(s, terrains, units)) {
+          if (a.type !== "attack-unit" && a.type !== "move-unit") continue;
+          const move = a.type === "move-unit";
+          if (move ? moved || !sim.adj[target]!.includes(sim.cells.indexOf(a.destinationId))
+            : a.targetId !== sim.cells[target]) continue;
+          const child = applyIntent(s, a, "native-" + depth, terrains, units, conditions);
+          if (!child.accepted) throw Error(child.error.code);
+          const y = child.state;
+          if (move) { walk(y, depth + 1, true, total); continue; }
+          const amount = total + s.units[a.unitId]!.strength - Number(lit.has(a.unitId));
+          force = Math.max(force, amount);
+          const powered = getPoweredUnitIds(y, terrains);
+          const score = y.result ? (y.result.winningTeamIds.includes(state.players[state.turn.currentPlayerId]!.teamId)
+            ? 1 : -1) * Number.MAX_SAFE_INTEGER :
+            Object.values(y.units).reduce((v,u) => v + sim.sign(u.ownerId) * (u.strength + Number(powered.has(u.id))), 0)
+            + Object.values(y.players).reduce((v,p) => v + sim.sign(p.id) * p.reinforcementPoints, 0);
+          best = Math.max(best, score);
+          const uid = y.cells[sim.cells[target]!]!.unitId;
+          if (!uid) continue;
+          if (y.units[uid]!.ownerId === state.turn.currentPlayerId) shortest = Math.min(shortest, depth + 1);
+          else walk(y, depth + 1, moved, amount);
+        }
+      }
+      walk(state, 0, false, 0);
+      const r = analyze(target, { commands: 4, transitions: 5000 });
+      expect(r.complete).toBe(true);
+      expect(r.best?.value ?? -Infinity).toBe(best);
+      expect(r.fastest?.path.length ?? Infinity).toBe(shortest);
+      expect(r.peakForce).toBe(force);
+      for (const plan of [r.best, r.fastest, r.strongest]) if (plan) replay(plan.path);
+    }
+  }
+});
+
+it("preserves default search values and witnesses with and without the cursor", () => {
+  const { sim } = setup("SMMMS", [[0,1,3],[1,1,2],[4,2,3]]);
+  for (const transitions of [0, 5, 250, 10000]) {
+    const limits = { commands: 5, transitions };
+    expect(optimizeSequence(sim, sim.root, limits)).toEqual(
+      optimizeSequence(sim, sim.root, limits, x => positionValue(sim, x).score));
+  }
+});
+
+it("uses a vacated firing position after retaliation and recomputes the next strike", () => {
+  const { sim, replay } = setup("SMMMS", [[0,1,6],[1,1,2],[2,2,4],[4,2,1]]);
+  const analyze = createAssaultAnalyzer(sim, sim.root);
+  expect(analyze(2, { commands: 2, transitions: 100 }).fastest).toBeUndefined();
+  const r = analyze(2, { commands: 3, transitions: 100 });
+  expect(r.fastest?.path).toEqual([
+    "attack-unit|1,0|2,0", "move-unit|0,0|1,0", "attack-unit|1,0|2,0"
+  ]);
+  expect(r.fastest?.force).toBe(5);
+  expect(r.fastest?.attacks).toBe(2);
+  const y = replay(r.fastest!.path);
+  expect(y.units[y.cells[sim.cells[2]!]!.unitId!]!.strength).toBe(4);
 });

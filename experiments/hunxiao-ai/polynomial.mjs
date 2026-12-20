@@ -30,16 +30,6 @@ function identity(x) {
     x.t.a.join(),x.t.spent.join(),x.t.counter.join()].join("|");
 }
 
-// Omit only all-zero cells. Empty cells can retain counters. Explicit
-// indices and separators make this an exact key, without hash collisions.
-function sparseIdentity(x) {
-  const {a,spent,counter}=x.t;
-  let key=[x.side,x.round,x.phase,x.winner,x.funds[1],x.funds[-1]].join("|");
-  for (let i=0;i<a.length;i++) if (a[i] || spent[i] || counter[i])
-    key+="|"+i+","+a[i]+","+spent[i]+","+counter[i];
-  return key;
-}
-
 function domains(sim,start,commands) {
   // Blocked cells have outgoing entries in adj but cannot be entered.
   const reachable = new Set(sim.adj.flat());
@@ -434,7 +424,7 @@ function thresholdEngine(sim,start,commands,budget,reserve,ordered=false) {
         const y=cursor.position;
         edges++;
         const minimum=ordered && e.type==="reinforce-unit" && y.side===x.side ? e.i : 0;
-        const id=left+"#"+minimum+"#"+sparseIdentity(y);
+        const id=left+"#"+minimum+"#"+cursor.identity();
         let c=table.get(id);
         if (!c) {
           const v=cursor.economy;

@@ -16,9 +16,32 @@ export function createCursor(start: RoamerPosition, advance: Advance) {
   let balance = a.reduce((s, v, i) => s + contribution(v, p[i]!), 0);
   let writes = 0;
 
+  // Exact simulation-local keys. Power follows from occupancy and terrain.
+  // Preserve marks on empty cells, and invalidate blocks on both push and pop.
+  const blocks = new Array<string>(Math.ceil(a.length / 16));
+  const dirty = new Uint8Array(blocks.length).fill(1);
+  function identity() {
+    for (let block = 0; block < blocks.length; block++) {
+      if (!dirty[block]) continue;
+      const start = block * 16;
+      let part = "";
+      for (let i = start; i < Math.min(start + 16, a.length); i++) {
+        const v = a[i]!;
+        if (v || spent[i] || counter[i]) {
+          part += "|" + i + "," + v + "," + spent[i] + "," + counter[i];
+        }
+      }
+      blocks[block] = part;
+      dirty[block] = 0;
+    }
+    const { side, round, phase, winner, funds } = position;
+    return side + "|" + round + "|" + phase + "|" + winner + "|" + funds[1] + "|" + funds[-1] + blocks.join("");
+  }
+
   function touch(i: number) {
     if (seen[i]) return;
     seen[i] = 1;
+    dirty[i >>> 4] = 1;
     log.push(i, a[i]!, p[i]!, spent[i]!, counter[i]!);
     writes++;
   }
@@ -29,6 +52,7 @@ export function createCursor(start: RoamerPosition, advance: Advance) {
     for (let k = log.length - 5; k >= frame.offset; k -= 5) {
       const i = log[k]!;
       seen[i] = 0;
+      dirty[i >>> 4] = 1;
       a[i] = log[k + 1]!;
       p[i] = log[k + 2]!;
       spent[i] = log[k + 3]!;
@@ -56,7 +80,7 @@ export function createCursor(start: RoamerPosition, advance: Advance) {
   }
 
   return {
-    push, pop,
+    push, pop, identity,
     get position() { return position; },
     get depth() { return frames.length; },
     get loggedCells() { return writes; },

@@ -26,6 +26,7 @@ it.each([2, 3, 5])("matches every command through counterattack, elimination and
   const cursor = sim.cursor();
   const working = cursor.position.t;
   function check(x: RoamerPosition) {
+    expect(cursor.identity()).toBe(sim.cursor(x).identity());
     expect(cursor.position.t).toBe(working);
     expect(cursor.position).toEqual(x);
     const score = x.t.a.reduce((sum, v, i) => sum + v + Math.sign(v) * x.t.p[i]!,
@@ -116,8 +117,10 @@ it("matches native supply and casualties on branching maps without mutating sibl
       const edge = legal.get(sim.key(state, m))!;
       const next = sim.step(sim.root, edge);
       cursor.push(edge);
+      expect(cursor.identity()).toBe(sim.cursor(next).identity());
       expect(cursor.position).toEqual(next);
       cursor.pop();
+      expect(cursor.identity()).toBe(sim.cursor().identity());
       expect(cursor.position).toEqual(sim.root);
       const { t } = next;
       const expected = sim.cells.map(id => {
@@ -149,4 +152,16 @@ it("rewinds a rejected final purchase after the stack was changed", () => {
   expect(cursor.position).toEqual(x);
   expect(cursor.depth).toBe(0);
   expect(() => cursor.pop()).toThrow(RangeError);
+});
+
+it("distinguishes spent flags, counters on empty cells, reserves and high stack bits", () => {
+  const sim = createRoamerSimulation(initial(4), rules);
+  const x = sim.root;
+  const variants = [x, { ...x, round: 2 }, { ...x, side: -1 },
+    { ...x, funds: { ...x.funds, 1: 17 } },
+    { ...x, t: { ...x.t, a: Int32Array.of(65540, -2, -1, -3) } },
+    { ...x, t: { ...x.t, spent: Uint8Array.of(1, 0, 0, 0) } },
+    ...[0, 1].map(n => ({ ...x, t: { ...x.t, a: Int32Array.of(4, -2, -1, 0),
+      counter: Uint8Array.of(0, 0, 0, n) } }))];
+  expect(new Set(variants.map(v => sim.cursor(v).identity())).size).toBe(variants.length);
 });

@@ -1,3 +1,6 @@
+import {IdSet} from "../../../apps/web/src/rooms/ai-challenge/rust/id-set"
+import pointUrl from "../../../apps/web/src/rooms/ai-challenge/rust/point.wasm?url&inline"
+import {createGraph,firstDepth} from "../../../apps/web/src/rooms/ai-challenge/rust/graph"
 import {coreTerrainCatalog as terrain,coreTerrainMod,coreUnitCatalog as units} from "@numeral-lord/core-content"
 import {getLegalIntents,createRoamerSimulation} from "@numeral-lord/game-core"
 import {chooseChallengeMove} from "../../../apps/web/src/rooms/ai-challenge/choose-move"
@@ -14,27 +17,20 @@ function identity(x){
  }
  return parts.join(',')
 }
-function value(x){
- if(x.winner)return x.winner
- let sum=0,diff=0
- for(const a of x.t.a){sum+=Math.abs(a);diff+=a}
- return diff/Math.max(1,sum)
-}
-function odds(v,depth){
- if(v==null)return null
- if(Math.abs(v)===1)return (1+v)/2
- const ratio=Math.sqrt((1+Math.sqrt(5))/2)
- const a=(1+v)*(depth%2?1/ratio:ratio)
- return a/(a+1-v)
-}
+// UI history and commands keep their original unit IDs. The Rust graph
+// owns physical IDs, legal continuations and all minimax progress.
 class Arena{
  states=new Map()
- constructor(sim){this.sim=sim;this.root=this.intern(sim.root)}
+ constructor(sim){
+  this.sim=sim
+  this.graph=createGraph(Uint8Array.from(atob(pointUrl.split(",")[1]),c=>c.charCodeAt(0)))
+  this.root=this.intern(sim.root)
+ }
  intern(x){
   const id=identity(x)
   let n=this.states.get(id)
   if(!n){
-   n={id:this.states.size,x,edges:new Map(),values:new Map()}
+   n={id:this.graph.position(this.sim,[],x.side,false,x).id,x,edges:new Map(),values:new Map()}
    this.states.set(id,n)
   }
   return n
@@ -51,88 +47,93 @@ class Arena{
   return child
  }
 }
-// Keep the display union independent of the solver's horizon and cursor.
 class Counts{
- union=new Set()
+ union=new IdSet()
  groups=new Map()
  rows=new Map()
  constructor(moves){
   for(const {move,k} of moves){
-   if(!this.groups.has(move.unitId))this.groups.set(move.unitId,new Set())
-   this.rows.set(k,{ends:new Set(),group:this.groups.get(move.unitId)})
+   if(!this.groups.has(move.unitId))this.groups.set(move.unitId,new IdSet())
+   this.rows.set(k,{ends:new IdSet(),group:this.groups.get(move.unitId)})
   }
  }
 }
 class Layer{
  delta=[]
- union=new Set()
+ union=new IdSet()
  cursor=0
  constructor(arena,root,moves,depth,counts){
   this.counts=counts
   this.arena=arena;this.root=root;this.depth=depth
-  this.rows=moves.map(({move,k})=>{
-   const row={move,k,onlyTerminal:true,ends:new Set(),seen:new Set()}
-   row.totals=counts.rows.get(k)
-   row.task=this.walk(root,k,depth,row)
-   return row
+  const {children}=arena.graph.position(arena.sim,moves.map(m=>m.k),root.x.side,false,root.x)
+  this.rows=moves.map(({move,k},i)=>{
+   const child=arena.follow(root,k)
+   if(child.id!==children[i])throw Error("Rust and simulation disagree on "+k)
+   return {move,k,child,left:firstDepth(root.x,k,depth),onlyTerminal:true,ends:new IdSet(),totals:counts.rows.get(k)}
   })
   this.pending=this.rows.length
+  this.statistics=this.collect()
  }
  add(row,id){
   row.ends.add(id)
   include(row.totals,this.counts,id)
-  if(!this.union.has(id)){this.union.add(id);this.delta.push(id)}
+  if(this.union.add(id))this.delta.push(id)
  }
- // Membership belongs to a first move. Transitions and minimax values
- // belong to states. Reaching a shared node never re-applies its moves.
- *walk(parent,k,left,row){
-  const n=this.arena.follow(parent,k)
-  if(parent.x.side!==n.x.side)left--
-  yield
-  if(!left||n.x.winner){
-   if(!n.x.winner)row.onlyTerminal=false
-   this.add(row,n.id)
-   return n.value??=value(n.x)
+ // Statistics never uses proof cutoffs. A single traversal propagates
+ // only newly arrived first-move memberships at each (ID,horizon).
+ *collect(){
+  const seen=new Map()
+  const stack=this.rows.map((r,i)=>[r.child.id,r.left,!!r.child.x.winner,1n<<BigInt(i),0])
+  while(stack.length){
+   let [id,left,terminal,mask,offset]=stack.pop()
+   yield
+   if(!offset){
+    const key=id*(this.depth+1)+left
+    const prior=seen.get(key)??0n
+    mask&=~prior
+    if(!mask)continue
+    seen.set(key,prior|mask)
+   }
+   if(terminal||!left){
+    for(let i=0;mask;i++,mask>>=1n)if(mask&1n){
+     const row=this.rows[i]
+     if(!terminal)row.onlyTerminal=false
+     this.add(row,id)
+    }
+    continue
+   }
+   const pages=offset||this.arena.graph.pages(id)
+   const {value:edges,done}=pages.next()
+   if(done)continue
+   if(edges.length===512)stack.push([id,left,false,mask,pages])
+   for(let i=0;i<edges.length;i+=2){
+    const tag=edges[i+1]
+    stack.push([edges[i],left-Number(tag===1),tag===2,mask,0])
+   }
   }
-  const mark=n.id*(this.depth+1)+left
-  if(row.seen.has(mark)){
-   if(!n.values.has(left))throw Error("检测到未换手的循环")
-   return n.values.get(left)
-  }
-  row.seen.add(mark)
-  let best=null
-  for(const edge of this.arena.legal(n).keys()){
-   const v=yield* this.walk(n,edge,left,row)
-   best=best==null?v:n.x.side===1?Math.max(best,v):Math.min(best,v)
-  }
-  if(best==null)throw Error("非终局没有合法指令")
-  n.values.set(left,best)
-  return best
  }
  step(ms){
   const until=performance.now()+ms
-  do{
-   const row=this.rows[this.cursor]
-   this.cursor=(this.cursor+1)%this.rows.length
-   if(row.done)continue
-   for(let i=0;i<64;i++){
-    const result=row.task.next()
-    if(result.done){
-     row.done=true;row.value=result.value;row.seen.clear();this.pending--;break
-    }
-   }
-  }while(this.pending&&performance.now()<until)
+  const solveUntil=until-ms/2
+  while(this.cursor<this.rows.length && performance.now()<solveUntil){
+   const r=this.rows[this.cursor]
+   const v=this.arena.graph.evaluate(r.child.id,r.left,Math.max(0,solveUntil-performance.now()))
+   if(!Number.isFinite(v))break
+   r.child.values.set(r.left,v)
+   r.value=v;r.done=true;this.cursor++
+  }
+  while(!this.counted&&performance.now()<until)this.counted=this.statistics.next().done
+  this.pending=Math.max(this.rows.length-this.cursor,this.counted?0:1)
  }
 }
-
 const history=new Map()
 let current,epoch
 // Follow the graph, including unplayed paths. Distinct incoming edges must
 // update their own rows even if their parent's union already contains an ID.
 // Accumulated endpoints are independent of a particular search horizon.
 function include(row,counts,id){
- if(row.ends.has(id))return
- row.ends.add(id);row.group.add(id);counts.union.add(id)
+ if(!row.ends.add(id))return
+ row.group.add(id);counts.union.add(id)
 }
 function propagate(session){
  const ids=session.layer.delta
@@ -277,7 +278,7 @@ function open(data){
     const n=root.edges.get(k)
     if(!n)return null
     const left=inherited-Number(n.x.side!==root.x.side)
-    return !left||n.x.winner?value(n.x):n.values.get(left)
+    return !left||n.x.winner?n.x.winner:n.values.get(left)
    })
    if(values.every(Number.isFinite)){analysis.depth=inherited;analysis.values=values}
   }
@@ -313,7 +314,7 @@ function snapshot(s){
  const rows=l.rows.map((r,i)=>{
   const v=s.values?.[i]??(r.done?r.value:null)
   return {move:s.moves[i].move,ends:r.ends.size,branchCount:r.totals.ends.size,groupCount:r.totals.group.size,
-   score:odds(v==null?null:v*s.root.x.side,s.depth||l.depth)}
+   score:v ? (1+v*s.root.x.side)/2 : null}
  })
  return {key:s.key,rows,depth:s.depth,horizon:l.depth,
   layerUnique:l.union.size,

@@ -107,29 +107,27 @@ export class AnalysisPanel{
   if(!s||!data){this.board.badges([]);label.title='';label.textContent='正在分析…';return}
   const groups=new Map()
   const details=[]
-  const redActs=s.players[s.turn.currentPlayerId].seat===1
-  const format=v=>v==null?'…':pct(oddsPair(v,redActs).actor)
+  const format=v=>v==null?'未知':v===1?'必胜':'必败'
   let estimate
   for(const {move:m,score,hint,branchCount,groupCount} of data.rows){
    const count=branchCount||'—'
    const groupLabel=groupCount||'—'
    const from=m.unitId?s.units[m.unitId].cellId:'结束阶段'
    const dest=m.destinationId??m.targetId
-   const pair=oddsPair(score,redActs)
-   details.push(from+(dest?' → '+dest:'')+'　'+(pair?'红 '+pct(pair.red)+' / 绿 '+pct(pair.green):'…')+'　'+count)
+   details.push(from+(dest?' → '+dest:'')+'　'+format(score)+'　'+count)
    if(!m.unitId){if(!endButton.disabled)estimate=format(score)+" · "+count;continue}
    if(selected&&selected!==m.unitId)continue
    const id=selected?(m.destinationId??m.targetId??s.units[m.unitId].cellId):s.units[m.unitId].cellId
    const g=groups.get(id)??{score,hint:false,label:selected?count:groupLabel}
    g.hint ||= hint
-   if(score!=null)g.score=g.score==null?score:Math.max(g.score,score)
+   g.score=g.score===1||score===1?1:g.score==null||score==null?null:0
    groups.set(id,g)
   }
   if(estimate!==endButton.dataset.estimate){
    if(estimate)endButton.dataset.estimate=estimate
    else delete endButton.dataset.estimate
   }
-  const best=Math.max(...(selected?[...groups.values()].map(g=>g.score):data.rows.map(r=>r.score)).filter(v=>v!=null))
+  const best=1
   this.board.badges([...groups].map(([id,{score:v,hint,label:count}])=>({kind:'analysis',cellId:id,empty:!s.cells[id].unitId,active:v===best,color:v===best?0x79ebda:0xe3f2ff,text:(hint?"↗":"")+format(v)+"\n"+count})))
   const side=s.players[s.turn.currentPlayerId].seat===1?'红':'绿'
   const status=data.solved?'全部终局':this.paused?'已暂停':this.continuous?'穷举中':'快速分析'
@@ -138,6 +136,6 @@ export class AnalysisPanel{
   const line2='累计去重 '+data.unique.toLocaleString()+' · 已完成 '+data.cursor+'/'+data.total+' 个首步'+(!this.continuous&&!data.solved?' · 点击加搜':'')
   const summary=line1+'\n'+line2
   if(label.textContent!==summary)label.textContent=summary
-  label.title='每层为一方行动及增援。棋盘下排和顶部统计各深度已发现的结局并集，包含提前终局。不同深度到达同一局面也只计一次。相同结局在各走法内分别计一次，在总数中只计一次。胜率使用最近完整层的双方最优兵力比估计，未经实战校准。首层只显示已算完的走法。— 表示尚未到达结局。\n'+details.join('\n')
+  label.title='每层为一方行动及增援。棋盘下排和顶部统计各深度已发现的结局并集，包含提前终局。不同深度到达同一局面也只计一次。相同结局在各走法内分别计一次，在总数中只计一次。必胜和必败仅显示已证明的结果。未知表示当前深度或时间内尚未证明胜负。— 表示尚未到达结局。\n'+details.join('\n')
  }
 }

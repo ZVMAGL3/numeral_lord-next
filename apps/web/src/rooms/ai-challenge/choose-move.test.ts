@@ -1,6 +1,8 @@
+import { IdSet } from "./rust/id-set";
+import { createGraph, solveRoots } from "./rust/graph";
 import { readFile } from "node:fs/promises";
-import { coreMatchConditionCatalog, coreTerrainCatalog, coreUnitCatalog, createMatchFromMapDefinition, createMatchFromMapCode } from "@numeral-lord/core-content";
-import { applyIntent, getLegalIntents, toCellId } from "@numeral-lord/game-core";
+import { coreTerrainMod, coreMatchConditionCatalog, coreTerrainCatalog, coreUnitCatalog, createMatchFromMapDefinition, createMatchFromMapCode } from "@numeral-lord/core-content";
+import { createRoamerSimulation, applyIntent, getLegalIntents, toCellId } from "@numeral-lord/game-core";
 import { expect, it, vi } from "vitest";
 import { aiChallengeMap } from "../ai-match";
 import { chooseAiIntent } from "./tree/choose.js";
@@ -136,4 +138,173 @@ it("shares action edges and reinforcement analysis across competing turn plans",
   expect(totals.deploymentHits).toBeGreaterThan(0);
   expect(totals.cutHits).toBeGreaterThan(0);
   expect(totals.scoreHits).toBeGreaterThan(0);
+});
+
+it("checks the last purchase against every reply and discards incomplete comparisons", async () => {
+  const initial = createMatchFromMapDefinition({
+    version: 1, id: "defense", name: "Defense", columns: 9,
+    terrain: "MSS" + "M".repeat(78), terrainLegend: { S: "core/stronghold", M: "core/plain" },
+    requiredTerrainModIds: [], players: 2, teams: [1, 2],
+    soldiers: [[0, 1, 1], [1, 1, 2], [2, 2, 3]],
+    matchConditionIds: ["core/lose-all-survival-anchors", "core/last-team-standing"]
+  });
+  const actor = initial.turn.currentPlayerId;
+  const state = { ...initial, turn: { ...initial.turn, round: 12, phase: "reinforcement" as const },
+    players: { ...initial.players, [actor]: { ...initial.players[actor]!, reinforcementPoints: 1 } } };
+
+  const sim = createRoamerSimulation(state, { patterns: coreTerrainMod.spatialPatterns ?? [], rules: coreTerrainMod.rules ?? [] });
+  const graph = createGraph(new Uint8Array(await readFile(new URL("./rust/point.wasm", import.meta.url))));
+  const keys = getLegalIntents(state, coreTerrainCatalog, coreUnitCatalog).map(m => sim.key(state, m));
+  const deadline = performance.now() + 1000;
+  expect(solveRoots(graph, sim, keys, deadline, 1)?.scores).toEqual(keys.map(() => 0));
+  const expected = { type: "reinforce-unit" as const, unitId: state.cells[toCellId({ column: 1, row: 0 })]!.unitId! };
+  expect(solveRoots(graph, sim, keys, deadline, 5000, 2)?.scores).toEqual(keys.map(k => k === sim.key(state, expected) ? 0 : -1));
+  expect(await chooseChallengeMove(state, coreTerrainCatalog, true, 500)).toEqual(expected);
+});
+
+async function fixedGraph() {
+  const state = createMatchFromMapDefinition({
+    version: 1, id: "diamonds", name: "Diamonds", columns: 9,
+    terrain: "S" + "M".repeat(7) + "S" + "M".repeat(71) + "S",
+    terrainLegend: { S: "core/stronghold", M: "core/plain" },
+    requiredTerrainModIds: [], players: 2, teams: [1, 2],
+    soldiers: [[0, 1, 2], [8, 1, 2], [80, 2, 1]],
+    matchConditionIds: ["core/lose-all-survival-anchors", "core/last-team-standing"]
+  });
+  const sim = createRoamerSimulation(state, { patterns: coreTerrainMod.spatialPatterns ?? [], rules: coreTerrainMod.rules ?? [] });
+  const graph = createGraph(new Uint8Array(await readFile(new URL("./rust/point.wasm", import.meta.url))));
+  return { graph, sim, state };
+}
+
+it("shares commuting moves and matches every two-handoff endpoint of unpruned play", async () => {
+  const { graph, sim } = await fixedGraph();
+  const { id } = graph.position(sim, []);
+  expect(graph.evaluate(id, 2, 0)).toBeNaN();
+  expect(graph.evaluate(id, 2, 2000)).toBe(0);
+  expect(graph.metrics().diamonds).toBeGreaterThan(0);
+  const before = graph.metrics();
+  expect(graph.evaluate(id, 2, 100)).toBe(0);
+  expect(graph.metrics().hits).toBe(before.hits! + 1);
+  const actual = new Set<number>();
+  function collect(node: number, left: number) {
+    for (const edges of graph.pages(node)) {
+      for (let i = 0; i < edges.length; i += 2) {
+        const next = edges[i]!, flag = edges[i + 1]!;
+        if (flag === 2 || flag === left) actual.add(next);
+        else collect(next, left - flag);
+      }
+    }
+  }
+  collect(id, 2);
+  const expected = new Set<number>();
+  function visit(x: typeof sim.root, left: number) {
+    if (!left || x.winner) {
+      expected.add(graph.position(sim, [], x.side, false, x).id);
+      return;
+    }
+    const keys = [...sim.legal(x).keys()];
+    const { children } = graph.position(sim, keys, x.side, false, x);
+    for (const [i, edge] of [...sim.legal(x).values()].entries()) {
+      const y = sim.step(x, edge);
+      expect(children[i], keys[i]).toBe(graph.position(sim, [], y.side, false, y).id);
+      visit(y, left - Number(y.side !== x.side));
+    }
+  }
+  visit(sim.root, 2);
+  expect(expected.size).toBe(292);
+  expect(actual).toEqual(expected);
+});
+
+it("enumerates every partial allocation and continues over a page boundary", async () => {
+  const { graph, sim } = await fixedGraph();
+  const x = sim.step(sim.root, sim.legal(sim.root).get("end-action-phase")!);
+  x.funds[1] = 22;
+  const { id } = graph.position(sim, [], 1, false, x);
+  const ids = new Set<number>();
+  for (const page of graph.pages(id)) {
+    for (let i = 0; i < page.length; i += 2) {
+      expect(page[i + 1]).toBe(1);
+      ids.add(page[i]!);
+    }
+  }
+  expect(ids.size).toBe(276); // C(22 + 2, 2), including saving all 22
+});
+
+it("preserves sparse, mixed and full outcome pages across duplicate arrivals", () => {
+  const ends = new IdSet();
+  const ids = Array.from({ length: 256 }, (_, i) => (i * 73) % 256);
+  const expected = new Set<number>();
+  for (const id of [0xffffffff, 511, 256, 1024, ...ids, ...ids]) {
+    expect(ends.add(id)).toBe(!expected.has(id));
+    expected.add(id);
+    expect(ends.size).toBe(expected.size);
+    expect(new Set(ends)).toEqual(expected);
+  }
+});
+
+it("preserves wide signed troops and counters on empty cells in the packed pool", async () => {
+  const { graph, sim } = await fixedGraph();
+  const x = sim.root;
+  graph.position(sim, []);
+  expect(graph.metrics().cellBytes).toBe(7);
+  x.t.a[0] = 999999;
+  x.t.a[80] = -999999;
+  x.t.counter[40] = 6;
+  const id = graph.position(sim, []).id;
+  x.t.counter[40] = 0;
+  expect(graph.position(sim, []).id).not.toBe(id);
+  x.t.counter[40] = 6;
+  expect(graph.position(sim, []).id).toBe(id);
+});
+
+it("matches unpruned attacks, counters and automatic stops for each first command", async () => {
+  const { graph, sim } = await fixedGraph();
+  const root = sim.root;
+  root.funds[1] = 0;
+  root.t.a[1] = -3;
+  root.t.a[7] = -3;
+  root.t.a[40] = 1;
+  const legal = sim.legal(root);
+  const { children } = graph.position(sim, [...legal.keys()]);
+  for (const [i, edge] of [...legal.values()].entries()) {
+    const expected = new Set<number>(), actual = new Set<number>();
+    function visit(x: typeof root): number {
+      if (x.winner || x.side !== root.side) {
+        expected.add(graph.position(sim, [], x.side, false, x).id);
+        return x.winner;
+      }
+      return Math.max(...[...sim.legal(x).values()].map(m => visit(sim.step(x, m))));
+    }
+    function collect(id: number) {
+      for (const page of graph.pages(id)) {
+        for (let j = 0; j < page.length; j += 2) {
+          if (page[j + 1]) actual.add(page[j]!);
+          else collect(page[j]!);
+        }
+      }
+    }
+    const value = visit(sim.step(root, edge));
+    const id = children[i]!;
+    expect(graph.evaluate(id, 1, 1000)).toBe(value);
+    collect(id);
+    expect(actual).toEqual(expected);
+  }
+  expect(graph.metrics().diamonds).toBeGreaterThan(0);
+});
+
+it("resumes inside an action pair page and emits each commuting pair once", async () => {
+  const { graph, sim } = await fixedGraph();
+  for (const i of [20, 24, 56, 60]) sim.root.t.a[i] = 1;
+  const { id } = graph.position(sim, []);
+  const pages = [...graph.pages(id)];
+  expect(pages.length).toBeGreaterThan(1);
+  const actual = pages.flatMap(page => [...page.filter((_, i) => !(i % 2))]);
+  const expected = new Set<number>();
+  for (const edge of sim.legal(sim.root).values()) {
+    const x = sim.step(sim.root, edge);
+    const targets = x.phase === "action" ? [...sim.legal(x).values()].map(e => sim.step(x, e)) : [x];
+    for (const y of targets) expected.add(graph.position(sim, [], y.side, false, y).id);
+  }
+  expect(new Set(actual)).toEqual(expected);
+  expect(actual.length).toBe(expected.size);
 });

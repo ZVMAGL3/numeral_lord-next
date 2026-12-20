@@ -1778,42 +1778,7 @@ pub extern "C" fn io() -> *mut i32 {
 #[no_mangle]
 pub extern "C" fn search() -> usize {
     let data = unsafe { std::slice::from_raw_parts(io(), SIZE) }.to_vec();
-    let mut b = Board {
-        a: [0; N],
-        power: 0,
-        spent: 0,
-        counter: [0; N],
-    };
-    let mut map = Map {
-        adj: std::array::from_fn(|_| vec![]),
-        land: 0,
-        sea: 0,
-        hubs: 0,
-    };
-    let mut pos = 11;
-    for i in 0..N {
-        let flags = data[pos + 1];
-        b.a[i] = data[pos];
-        b.counter[i] = data[pos + 2] as u8;
-        for (k, set) in [
-            &mut b.power,
-            &mut b.spent,
-            &mut map.land,
-            &mut map.sea,
-            &mut map.hubs,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if flags & (1 << k) != 0 {
-                *set |= bit(i)
-            }
-        }
-        let len = data[pos + 3] as usize;
-        pos += 4;
-        map.adj[i] = data[pos..pos + len].iter().map(|&j| j as usize).collect();
-        pos += len;
-    }
+    let (map, b, pos) = decode(&data);
     let root = Root {
         action: data[0] != 0,
         pass: data[1] != 0,
@@ -1963,4 +1928,45 @@ pub extern "C" fn search() -> usize {
     }
     unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), io(), out.len()) }
     out.len()
+}
+
+mod exact;
+fn decode(data: &[i32]) -> (Map, Board, usize) {
+    let mut b = Board {
+        a: [0; N],
+        power: 0,
+        spent: 0,
+        counter: [0; N],
+    };
+    let mut map = Map {
+        adj: std::array::from_fn(|_| vec![]),
+        land: 0,
+        sea: 0,
+        hubs: 0,
+    };
+    let mut pos = 11;
+    for i in 0..N {
+        let flags = data[pos + 1];
+        b.a[i] = data[pos];
+        b.counter[i] = data[pos + 2] as u8;
+        for (k, set) in [
+            &mut b.power,
+            &mut b.spent,
+            &mut map.land,
+            &mut map.sea,
+            &mut map.hubs,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if flags & (1 << k) != 0 {
+                *set |= bit(i)
+            }
+        }
+        let len = data[pos + 3] as usize;
+        pos += 4;
+        map.adj[i] = data[pos..pos + len].iter().map(|&j| j as usize).collect();
+        pos += len;
+    }
+    (map, b, pos)
 }

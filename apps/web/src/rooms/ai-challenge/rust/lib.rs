@@ -1292,9 +1292,9 @@ impl Search {
         let n = &self.tree[id];
         let (b, s, f) = (n.b, n.s, n.f);
         let (budget, cap) = if id == 0 {
-            (3200, if self.progressive { 128 } else { 7 })
+            (3200, if self.progressive { 48 } else { 7 })
         } else if n.reply {
-            (1600, if self.progressive { 24 } else { 3 })
+            (1600, if self.progressive { 12 } else { 3 })
         } else {
             (240.max(f * 20), self.width)
         };
@@ -1412,7 +1412,7 @@ impl Search {
         }
         let (b, s, f) = (n.b, n.s, n.f);
         let (start, step) = if id == 0 {
-            (4, 1)
+            (4, 2)
         } else if n.reply {
             (5, 1)
         } else {

@@ -94,7 +94,7 @@ export class AnalysisPanel{
   const {state:s,data,selected,label}=this
   this.toggle.setAttribute('aria-pressed',String(this.continuous))
   this.toggle.textContent=this.continuous?'∞ 持续分析':'快速分析'
-  this.toggle.title=this.continuous?'切换为按去重分支数分析':'切换为持续分析'
+  this.toggle.title=this.continuous?'切换为快速分析':'切换为持续分析'
   this.pause.hidden=!this.continuous
   this.pause.textContent=this.paused?'继续':'暂停'
   const endButton=document.getElementById('end'),alert=document.getElementById('cutAlert')
@@ -103,19 +103,19 @@ export class AnalysisPanel{
    if(alert)alert.hidden=true
   }
   if(this.failed)return
-  if(!s||!data){this.board.badges([]);label.title='';label.textContent='正在分析分支…';return}
+  if(!s||!data){this.board.badges([]);label.title='';label.textContent='正在分析…';return}
   const groups=new Map()
   const details=[]
   const redActs=s.players[s.turn.currentPlayerId].seat===1
   const format=v=>v==null?'…':pct(oddsPair(v,redActs).actor)
   let estimate
-  for(const {move:m,score,hint,ends,branchDepth,branchCount,groupDepth,groupCount} of data.rows){
-   const count=branchDepth>data.horizon?branchDepth+'层·'+branchCount+'支':ends?ends+'支':'—'
-   const groupLabel=groupDepth>data.horizon?groupDepth+'层·'+groupCount+'支':groupCount?groupCount+'支':'—'
+  for(const {move:m,score,hint,branchCount,groupCount} of data.rows){
+   const count=branchCount||'—'
+   const groupLabel=groupCount||'—'
    const from=m.unitId?s.units[m.unitId].cellId:'结束阶段'
    const dest=m.destinationId??m.targetId
    const pair=oddsPair(score,redActs)
-   details.push(from+(dest?' → '+dest:'')+'　'+(pair?'红 '+pct(pair.red)+' / 绿 '+pct(pair.green):'…')+'　'+(ends||'—')+' 支'+(branchDepth>data.horizon?'　子分支 '+count:''))
+   details.push(from+(dest?' → '+dest:'')+'　'+(pair?'红 '+pct(pair.red)+' / 绿 '+pct(pair.green):'…')+'　'+count)
    if(!m.unitId){if(!endButton.disabled)estimate=format(score)+" · "+count;continue}
    if(selected&&selected!==m.unitId)continue
    const id=selected?(m.destinationId??m.targetId??s.units[m.unitId].cellId):s.units[m.unitId].cellId
@@ -134,9 +134,9 @@ export class AnalysisPanel{
   const status=data.solved?'全部终局':this.paused?'已暂停':this.continuous?'穷举中':'快速分析'
   const progress=data.depth?data.depth+' 层已穷举':data.horizon+' 层计算中'
   const line1=side+'方 · '+progress+' · '+status
-  const line2='第 '+data.horizon+' 层去重 '+data.unique.toLocaleString()+' 支'+(data.deeper?' · 第 '+data.deeper+' 层已发现 '+data.deeperUnique.toLocaleString()+' 支':'')+' · 已完成 '+data.cursor+'/'+data.total+' 个首步'+(!this.continuous&&!data.solved?' · 点击加搜':'')
+  const line2='去重结局 '+data.unique.toLocaleString()+(data.deeper?' · 深层已发现 '+data.deeperUnique.toLocaleString():'')+' · 已完成 '+data.cursor+'/'+data.total+' 个首步'+(!this.continuous&&!data.solved?' · 点击加搜':'')
   const summary=line1+'\n'+line2
   if(label.textContent!==summary)label.textContent=summary
-  label.title='每层为一方行动及增援。分支按本层已到达的不同局面和提前终局计数，各层独立计数。标有层数的走法显示该分支最深一层已发现的结局，完整层胜率不受局部加深影响。相同结局在各走法内分别计一次，在总数中只计一次。胜率使用最近完整层的双方最优兵力比估计，未经实战校准。首层只显示已算完的走法。— 表示尚未到达结局。\n'+details.join('\n')
+  label.title='每层为一方行动及增援。棋盘下排显示各走法在其最深一层已发现的不同结局数，包含提前终局。各层独立计数。相同结局在各走法内分别计一次，在总数中只计一次。胜率使用最近完整层的双方最优兵力比估计，未经实战校准。首层只显示已算完的走法。— 表示尚未到达结局。\n'+details.join('\n')
  }
 }

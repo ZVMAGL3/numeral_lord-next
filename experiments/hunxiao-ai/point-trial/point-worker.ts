@@ -27,6 +27,7 @@ function odds(v,depth){
  const a=(1+v)*(depth%2?1/ratio:ratio)
  return a/(a+1-v)
 }
+const capacity=150000
 class Arena{
  states=new Map()
  constructor(sim){this.sim=sim;this.root=this.intern(sim.root)}
@@ -103,7 +104,7 @@ class Layer{
      row.done=true;row.value=result.value;row.seen.clear();this.pending--;break
     }
    }
-  }while(this.pending&&performance.now()<until&&this.arena.states.size<150000)
+  }while(this.pending&&performance.now()<until&&this.arena.states.size<capacity)
  }
 }
 
@@ -117,7 +118,7 @@ function open(data){
  const moves=getLegalIntents(state,terrain,units).map(move=>({move,k:sim.key(state,move)}))
  const parent=history.get(parentKey)
  let arena,root,depth=1
- if(parent&&sameActor&&move){
+ if(parent&&sameActor&&move&&parent.arena.states.size<capacity){
   const prior=parent.moves.find(m=>JSON.stringify(m.move)===JSON.stringify(move))
   if(prior){
    const reached=parent.arena.follow(parent.root,prior.k)
@@ -128,15 +129,44 @@ function open(data){
  }
  if(!arena){arena=new Arena(sim);root=arena.root}
  const session={arena,root,moves,layer:new Layer(arena,root,moves,depth),key,depth:0}
+ // Replay only cached edges for a paused child. This preserves the parent's
+ // discovered endpoints without generating or charging new moves.
+ if(parent&&arena===parent.arena){
+  for(const row of session.layer.rows){
+   const child=root.edges.get(row.k)
+   if(!child)continue
+   const stack=[[child,depth-Number(child.x.side!==root.x.side)]],seen=new Set()
+   while(stack.length){
+    const [n,left]=stack.pop()
+    if(!left||n.x.winner){
+     row.ends.add(n.id);row.group.add(n.id);session.layer.union.add(n.id)
+     continue
+    }
+    const mark=n.id*(depth+1)+left
+    if(seen.has(mark))continue
+    seen.add(mark)
+    for(const c of n.edges.values())stack.push([c,left-Number(c.x.side!==n.x.side)])
+   }
+  }
+  if(parent.depth){
+   const values=moves.map(({k})=>{
+    const n=root.edges.get(k)
+    if(!n)return null
+    const left=parent.depth-Number(n.x.side!==root.x.side)
+    return !left||n.x.winner?value(n.x):n.values.get(left)
+   })
+   if(values.every(Number.isFinite)){session.depth=parent.depth;session.values=values}
+  }
+ }
  history.set(key,session)
  // Bound inactive history, never trim candidates from an active traversal.
  while(history.size>12||new Set([...history.values()].map(s=>s.arena)).size>2)
   history.delete(history.keys().next().value)
  return session
 }
-function advance(run){
+function advance(run,next=false){
  const s=current
- if(run&&!s.layer.pending&&!s.finished){
+ if(next&&run&&!s.layer.pending&&!s.finished){
   const d=s.layer.depth
   s.layer=new Layer(s.arena,s.root,s.moves,d===1?2:d+2)
  }
@@ -147,7 +177,7 @@ function advance(run){
   s.values=l.rows.map(r=>r.value)
   s.finished=l.rows.every(r=>r.onlyTerminal)
  }
- s.full=!!l.pending&&s.arena.states.size>=150000
+ s.full=!!l.pending&&s.arena.states.size>=capacity
  const rows=l.rows.map((r,i)=>({
   move:r.move,ends:r.ends.size,group:r.group.size,
   score:odds(s.values?.[i]??(r.done?r.value:null),s.depth||l.depth)
@@ -158,11 +188,11 @@ function advance(run){
 }
 self.onmessage=async({data})=>{
  try{
-  if(data.more){if(data.epoch===epoch)advance(true);return}
+  if(data.more){if(data.epoch===epoch)advance(true,true);return}
   if(data.mode==='analysis'){
    epoch=data.epoch
    current=open(data)
-   advance(!data.paused||!current.layer.union.size&&!current.depth&&!!data.parentKey)
+   advance(!data.paused)
    return
   }
   const move=await chooseChallengeMove(data.state,terrain,true,5000)

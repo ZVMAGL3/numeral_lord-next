@@ -1,3 +1,4 @@
+import {expandLayer} from "./expand-layer.mjs"
 import {IdSet} from "../../../apps/web/src/rooms/ai-challenge/rust/id-set"
 import pointUrl from "../../../apps/web/src/rooms/ai-challenge/rust/point.wasm?url&inline"
 import {createGraph,firstDepth} from "../../../apps/web/src/rooms/ai-challenge/rust/graph"
@@ -61,7 +62,7 @@ class Counts{
 class Layer{
  delta=[]
  union=new IdSet()
- cursor=0
+ expanded=0
  constructor(arena,root,moves,depth,counts){
   this.counts=counts
   this.arena=arena;this.root=root;this.depth=depth
@@ -71,61 +72,40 @@ class Layer{
    if(child.id!==children[i])throw Error("Rust and simulation disagree on "+k)
    return {move,k,child,left:firstDepth(root.x,k,depth),onlyTerminal:true,ends:new IdSet(),totals:counts.rows.get(k)}
   })
-  this.pending=this.rows.length
-  this.statistics=this.collect()
+  this.pending=true
+  this.statistics=expandLayer(arena.graph,this.rows,depth,(row,id,terminal)=>{
+   if(!terminal)row.onlyTerminal=false
+   this.add(row,id)
+  })
  }
  add(row,id){
   row.ends.add(id)
   include(row.totals,this.counts,id)
   if(this.union.add(id))this.delta.push(id)
  }
- // Statistics never uses proof cutoffs. A single traversal propagates
- // only newly arrived first-move memberships at each (ID,horizon).
- *collect(){
-  const seen=new Map()
-  const stack=this.rows.map((r,i)=>[r.child.id,r.left,!!r.child.x.winner,1n<<BigInt(i),0])
-  while(stack.length){
-   let [id,left,terminal,mask,offset]=stack.pop()
-   yield
-   if(!offset){
-    const key=id*(this.depth+1)+left
-    const prior=seen.get(key)??0n
-    mask&=~prior
-    if(!mask)continue
-    seen.set(key,prior|mask)
-   }
-   if(terminal||!left){
-    for(let i=0;mask;i++,mask>>=1n)if(mask&1n){
-     const row=this.rows[i]
-     if(!terminal)row.onlyTerminal=false
-     this.add(row,id)
-    }
-    continue
-   }
-   const pages=offset||this.arena.graph.pages(id)
-   const {value:edges,done}=pages.next()
-   if(done)continue
-   if(edges.length===512)stack.push([id,left,false,mask,pages])
-   for(let i=0;i<edges.length;i+=2){
-    const tag=edges[i+1]
-    stack.push([edges[i],left-Number(tag===1),tag===2,mask,0])
-   }
-  }
- }
+ // Give all generation time to the shared frontier. Minimax only reads
+ // the fully generated layer, so a proof cannot steer or truncate it.
  step(ms){
   const until=performance.now()+ms
-  const solveUntil=until-ms/2
-  while(this.cursor<this.rows.length && performance.now()<solveUntil){
-   const r=this.rows[this.cursor]
-   const v=this.arena.graph.evaluate(r.child.id,r.left,Math.max(0,solveUntil-performance.now()))
-   if(!Number.isFinite(v))break
-   r.child.values.set(r.left,v)
-   r.value=v;r.done=true;this.cursor++
+  while(!this.counted&&performance.now()<until){
+   const page=this.statistics.next()
+   this.counted=page.done
+   if(page.value)this.expanded++
   }
-  while(!this.counted&&performance.now()<until)this.counted=this.statistics.next().done
-  this.pending=Math.max(this.rows.length-this.cursor,this.counted?0:1)
+  if(!this.counted)return
+  for(const r of this.rows){
+   if(r.done)continue
+   const remaining=until-performance.now()
+   if(remaining<=0)return
+   const v=this.arena.graph.evaluate(r.child.id,r.left,remaining)
+   if(!Number.isFinite(v))return
+   r.child.values.set(r.left,v)
+   r.value=v;r.done=true
+  }
+  this.pending=false
  }
 }
+
 const history=new Map()
 let current,epoch
 // Follow the graph, including unplayed paths. Distinct incoming edges must
@@ -221,7 +201,7 @@ function open(data){
    const reached=parent.arena.follow(parent.root,prior.k)
    if(matches(reached.x,sim.root)){
     const flip=Number(parent.root.x.side!==reached.x.side)
-    arena=parent.arena;root=reached;depth=Math.max(1,parent.layer.depth-flip);turn=parent.turn+flip
+    arena=parent.arena;root=reached;turn=parent.turn+flip
     route=[...parent.route,{node:parent.root,k:prior.k}]
     const path=route.map(entry=>entry.k)
     for(let i=0;i+1<route.length;i++)connectOrders(arena,route[i].node,path.slice(i),root)
@@ -302,8 +282,10 @@ function advance(run,next=false){
  const l=s.layer
  if(run&&l.pending)l.step(80)
  if(!l.pending){
-  s.analysis.depth=l.depth
-  s.analysis.values=l.rows.map(r=>r.value)
+  if(l.depth>=s.depth){
+   s.analysis.depth=l.depth
+   s.analysis.values=l.rows.map(r=>r.value)
+  }
   s.analysis.finished=l.rows.every(r=>r.onlyTerminal)
  }
  const changed=propagate(s)
@@ -312,14 +294,14 @@ function advance(run,next=false){
 function snapshot(s){
  const l=s.layer
  const rows=l.rows.map((r,i)=>{
-  const v=s.values?.[i]??(r.done?r.value:null)
+  const v=r.done&&l.depth>=s.depth?r.value:s.values?.[i]
   return {move:s.moves[i].move,ends:r.ends.size,branchCount:r.totals.ends.size,groupCount:r.totals.group.size,
    score:v ? (1+v*s.root.x.side)/2 : null}
  })
  return {key:s.key,rows,depth:s.depth,horizon:l.depth,
   layerUnique:l.union.size,
   complete:!l.pending,solved:s.finished,
-  cursor:rows.length-l.pending,total:rows.length,unique:s.counts.union.size}
+  expanded:l.expanded,counted:!!l.counted,unique:s.counts.union.size}
 }
 self.onmessage=async({data})=>{
  try{

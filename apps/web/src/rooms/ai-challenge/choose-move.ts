@@ -34,6 +34,8 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
   const branch = createCommandCursor(state, terrains, coreUnitCatalog, coreMatchConditionCatalog);
   const legal = branch.legal();
   if (legal.length <= 1) return legal[0];
+  if (points && maxTime < 100 && state.turn.phase === "reinforcement")
+    return legal.find(m => m.type === "reinforce-unit") ?? legal[0];
   if (maxTime < 100) return legal.find(m => m.type === "end-action-phase" || m.type === "end-reinforcement-phase") ?? legal[0];
 
   const team = state.players[state.turn.currentPlayerId]?.teamId;
@@ -60,7 +62,7 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
     ...(allowedRootKeys ? { allowedRootKeys } : {}),
     ...(!points ? { rootHints } : {})
   });
-  const fallback = () => points ? intents[0] : genericSearch(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, { ...options(), maxNodes: 2400 });
+  const fallback = () => points ? (intents.find(m => m.type === "reinforce-unit") ?? intents[0]) : genericSearch(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, { ...options(), maxNodes: 2400 });
   if (state.board.columns !== BOARD_COLUMNS || state.board.rows !== BOARD_ROWS) return fallback();
   for (const id of new Set(Object.values(state.cells).map(cell => cell.terrainId))) {
     if (JSON.stringify(terrains[id]?.capabilities) !== JSON.stringify(coreTerrainCatalog[id]?.capabilities)) {

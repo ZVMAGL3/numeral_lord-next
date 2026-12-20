@@ -308,3 +308,18 @@ it("resumes inside an action pair page and emits each commuting pair once", asyn
   expect(new Set(actual)).toEqual(expected);
   expect(actual.length).toBe(expected.size);
 });
+
+it("spends a legal reinforcement even with no thinking time left", async () => {
+  const initial = createMatchFromMapCode(aiChallengeMap.code);
+  const move = getLegalIntents(initial, coreTerrainCatalog, coreUnitCatalog)
+    .find(m => m.type === "move-unit" && m.destinationId === "0,2")!;
+  const result = applyIntent(initial, move, "trial", coreTerrainCatalog, coreUnitCatalog, coreMatchConditionCatalog);
+  if (!result.accepted) throw new Error(result.error.code);
+  const state = result.state;
+  expect(state.turn.phase).toBe("reinforcement");
+  for (const ms of [0, 99, 500]) {
+    const choice = await chooseChallengeMove(state, coreTerrainCatalog, true, ms);
+    expect(choice?.type).toBe("reinforce-unit");
+    expect(getLegalIntents(state, coreTerrainCatalog, coreUnitCatalog)).toContainEqual(choice);
+  }
+});

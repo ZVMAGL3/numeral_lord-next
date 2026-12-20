@@ -131,11 +131,11 @@ export class AnalysisPanel{
   this.board.badges([...groups].map(([id,{score:v,hint,label:count}])=>({kind:'analysis',cellId:id,empty:!s.cells[id].unitId,active:v===best,color:v===best?0x79ebda:0xe3f2ff,text:(hint?"↗":"")+format(v)+"\n"+count})))
   const side=s.players[s.turn.currentPlayerId].seat===1?'红':'绿'
   const status=data.solved?'全部终局':this.paused?'已暂停':this.continuous?'穷举中':'快速分析'
-  const progress=data.depth?data.depth+' 层已穷举':data.horizon+' 层计算中'
+  const progress=data.complete?data.horizon+' 层已穷举':'第 '+data.horizon+' 层'+(data.counted?'求值中':'展开中')
   const line1=side+'方 · '+progress+' · '+status
-  const line2='累计去重 '+data.unique.toLocaleString()+' · 已完成 '+data.cursor+'/'+data.total+' 个首步'+(!this.continuous&&!data.solved?' · 点击加搜':'')
+  const line2='本层展开 '+data.expanded.toLocaleString()+' · 本层结局 '+data.layerUnique.toLocaleString()+' · 累计去重 '+data.unique.toLocaleString()+(!this.continuous&&!data.solved?' · 点击加搜':'')
   const summary=line1+'\n'+line2
   if(label.textContent!==summary)label.textContent=summary
-  label.title='每层为一方行动及增援。棋盘下排和顶部统计各深度已发现的结局并集，包含提前终局。不同深度到达同一局面也只计一次。相同结局在各走法内分别计一次，在总数中只计一次。必胜和必败仅显示已证明的结果。未知表示当前深度或时间内尚未证明胜负。— 表示尚未到达结局。\n'+details.join('\n')
+  label.title='每层为一方行动及增援。本层展开按局面和剩余层数去重，所有走法共享搜索进度。棋盘下排和顶部统计各深度已发现的结局并集，包含提前终局。不同深度到达同一局面也只计一次。相同结局在各走法内分别计一次，在总数中只计一次。必胜和必败仅显示已证明的结果。未知表示当前深度或时间内尚未证明胜负。— 表示尚未到达结局。\n'+details.join('\n')
  }
 }

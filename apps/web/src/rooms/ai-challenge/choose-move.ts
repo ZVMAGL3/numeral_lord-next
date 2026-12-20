@@ -36,10 +36,12 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
 
   const team = state.players[state.turn.currentPlayerId]?.teamId;
   const safe = [];
+  const checked = new Map<string, GameState>();
   for (const intent of legal) {
     const result = branch.pushIntent(intent, "ai-challenge-root");
     if (!result.accepted) continue;
     branch.pop();
+    checked.set(JSON.stringify(intent), result.state);
     const winners = result.state.result?.winningTeamIds;
     if (team && winners?.includes(team)) return intent;
     if (result.state.turn.phase !== "finished" || !winners?.length) safe.push(intent);
@@ -73,7 +75,7 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
           const [, from, to] = key.split("|");
           return sim.cells.findIndex(c => c === from) * sim.cells.length + sim.cells.findIndex(c => c === to);
         });
-        queue.prepare(state, terrains, { moves: codes, buys: [], winner: 1 });
+        queue.prepare(state, terrains, { moves: codes, buys: [], winner: 1 }, [], checked);
         const first = queue.take(state, terrains);
         if (first) return first;
       }
@@ -95,7 +97,7 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
   }
   try {
     const first = chooseAiIntent(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, {
-      ...options(), memory, onPlan: (plan: TurnPlan, alternatives) => queue.prepare(state, terrains, plan, alternatives)
+      ...options(), memory, legal: intents, onPlan: (plan: TurnPlan, alternatives) => queue.prepare(state, terrains, plan, alternatives, checked)
     });
     return queue.take(state, terrains) ?? first;
   } catch (error) {

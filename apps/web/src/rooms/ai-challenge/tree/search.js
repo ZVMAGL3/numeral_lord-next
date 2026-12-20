@@ -1,74 +1,68 @@
-import { powerCuts } from "@numeral-lord/game-core";
-function generate(t, sim, side, points, style, routes, cuts) {
+import { actionGraph } from "./action-graph.js";
+// Other stacks' purchases cannot change a row's threats or targets.
+// Generate its thresholds once per strength. Affordability is checked at pick time.
+function offersFor(t, base, side, points, style, row, { cuts, exposure, pressure }) {
   const { a, p } = t;
-  const { base, exposure, pressure } = sim;
-  const requests = new Map();
-  for (const row of routes) {
-    if (row.side !== side)
-      continue;
-    const { i, growth, hits, ports } = row;
-    const old = side * a[i];
-    let width = 0;
-    const resistance = Math.max(exposure[i], pressure[i]);
-    const severity = cuts[i];
-    const link = base[i] ? 48 : 5.4 + Math.min(18, severity * 4.6);
-    const danger = pressure[i] ? 1 : 0.58;
-    // Plans buy an entire threshold. Paying part of a defense does not
-    // prevent a capture. Likewise a unit needs enough to actually reach a target.
-    const offers = [];
-    function offer(count, value) { if (count > 0 && count <= points)
-      offers.push({ i, count, value: value / count }); }
-    if (old <= resistance) {
-      offer(resistance + 1 - old, link * danger * style.def);
-      if (base[i] && old < resistance && resistance + 1 - old > points)
-        offer(resistance - old, link * 0.86);
-      if (pressure[i] && old <= pressure[i] && pressure[i] < resistance)
-        offer(pressure[i] + 1 - old, link * 0.9);
-    }
-    const horizon = Math.min(6, points);
-    for (const { j, cost, distance } of hits)
-      if (base[j]) {
-        const capture = -side * a[j] + cost + 1 - old;
-        if (capture > 0 && capture <= points)
-          offer(capture, 36 * style.hit / (0.8 + distance * 0.2));
-      }
-    for (let x = 1; x <= horizon; x++) {
-      const strength = old + x;
-      const depth = strength - 1;
-      let gain = 0;
-      for (const { j, cost } of growth) {
-        if (cost !== depth)
-          continue;
-        const safe = exposure[j] === 0 ? 1 : 0.32;
-        gain = Math.max(gain, (base[j] ? 16 : 3.4) * safe / (1 + depth * 0.08));
-        if (x === 1)
-          width++;
-      }
-      let attack = 0;
-      for (const { j, cost, distance } of hits) {
-        const required = -side * a[j] + cost;
-        const value = (base[j] ? 26 : p[j] ? 6 : 2) / (1 + 0.14 * (distance - 1));
-        if (strength === required)
-          attack = Math.max(attack, value * 0.74);
-        if (strength === required + 1)
-          attack = Math.max(attack, value * 0.92);
-        if (strength > required + 1)
-          attack = Math.max(attack, 1.42);
-      }
-      let advance = 0;
-      for (const { cost } of ports)
-        if (cost === depth)
-          advance = 2.7;
-      const w = gain * style.grow;
-      const combat = attack * style.hit;
-      const bonus = x === 1 ? Math.min(3, width) * 0.22 : 0;
-      const soft = old <= resistance && strength <= resistance ? 0.38 : 1;
-      offer(x, soft * (Math.max(combat, w + advance) + 0.26 * Math.min(w, combat) + bonus + 0.3));
-    }
-    if (offers.length)
-      requests.set(i, offers);
+  const { i, growth, hits, ports } = row;
+  const old = side * a[i];
+  let width = 0;
+  const resistance = Math.max(exposure[i], pressure[i]);
+  const severity = cuts[i];
+  const link = base[i] ? 48 : 5.4 + Math.min(18, severity * 4.6);
+  const danger = pressure[i] ? 1 : 0.58;
+  // Plans buy an entire threshold. Paying part of a defense does not
+  // prevent a capture. Likewise a unit needs enough to actually reach a target.
+  const offers = [];
+  function offer(count, value, exact = false) { if (count > 0 && count <= points)
+    offers.push({ i, count, value: value / count, exact }); }
+  if (old <= resistance) {
+    offer(resistance + 1 - old, link * danger * style.def);
+    if (base[i] && old < resistance)
+      offer(resistance - old, link * 0.86, true);
+    if (pressure[i] && old <= pressure[i] && pressure[i] < resistance)
+      offer(pressure[i] + 1 - old, link * 0.9);
   }
-  return requests;
+  const horizon = Math.min(6, points);
+  for (const { j, cost, distance } of hits)
+    if (base[j]) {
+      const capture = -side * a[j] + cost + 1 - old;
+      if (capture > 0 && capture <= points)
+        offer(capture, 36 * style.hit / (0.8 + distance * 0.2));
+    }
+  for (let x = 1; x <= horizon; x++) {
+    const strength = old + x;
+    const depth = strength - 1;
+    let gain = 0;
+    for (const { j, cost } of growth) {
+      if (cost !== depth)
+        continue;
+      const safe = exposure[j] === 0 ? 1 : 0.32;
+      gain = Math.max(gain, (base[j] ? 16 : 3.4) * safe / (1 + depth * 0.08));
+      if (x === 1)
+        width++;
+    }
+    let attack = 0;
+    for (const { j, cost, distance } of hits) {
+      const required = -side * a[j] + cost;
+      const value = (base[j] ? 26 : p[j] ? 6 : 2) / (1 + 0.14 * (distance - 1));
+      if (strength === required)
+        attack = Math.max(attack, value * 0.74);
+      if (strength === required + 1)
+        attack = Math.max(attack, value * 0.92);
+      if (strength > required + 1)
+        attack = Math.max(attack, 1.42);
+    }
+    let advance = 0;
+    for (const { cost } of ports)
+      if (cost === depth)
+        advance = 2.7;
+    const w = gain * style.grow;
+    const combat = attack * style.hit;
+    const bonus = x === 1 ? Math.min(3, width) * 0.22 : 0;
+    const soft = old <= resistance && strength <= resistance ? 0.38 : 1;
+    offer(x, soft * (Math.max(combat, w + advance) + 0.26 * Math.min(w, combat) + bonus + 0.3));
+  }
+  return offers;
 }
 const profiles = [
   { grow: 1.05, hit: 1, def: 1 },
@@ -84,15 +78,19 @@ function allocate(t, sim, side, points, profile, limit, bias) {
     return { t: sim.renew(t), plan };
   // Buying changes friendly strengths only. Routes, enemy pressure and
   // the supply graph stay fixed for this entire allocation.
-  sim.threats(t, side);
-  const routes = sim.routes(t);
-  const cuts = powerCuts(sim, { t });
+  const context = sim.deployment(t, side);
+  const rows = context.routes;
+  const offers = [];
+  const initial = points;
   while (points && sim.valid(limit)) {
-    const requests = generate(next, sim, side, points, profile, routes, cuts);
     let pick = null, best = -1;
-    for (const [i, entries] of requests) {
+    for (const row of rows) {
+      const { i } = row;
+      const entries = offers[i] ??= offersFor(next, sim.base, side, initial, profile, row, context);
+      const bonus = (bias?.get(i) ?? 0) * 0.22;
       for (const item of entries) {
-        const value = item.value + (bias?.get(i) ?? 0) * 0.22;
+        if (item.count > points || (item.exact && item.count !== points)) continue;
+        const value = item.value + bonus;
         if (value > best) {
           best = value;
           pick = item;
@@ -102,39 +100,32 @@ function allocate(t, sim, side, points, profile, limit, bias) {
     if (!pick || sim.nodes + pick.count > limit)
       break;
     next = sim.charge(next, pick.i, side * pick.count);
+    offers[pick.i] = undefined;
     points -= pick.count;
     for (let k = 0; k < pick.count; k++)
       plan.push(pick.i);
   }
   return { t: sim.renew(next), plan };
 }
-function fingerprint(t) {
-  let x = 0, y = 0;
-  for (let i = 0; i < t.a.length; i++) {
-    x = Math.imul(x + 31, 16777619) ^ t.a[i];
-    y = Math.imul(y + 33, 73244475) ^ (t.spent[i] + t.counter[i] * 2);
-  }
-  return x + ',' + y;
-}
-function beamSearch(sim, t, side, limit, width, depth, rootFilter, order) {
-  let top = { t, score: sim.evaluate(t, side) * side, moves: [] };
+function beamSearch(sim, t, side, limit, width, depth, rootFilter, order, graph = actionGraph(sim, side)) {
+  let top = { t, score: graph.score(t), moves: [] };
   let active = [top];
   const lines = [top], seen = new Set();
   for (let d = 0; d < depth && active.length && sim.valid(limit); d++) {
     const layer = [];
     for (let h = 0; h < active.length; h++) {
       const row = active[h];
-      let moves = sim.actions(row.t, side);
+      let moves = graph.moves(row.t);
       if (!d && rootFilter) {
         moves = moves.filter(m => rootFilter.has(m.code)).sort((a, b) => b.priority - a.priority + (order.get(b.code) ?? 0) - (order.get(a.code) ?? 0));
       }
       const count = Math.min(moves.length, d === 0 && rootFilter ? 50 : Math.min(14, Math.ceil((limit - sim.nodes) / (active.length - h))));
       for (let k = 0; k < count && sim.valid(limit); k++) {
-        const m = moves[k], next = sim.apply(row.t, m.i, m.j), key = fingerprint(next);
-        if (seen.has(key))
+        const m = moves[k], next = graph.step(row.t, m);
+        if (seen.has(next))
           continue;
-        seen.add(key);
-        const score = sim.evaluate(next, side) * side - 0.018 * (d + 1);
+        seen.add(next);
+        const score = graph.score(next) - 0.018 * (d + 1);
         const line = { t: next, score, moves: row.moves.concat(m.code) };
         if (score < -900000) continue;
         if (score > top.score)
@@ -159,8 +150,9 @@ export function plans(sim, t, side, funds, limit, width, root) {
   // Finish a promising prefix even when the wide beam runs out of
   // budget. Otherwise a truncated layer implicitly passes with armies idle.
   const finishLimit = limit - reserve;
+  const graph = actionGraph(sim, side);
   const lines = action
-    ? beamSearch(sim, t, side, Math.floor(sim.nodes + (finishLimit - sim.nodes) * 0.65), width, root ? 24 : 12, root?.moves, root?.hints).lines
+    ? beamSearch(sim, t, side, Math.floor(sim.nodes + (finishLimit - sim.nodes) * 0.65), width, root ? 24 : 12, root?.moves, root?.hints, graph).lines
     : [{ t, score: 0, moves: [] }];
   const distinct = new Map();
   for (const line of lines) {
@@ -186,7 +178,7 @@ export function plans(sim, t, side, funds, limit, width, root) {
     for (const [key, line] of distinct) {
       const cap = sim.nodes + Math.floor((finishLimit - sim.nodes) / left--);
       if (!line.moves.length || !sim.valid(cap)) continue;
-      const tail = beamSearch(sim, line.t, side, cap, 1, 24).top;
+      const tail = beamSearch(sim, line.t, side, cap, 1, 24, undefined, undefined, graph).top;
       const moves = line.moves.concat(tail.moves);
       if (tail.score > 900000) return [{ t: tail.t, first: moves[0], moves, buys: [], winner: side }];
       distinct.set(key, { t: tail.t, moves });

@@ -112,3 +112,14 @@ it("advances to the actual action subtree and keeps shared visit counts", () => 
   expect(queue.take(play(buying, other), coreTerrainCatalog)).toEqual(other);
   expect(queue.stats().visits).toBe(3);
 });
+
+it("shares action edges and reinforcement analysis across competing turn plans", () => {
+  const state = createMatchFromMapCode(aiChallengeMap.code);
+  const totals: Record<string, number> = {};
+  chooseAiIntent(state, coreTerrainCatalog, coreUnitCatalog, coreMatchConditionCatalog, {
+    maxNodes: 12000, metrics: counts => Object.assign(totals, counts)
+  });
+  expect(totals.deploymentHits).toBeGreaterThan(0);
+  expect(totals.cutHits).toBeGreaterThan(0);
+  expect(totals.scoreHits).toBeGreaterThan(0);
+});

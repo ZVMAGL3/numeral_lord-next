@@ -1,7 +1,7 @@
 // Hunxiao planner for the standard two-seat, one-step roamer rules.
 // Signed stacks are relative to the root actor. Only the shared game engine
 // advances the actual match. A hypothetical turn has fresh per-cell counters.
-import { createRoamerBoard } from "@numeral-lord/game-core";
+import { createRoamerBoard, powerCuts } from "@numeral-lord/game-core";
 import { coreTerrainMod } from "@numeral-lord/core-content";
 import { aiIntentKey } from "../search.js";
 export { aiIntentKey };
@@ -11,11 +11,25 @@ export function planner(state, options = {}) {
   const q = new Int32Array(n);
   const fresh = () => new Int32Array(n);
   const budget = options.maxNodes ?? 2400, deadline = performance.now() + (options.maxTimeMs ?? Infinity);
+  const stats = { chargeHits: 0, edgeHits: 0, transpositions: 0, scoreHits: 0, deployments: 0, deploymentHits: 0,
+    cuts: 0, cutHits: 0, inferred: 0, inferenceHits: 0, expansionHits: 0 };
   let nodes = 0;
   function valid(limit) { return nodes < limit && performance.now() < deadline; }
+  // Alternative reinforcement profiles frequently share a purchase prefix.
+  // Cache the immutable transition, not the preference or remaining balance.
+  const purchases = new WeakMap();
   function charge(t, i, add = 1) {
+    let row = purchases.get(t);
+    if (!row) purchases.set(t, row = new Map());
+    const key = add * n + i;
+    if (row.has(key)) {
+      stats.chargeHits += Math.abs(add);
+      return row.get(key);
+    }
     nodes += Math.abs(add);
-    return board.charge(t, i, add);
+    const after = board.charge(t, i, add);
+    row.set(key, after);
+    return after;
   }
   function apply(t, i, j) {
     nodes++;
@@ -46,15 +60,16 @@ export function planner(state, options = {}) {
   }
   // Find ingress and expansion paths once per board. Thresholds account
   // for leaving troops behind, sea exits, unpowered final moves and zones.
-  const targets = fresh(), extend = fresh(), debt = fresh(), front = fresh();
+  const debt = fresh(), front = fresh();
   const exposure = fresh(), pressure = fresh(), risk = fresh();
-  function routes(t) {
+  function routes(t, onlySide) {
     const { a, p } = t;
     const rows = [];
     for (let start = 0; start < n; start++) {
       if (!a[start] || !p[start])
         continue;
       const side = Math.sign(a[start]);
+      if (onlySide && side !== onlySide) continue;
       let size = 1;
       q[0] = start;
       debt.fill(-1);
@@ -183,5 +198,32 @@ export function planner(state, options = {}) {
     }
     return score;
   }
-  return { root, valid, charge, renew, apply, code, actions, evaluate, routes, threats, exposure, pressure, risk, n, adj, land, base, sea, idx, budget, get nodes() { return nodes; } };
+  // Charging and renewing preserve the same power array and occupancy.
+  // Other transitions create a fresh array. Threats additionally depend on
+  // enemy strengths, so only share them within one friendly buying phase.
+  const cutsByGrid = new WeakMap(), contexts = new WeakMap();
+  function cuts(t) {
+    if (cutsByGrid.has(t.p)) {
+      stats.cutHits++;
+      return cutsByGrid.get(t.p);
+    }
+    stats.cuts++;
+    const value = powerCuts({ adj, base }, { t });
+    cutsByGrid.set(t.p, value);
+    return value;
+  }
+  function deployment(t, side) {
+    const prior = contexts.get(t.p);
+    if (prior?.side === side && prior.enemy.every((v, i) => v === Math.min(0, t.a[i] * side))) {
+      stats.deploymentHits++;
+      return prior;
+    }
+    stats.deployments++;
+    threats(t, side);
+    const context = { side, enemy: t.a.map(v => Math.min(0, side * v)), routes: routes(t, side),
+      cuts: cuts(t), pressure: pressure.slice(), exposure: exposure.slice() };
+    contexts.set(t.p, context);
+    return context;
+  }
+  return { root, stats, cuts, deployment, valid, charge, renew, apply, code, actions, evaluate, routes, threats, exposure, pressure, risk, n, adj, land, base, sea, idx, budget, get nodes() { return nodes; } };
 }

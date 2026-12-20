@@ -3,19 +3,35 @@ import weights from "./turn-net.json";
 import { getLegalIntents } from "@numeral-lord/game-core";
 import { planner, aiIntentKey } from "./planner.js";
 import { plans } from "./search.js";
-import { features } from "./features.js";
 import { predict } from "./predict.js";
 import models from "./value.json";
 
 export { aiIntentKey };
 
-// Values are always from the starting player's perspective. Keep terminal
-// outcomes outside the range of both the model and the material estimate.
-function evaluate(sim, plan, actor) {
-  if (plan.winner) return plan.winner;
-  const learned = actor * (2 * predict(models, features(sim, plan.t, actor)) - 1);
-  const material = Math.tanh(sim.evaluate(plan.t, actor) / 55);
-  return 0.99 * (0.55 * learned + 0.45 * material);
+// Only fresh handoffs are shared across paths. The signed board determines
+// supply. No counter or exhaustion survives, and model inputs exclude cash.
+// Path-dependent visits, root policy hints and exploration stay on edges.
+function assessment(sim, plan, mover, net) {
+  if (plan.winner) return { x: [], value: plan.winner, policy: 0, estimate: plan.winner };
+  const key = mover + "/" + plan.t.a.join(",");
+  const prior = sim.assessments.get(key);
+  if (prior) {
+    sim.stats.inferenceHits++;
+    return prior;
+  }
+  sim.stats.inferred++;
+  const x = encodePlan(sim, plan.t, mover);
+  const model = infer(net, x);
+  // The original evaluator expects the same two 14-element rows in reverse.
+  const opponent = x.slice(14, 28).concat(x.slice(0, 14));
+  const learned = -mover * (2 * predict(models, opponent) - 1);
+  const material = Math.tanh(sim.evaluate(plan.t, -mover) / 55);
+  const estimate = 0.99 * (0.55 * learned + 0.45 * material);
+  const value = net ? 0.8 * estimate + 0.2 * mover * model.value : estimate;
+  const result = { x, value, estimate, policy: model.policy };
+  if (sim.assessments.size >= 1024) sim.assessments.delete(sim.assessments.keys().next().value);
+  sim.assessments.set(key, result);
+  return result;
 }
 
 function income(t, side) {
@@ -29,11 +45,8 @@ function income(t, side) {
 // A child represents a handoff, so its side is the next decision maker.
 function children(sim, candidates, mover, net, hints) {
   const kids = candidates.map(plan => {
-    const x = encodePlan(sim, plan.t, mover);
-    const model = infer(net, x);
-    const estimate = evaluate(sim, plan, -mover);
-    const value = plan.winner || (net ? 0.8 * estimate + 0.2 * mover * model.value : estimate);
-    const prior = model.policy + 2 * mover * estimate + (hints?.get(plan.first) ?? 0) * 0.4;
+    const { x, value, policy, estimate } = assessment(sim, plan, mover, net);
+    const prior = policy + 2 * mover * estimate + (hints?.get(plan.first) ?? 0) * 0.4;
     return { ...plan, x, value, prior, side: -mover, n: 0, sum: 0, kids: null };
   });
   const peak = Math.max(...kids.map(k => k.prior));
@@ -47,7 +60,7 @@ function children(sim, candidates, mover, net, hints) {
 // nodes retain the mover's sign. Only a completed turn changes perspective.
 function indexTurns(parent) {
   if (parent.prefix) return parent.prefix;
-  const root = { children: new Map(), n: 0, sum: 0, prior: 0, plans: [] };
+  const root = { children: new Map(), n: 0, sum: 0, prior: 0, plans: parent.kids };
   for (const plan of parent.kids) {
     const codes = [...plan.moves, -1, ...plan.buys.map(i => -2 - i)];
     let node = root;
@@ -71,6 +84,10 @@ function select(parent, prefixes) {
   while (!node.leaf) {
     let best = -Infinity, selected;
     for (const k of node.children.values()) {
+      // A forced loss needs no further allocation once a live alternative
+      // exists. Keep its recorded score on this edge for reporting.
+      if (k.plans.every(p => p.winner === -parent.side) &&
+          node.plans.some(p => p.winner !== -parent.side)) continue;
       const q = k.n ? k.sum / k.n : k.plans[0].value;
       const prior = k.prior / (node.prior || 1);
       const score = k.plans.some(p => !p.n) ? 10 + prior :
@@ -85,7 +102,7 @@ function select(parent, prefixes) {
 
 export function chooseAiIntent(state, terrains, units, conditions, options = {}) {
   const sim = planner(state, options);
-  const legal = getLegalIntents(state, terrains, units)
+  const legal = (options.legal ?? getLegalIntents(state, terrains, units))
     .filter(m => !options.allowedRootKeys || options.allowedRootKeys.has(aiIntentKey(m)));
   if (legal.length < 2) return legal[0];
   const moves = new Map(legal.map(m => [sim.code(m), m]));
@@ -102,28 +119,34 @@ export function chooseAiIntent(state, terrains, units, conditions, options = {})
   memory?.delete(actor);
   // A turn macro has a fresh counter/exhaustion state after handoff.
   // Only reuse the same player's perspective after both sides spent their funds.
-  const reused = prior && prior.signature === signature && prior.round + 1 === state.turn.round &&
+  const net = options.net === undefined ? weights : options.net;
+  const compatible = prior && prior.signature === signature && prior.net === net && prior.round + 1 === state.turn.round;
+  sim.assessments = compatible ? prior.assessments : new Map();
+  const reused = compatible &&
     action && !bank && funds === income(sim.root, 1) && !sim.root.spent.some(Boolean) &&
     !sim.root.counter.some(Boolean) && prior.replies.find(k =>
       !k.winner && k.t.a.every((v, i) => v === sim.root.a[i]));
+  sim.stats.reusedVisits = reused?.n ?? 0;
   const roots = plans(sim, sim.root, 1, funds, Math.floor(budget * (action ? 0.31 : 0.22)),
     5, { action, moves, hints });
   if (!roots.length) {
     const fallback = [...moves.keys()].sort((a, b) => hints.get(b) - hints.get(a))[0];
+    options.metrics?.(sim.stats);
     return moves.get(fallback);
   }
   function commit(plan, alternatives = [plan]) {
+    options.metrics?.(sim.stats);
+    const assessments = sim.assessments;
     const describe = k => ({ moves: k.moves, buys: k.buys, winner: k.winner === 1 ? 1 : 0,
       visits: k.n ?? 1, value: k.winner || (k.n ? k.sum / k.n : k.value ?? 0),
       finish: () => {
-        if (k.kids?.length) memory?.set(actor, { signature, round: state.turn.round, replies: k.kids });
+        if (k.kids?.length) memory?.set(actor, { signature, round: state.turn.round, net, assessments, replies: k.kids });
       } });
     options.onPlan?.(describe(plan), alternatives.filter(k => k !== plan && k.winner !== -1 && k.n).map(describe));
     return moves.get(plan.first);
   }
   if (roots[0].winner) return commit(roots[0]);
 
-  const net = options.net === undefined ? weights : options.net;
   const root = { side: 1, kids: children(sim, roots, 1, net, hints), n: 0, sum: 0 };
   if (reused) {
     // Merge exact successor boards, retaining statistics and descendants
@@ -151,6 +174,7 @@ export function chooseAiIntent(state, terrains, units, conditions, options = {})
   }
   const cache = new Map();
   for (let pass = 0; pass < 128 && sim.valid(budget); pass++) {
+    if (root.kids.every(k => k.winner === -1)) break;
     const path = [root], prefixes = [];
     let leaf = root;
     while (leaf.kids?.length && !leaf.winner && path.length <= 7) {
@@ -167,8 +191,9 @@ export function chooseAiIntent(state, terrains, units, conditions, options = {})
         const share = Math.floor(remaining / Math.max(1, root.kids.length - pass));
         const cap = Math.min(budget, sim.nodes + Math.min(share, 130 + 6 * points));
         variants = plans(sim, t, side, points, cap, 2);
-        if (variants.length) cache.set(key, variants);
-      }
+        // A partial expansion at a budget boundary is not authoritative.
+        if (variants.length && sim.valid(cap)) cache.set(key, variants);
+      } else sim.stats.expansionHits++;
       leaf.kids = children(sim, variants, side, net);
       if (leaf.kids.length) {
         if (leaf.kids[0].winner) leaf.winner = leaf.kids[0].winner;

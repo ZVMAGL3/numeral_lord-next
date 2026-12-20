@@ -44,7 +44,8 @@ export function createTurnQueue() {
     return next.intent;
   }
 
-  function prepare(state: GameState, terrains: TerrainCatalog, plan: TurnPlan, alternatives: TurnPlan[] = []) {
+  function prepare(state: GameState, terrains: TerrainCatalog, plan: TurnPlan, alternatives: TurnPlan[] = [],
+    checked?: ReadonlyMap<string, GameState>) {
     const root = node(state);
     const actor = state.turn.currentPlayerId;
     const cells = Object.values(state.cells).map(c => c.id);
@@ -57,9 +58,13 @@ export function createTurnQueue() {
         const key = JSON.stringify(intent);
         let child = at.children.get(key);
         if (!child) {
-          const result = applyIntent(before, intent, "plan-" + before.sequence, terrains, coreUnitCatalog, coreMatchConditionCatalog);
-          if (!result.accepted) return false;
-          child = { intent, node: node(result.state) };
+          let after = at === root ? checked?.get(key) : undefined;
+          if (!after) {
+            const result = applyIntent(before, intent, "plan-" + before.sequence, terrains, coreUnitCatalog, coreMatchConditionCatalog);
+            if (!result.accepted) return false;
+            after = result.state;
+          }
+          child = { intent, node: node(after) };
           at.children.set(key, child);
         }
         at = child.node;

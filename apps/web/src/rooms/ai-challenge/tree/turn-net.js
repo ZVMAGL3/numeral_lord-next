@@ -5,7 +5,7 @@ import { features } from "./features.js";
 // Include threatened downstream income and available force at enemy anchors.
 export function encodePlan(sim, t, side) {
   const x = features(sim, t, side);
-  const cuts = powerCuts(sim, { t });
+  const cuts = sim.cuts ? sim.cuts(t) : powerCuts(sim, { t });
   const { a, p } = t;
   for (const s of [side, -side]) {
     let loss = 0, mobile = 0, siege = 0, breach = 0;

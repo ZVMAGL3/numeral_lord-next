@@ -43,7 +43,7 @@ it("strikes with the supporting stack before risking the last anchor", async () 
     matchConditionIds: ["core/lose-all-survival-anchors", "core/last-team-standing"]
   });
   const team = state.players[state.turn.currentPlayerId]!.teamId;
-  for (const from of ["1,1", "0,0"]) {
+  for (const from of ["1,1", "0,0"] as const) {
     const move = await chooseChallengeMove(state, coreTerrainCatalog);
     expect(move).toEqual({ type: "attack-unit", unitId: state.cells[from]!.unitId, targetId: "1,0" });
     const result = applyIntent(state, move!, "strike-" + from, coreTerrainCatalog, coreUnitCatalog, coreMatchConditionCatalog);

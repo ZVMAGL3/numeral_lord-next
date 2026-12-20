@@ -125,7 +125,7 @@ export class AnalysisPanel{
   const best=Math.max(...(selected?[...groups.values()].map(g=>g.score):data.rows.map(r=>r.score)).filter(v=>v!=null))
   this.board.badges([...groups].map(([id,{score:v,hint,ends}])=>({kind:'analysis',cellId:id,empty:!s.cells[id].unitId,active:v===best,color:v===best?0x79ebda:0xe3f2ff,text:(hint?"↗":"")+format(v)+"\n"+(ends?ends+"支":"—")})))
   const side=s.players[s.turn.currentPlayerId].seat===1?'红':'绿'
-  const status=data.full?'内存保护暂停 · 本层未完成':data.solved?'全部终局':this.paused?'已暂停':this.continuous?'穷举中':'快速分析'
+  const status=data.solved?'全部终局':this.paused?'已暂停':this.continuous?'穷举中':'快速分析'
   const progress=data.depth?data.depth+' 层已穷举':data.horizon+' 层计算中'
   const line1=side+'方 · '+progress+' · '+status
   const line2='第 '+data.horizon+' 层去重 '+data.unique.toLocaleString()+' 支 · 已完成 '+data.cursor+'/'+data.total+' 个首步'+(!this.continuous&&!data.solved?' · 点击加搜':'')

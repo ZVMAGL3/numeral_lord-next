@@ -27,7 +27,6 @@ function odds(v,depth){
  const a=(1+v)*(depth%2?1/ratio:ratio)
  return a/(a+1-v)
 }
-const capacity=150000
 class Arena{
  states=new Map()
  constructor(sim){this.sim=sim;this.root=this.intern(sim.root)}
@@ -104,7 +103,7 @@ class Layer{
      row.done=true;row.value=result.value;row.seen.clear();this.pending--;break
     }
    }
-  }while(this.pending&&performance.now()<until&&this.arena.states.size<capacity)
+  }while(this.pending&&performance.now()<until)
  }
 }
 
@@ -118,7 +117,7 @@ function open(data){
  const moves=getLegalIntents(state,terrain,units).map(move=>({move,k:sim.key(state,move)}))
  const parent=history.get(parentKey)
  let arena,root,depth=1
- if(parent&&sameActor&&move&&parent.arena.states.size<capacity){
+ if(parent&&sameActor&&move){
   const prior=parent.moves.find(m=>JSON.stringify(m.move)===JSON.stringify(move))
   if(prior){
    const reached=parent.arena.follow(parent.root,prior.k)
@@ -171,19 +170,18 @@ function advance(run,next=false){
   s.layer=new Layer(s.arena,s.root,s.moves,d===1?2:d+2)
  }
  const l=s.layer
- if(run&&l.pending&&!s.full)l.step(80)
+ if(run&&l.pending)l.step(80)
  if(!l.pending){
   s.depth=l.depth
   s.values=l.rows.map(r=>r.value)
   s.finished=l.rows.every(r=>r.onlyTerminal)
  }
- s.full=!!l.pending&&s.arena.states.size>=capacity
  const rows=l.rows.map((r,i)=>({
   move:r.move,ends:r.ends.size,group:r.group.size,
   score:odds(s.values?.[i]??(r.done?r.value:null),s.depth||l.depth)
  }))
  self.postMessage({key:s.key,epoch,rows,depth:s.depth,horizon:l.depth,
-  complete:!l.pending,solved:s.finished||s.full,full:s.full,
+  complete:!l.pending,solved:s.finished,
   cursor:rows.length-l.pending,total:rows.length,unique:l.union.size})
 }
 self.onmessage=async({data})=>{

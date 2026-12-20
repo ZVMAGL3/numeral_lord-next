@@ -170,6 +170,17 @@ export function plans(sim, t, side, funds, limit, width, root) {
     if (!distinct.has(first)) distinct.set(first, line);
     if (distinct.size === width) break;
   }
+  // A useful prefix can lead to more than one attack sequence. Keep a
+  // bounded second continuation per opening, even before allocation.
+  const extended = new Set();
+  if (action && root) for (const line of lines) {
+    const first = line.moves[0];
+    const best = distinct.get(first);
+    if (!best || extended.has(first) || best.moves[1] === line.moves[1]) continue;
+    distinct.set(line, line);
+    extended.add(first);
+    if (extended.size >= 2) break;
+  }
   if (action) {
     let left = distinct.size;
     for (const [key, line] of distinct) {
@@ -177,7 +188,7 @@ export function plans(sim, t, side, funds, limit, width, root) {
       if (!line.moves.length || !sim.valid(cap)) continue;
       const tail = beamSearch(sim, line.t, side, cap, 1, 24).top;
       const moves = line.moves.concat(tail.moves);
-      if (tail.score > 900000) return [{ t: tail.t, first: key, moves, buys: [], winner: side }];
+      if (tail.score > 900000) return [{ t: tail.t, first: moves[0], moves, buys: [], winner: side }];
       distinct.set(key, { t: tail.t, moves });
     }
   }
@@ -195,7 +206,7 @@ export function plans(sim, t, side, funds, limit, width, root) {
       if (candidates.length >= width * 2 || !sim.valid(limit)) return candidates;
       const { t: next, plan } = allocate(line.t, sim, side, funds, style, limit, bias);
       if (plan.length !== funds) continue;
-      add(next, action ? key : plan.length ? plan[0] * (sim.n + 1) : -1, line.moves, plan);
+      add(next, action ? line.moves[0] ?? -1 : plan.length ? plan[0] * (sim.n + 1) : -1, line.moves, plan);
     }
     if (!funds) break;
   }

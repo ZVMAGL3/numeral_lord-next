@@ -89,3 +89,26 @@ it("retains the ordered turn across commands and drops a stale continuation", ()
   expect(queue.take({ ...step.state, sequence: 1000 }, coreTerrainCatalog)).toBeUndefined();
   expect(queue.take(step.state, coreTerrainCatalog)).toBeUndefined();
 });
+
+it("advances to the actual action subtree and keeps shared visit counts", () => {
+  const state = createMatchFromMapCode(aiChallengeMap.code);
+  const queue = createTurnQueue();
+  const funds = state.players[state.turn.currentPlayerId]!.reinforcementPoints;
+  const line = (index: number, visits: number) => ({
+    moves: [], buys: Array(funds).fill(index), winner: 0, visits
+  });
+  queue.prepare(state, coreTerrainCatalog, line(10, 3), [line(11, 7)]);
+  expect(queue.stats()).toEqual({ visits: 10, branches: 1 });
+  function play(before: typeof state, intent: NonNullable<ReturnType<typeof queue.take>>) {
+    const result = applyIntent(before, intent, "actual", coreTerrainCatalog, coreUnitCatalog, coreMatchConditionCatalog);
+    if (!result.accepted) throw new Error(result.error.code);
+    return result.state;
+  }
+  const buying = play(state, queue.take(state, coreTerrainCatalog)!);
+  const next = queue.take(buying, coreTerrainCatalog);
+  expect(queue.stats()).toEqual({ visits: 10, branches: 2 });
+  expect(next).toEqual({ type: "reinforce-unit", unitId: Object.values(state.cells)[11]!.unitId });
+  const other = { type: "reinforce-unit" as const, unitId: Object.values(state.cells)[10]!.unitId! };
+  expect(queue.take(play(buying, other), coreTerrainCatalog)).toEqual(other);
+  expect(queue.stats().visits).toBe(3);
+});

@@ -41,7 +41,7 @@ async function game({ seed, candidate, opponent, seat, training, baseline }) {
     // Identical randomized opening prefixes in both games of each seat pair.
     const opening = !training && state.sequence < seed % 5;
     const legal = opening ? getLegalIntents(state, terrains, units) : null;
-    options.onPlan = plan => queue.prepare(state, terrains, plan);
+    options.onPlan = (plan, alternatives) => queue.prepare(state, terrains, plan, alternatives);
     let m = legal ? legal[Math.floor(random() * legal.length)] : queue.take(state, terrains);
     if (!m) {
       const first = choose(state, terrains, units, conditions, options);

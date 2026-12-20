@@ -5,53 +5,98 @@ export interface TurnPlan {
   readonly moves: readonly number[];
   readonly buys: readonly number[];
   readonly winner: number;
+  readonly visits?: number;
+  readonly value?: number;
+  readonly finish?: () => void;
 }
 
-// Each worker owns one queue. Compile cell indices through the official
-// engine so split stacks, new unit IDs and automatic phase changes are real.
+interface Node {
+  state: GameState;
+  children: Map<string, { intent: GameIntent; node: Node }>;
+  visits: number;
+  sum: number;
+  finish?: () => void;
+}
+function node(state: GameState): Node {
+  return { state, children: new Map(), visits: 0, sum: 0 };
+}
+
+// Translate the compact search trie to official commands once per shared
+// prefix. Automatic phase changes need no extra command in this tree.
 export function createTurnQueue() {
-  let queue: { expected: string; intent: GameIntent }[] = [];
+  let current: Node | undefined;
   let catalog = "";
   function take(state: GameState, terrains: TerrainCatalog) {
-    const next = queue.shift();
-    if (next && next.expected === JSON.stringify(state) && catalog === JSON.stringify(terrains))
-      return next.intent;
-    queue = [];
-    return undefined;
+    if (!current || catalog !== JSON.stringify(terrains)) {
+      current = undefined;
+      return;
+    }
+    const actual = JSON.stringify(state);
+    if (JSON.stringify(current.state) !== actual) {
+      // A different legal sibling may have been executed by the caller.
+      current = [...current.children.values()].find(c => JSON.stringify(c.node.state) === actual)?.node;
+      if (!current) return;
+    }
+    const next = [...current.children.values()].filter(c => c.node.visits)
+      .sort((a, b) => b.node.visits - a.node.visits || b.node.sum - a.node.sum)[0];
+    if (!next) { current = undefined; return; }
+    if (next.node.finish) next.node.finish();
+    return next.intent;
   }
-  function prepare(state: GameState, terrains: TerrainCatalog, plan: TurnPlan) {
-    queue = [];
-    const pending: typeof queue = [];
+
+  function prepare(state: GameState, terrains: TerrainCatalog, plan: TurnPlan, alternatives: TurnPlan[] = []) {
+    const root = node(state);
     const actor = state.turn.currentPlayerId;
     const cells = Object.values(state.cells).map(c => c.id);
-    let current = state;
-    function add(intent: GameIntent) {
-      if (current.turn.currentPlayerId !== actor || current.result) return false;
-      const result = applyIntent(current, intent, "plan-" + current.sequence, terrains, coreUnitCatalog, coreMatchConditionCatalog);
-      if (!result.accepted) return false;
-      pending.push({ expected: JSON.stringify(current), intent });
-      current = result.state;
-      return true;
-    }
-    for (const code of plan.moves) {
-      const unitId = current.cells[cells[Math.floor(code / cells.length)]!]?.unitId;
-      const target = cells[code % cells.length];
-      if (!unitId || !target || !add(current.cells[target]?.unitId
-        ? { type: "attack-unit", unitId, targetId: target }
-        : { type: "move-unit", unitId, destinationId: target })) return;
-    }
-    if (plan.winner) {
-      if (!current.result?.winningTeamIds.includes(state.players[actor]!.teamId)) return;
-    } else {
-      if (current.turn.phase === "action" && !add({ type: "end-action-phase" })) return;
-      for (const index of plan.buys) {
-        const unitId = current.cells[cells[index]!]?.unitId;
-        if (!unitId || !add({ type: "reinforce-unit", unitId })) return;
+    function insert(line: TurnPlan) {
+      let at = root;
+      const path = [at];
+      function add(intent: GameIntent) {
+        const before = at.state;
+        if (before.turn.currentPlayerId !== actor || before.result) return false;
+        const key = JSON.stringify(intent);
+        let child = at.children.get(key);
+        if (!child) {
+          const result = applyIntent(before, intent, "plan-" + before.sequence, terrains, coreUnitCatalog, coreMatchConditionCatalog);
+          if (!result.accepted) return false;
+          child = { intent, node: node(result.state) };
+          at.children.set(key, child);
+        }
+        at = child.node;
+        path.push(at);
+        return true;
       }
-      if (current.turn.currentPlayerId === actor && !current.result && !add({ type: "end-reinforcement-phase" })) return;
+      for (const code of line.moves) {
+        const unitId = at.state.cells[cells[Math.floor(code / cells.length)]!]?.unitId;
+        const target = cells[code % cells.length];
+        if (!unitId || !target || !add(at.state.cells[target]?.unitId
+          ? { type: "attack-unit", unitId, targetId: target }
+          : { type: "move-unit", unitId, destinationId: target })) return;
+      }
+      if (line.winner) {
+        if (!at.state.result?.winningTeamIds.includes(state.players[actor]!.teamId)) return;
+      } else {
+        if (at.state.turn.phase === "action" && !add({ type: "end-action-phase" })) return;
+        for (const index of line.buys) {
+          const unitId = at.state.cells[cells[index]!]?.unitId;
+          if (!unitId || !add({ type: "reinforce-unit", unitId })) return;
+        }
+        if (at.state.turn.currentPlayerId === actor && !at.state.result && !add({ type: "end-reinforcement-phase" })) return;
+      }
+      if (line.finish) at.finish = line.finish;
+      const visits = Math.max(1, line.visits ?? 1);
+      for (const n of path) {
+        n.visits += visits;
+        n.sum += visits * (line.value ?? 0);
+      }
     }
+    insert(plan);
+    for (const other of alternatives) insert(other);
     catalog = JSON.stringify(terrains);
-    queue = pending;
+    current = root;
   }
-  return { take, prepare };
+  function stats() {
+    return { visits: current?.visits ?? 0, branches: current?.children.size ?? 0 };
+  }
+  return { take, prepare, stats };
 }

@@ -43,15 +43,44 @@ function children(sim, candidates, mover, net, hints) {
   return kids;
 }
 
-function select(parent) {
-  let best = -Infinity, selected;
-  for (const k of parent.kids) {
-    const q = k.n ? k.sum / k.n : k.value;
-    const score = !k.n ? 10 + k.prior :
-      parent.side * q + 1.55 * k.prior * Math.sqrt(parent.n + 1) / (1 + k.n);
-    if (score > best) { best = score; selected = k; }
+// Index the small candidate set by individual commands. Intermediate
+// nodes retain the mover's sign. Only a completed turn changes perspective.
+function indexTurns(parent) {
+  if (parent.prefix) return parent.prefix;
+  const root = { children: new Map(), n: 0, sum: 0, prior: 0, plans: [] };
+  for (const plan of parent.kids) {
+    const codes = [...plan.moves, -1, ...plan.buys.map(i => -2 - i)];
+    let node = root;
+    for (const code of codes) {
+      if (!node.children.has(code))
+        node.children.set(code, { children: new Map(), n: 0, sum: 0, prior: 0, plans: [] });
+      node = node.children.get(code);
+      node.n += plan.n;
+      node.sum += plan.sum;
+      node.prior += plan.prior;
+      node.plans.push(plan);
+    }
+    node.leaf = plan;
   }
-  return selected;
+  parent.prefix = root;
+  return root;
+}
+
+function select(parent, prefixes) {
+  let node = indexTurns(parent);
+  while (!node.leaf) {
+    let best = -Infinity, selected;
+    for (const k of node.children.values()) {
+      const q = k.n ? k.sum / k.n : k.plans[0].value;
+      const prior = k.prior / (node.prior || 1);
+      const score = k.plans.some(p => !p.n) ? 10 + prior :
+        parent.side * q + 1.55 * prior * Math.sqrt((node.n || parent.n) + 1) / (1 + k.n);
+      if (score > best) { best = score; selected = k; }
+    }
+    node = selected;
+    prefixes.push(node);
+  }
+  return node.leaf;
 }
 
 export function chooseAiIntent(state, terrains, units, conditions, options = {}) {
@@ -83,8 +112,13 @@ export function chooseAiIntent(state, terrains, units, conditions, options = {})
     const fallback = [...moves.keys()].sort((a, b) => hints.get(b) - hints.get(a))[0];
     return moves.get(fallback);
   }
-  function commit(plan) {
-    options.onPlan?.({ moves: plan.moves, buys: plan.buys, winner: plan.winner === 1 ? 1 : 0 });
+  function commit(plan, alternatives = [plan]) {
+    const describe = k => ({ moves: k.moves, buys: k.buys, winner: k.winner === 1 ? 1 : 0,
+      visits: k.n ?? 1, value: k.winner || (k.n ? k.sum / k.n : k.value ?? 0),
+      finish: () => {
+        if (k.kids?.length) memory?.set(actor, { signature, round: state.turn.round, replies: k.kids });
+      } });
+    options.onPlan?.(describe(plan), alternatives.filter(k => k !== plan && k.winner !== -1 && k.n).map(describe));
     return moves.get(plan.first);
   }
   if (roots[0].winner) return commit(roots[0]);
@@ -117,10 +151,10 @@ export function chooseAiIntent(state, terrains, units, conditions, options = {})
   }
   const cache = new Map();
   for (let pass = 0; pass < 128 && sim.valid(budget); pass++) {
-    const path = [root];
+    const path = [root], prefixes = [];
     let leaf = root;
     while (leaf.kids?.length && !leaf.winner && path.length <= 7) {
-      leaf = select(leaf);
+      leaf = select(leaf, prefixes);
       path.push(leaf);
     }
     if (!leaf.winner && !leaf.kids && path.length <= 7) {
@@ -138,12 +172,12 @@ export function chooseAiIntent(state, terrains, units, conditions, options = {})
       leaf.kids = children(sim, variants, side, net);
       if (leaf.kids.length) {
         if (leaf.kids[0].winner) leaf.winner = leaf.kids[0].winner;
-        leaf = select(leaf);
+        leaf = select(leaf, prefixes);
         path.push(leaf);
       }
     }
     const result = leaf.winner || leaf.value;
-    for (const node of path) {
+    for (const node of [...path, ...prefixes]) {
       node.n++;
       node.sum += result;
     }
@@ -159,7 +193,19 @@ export function chooseAiIntent(state, terrains, units, conditions, options = {})
     for (let i = 0; i < mass.length; i++)
       if ((draw -= mass[i]) < 0) { chosen = ranked[i]; break; }
   }
+  if (!options.random) {
+    // Aggregate visits for a shared action before resolving later choices.
+    let branch = indexTurns(root);
+    while (!branch.leaf) {
+      const choices = [...branch.children.values()].map(k => {
+        const valid = k.plans.filter(p => !p.winner && p.n);
+        return { k, n: valid.reduce((sum, p) => sum + p.n, 0), sum: valid.reduce((sum, p) => sum + p.sum, 0) };
+      }).filter(c => c.n);
+      if (!choices.length) break;
+      branch = choices.sort((a, b) => b.n - a.n || b.sum - a.sum)[0].k;
+    }
+    chosen = branch.leaf ?? chosen;
+  }
   options.record?.(ranked.map(k => ({ x: k.x, n: k.n, loss: k.winner === -1, played: k === chosen })));
-  if (chosen.kids?.length) memory?.set(actor, { signature, round: state.turn.round, replies: chosen.kids });
-  return commit(chosen);
+  return commit(chosen, options.random ? [chosen] : ranked);
 }

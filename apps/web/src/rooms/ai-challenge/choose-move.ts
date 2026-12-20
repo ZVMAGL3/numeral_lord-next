@@ -95,7 +95,7 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
   }
   try {
     const first = chooseAiIntent(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, {
-      ...options(), memory, onPlan: (plan: TurnPlan) => queue.prepare(state, terrains, plan)
+      ...options(), memory, onPlan: (plan: TurnPlan, alternatives) => queue.prepare(state, terrains, plan, alternatives)
     });
     return queue.take(state, terrains) ?? first;
   } catch (error) {

@@ -1,13 +1,11 @@
 // Shared by the broad beam and its narrower continuations for one actor,
 // one action phase and one fixed balance. Power follows from occupancy.
 // The hash only selects a bucket. Always verify all three dynamic arrays.
-function bucket(t, side) {
-  let h = 0, diff = 0;
+function bucket(t) {
+  let h = 0;
   for (let i = 0; i < t.a.length; i++) {
-    diff += t.a[i] + Math.sign(t.a[i]) * t.p[i];
     h = Math.imul(h ^ t.a[i], 16777619) + (t.spent[i] | t.counter[i] << 1);
   }
-  t.swing = side * diff;
   return h | 0;
 }
 
@@ -57,7 +55,7 @@ export function actionGraph(sim, side, pool = null) {
       }
       const out = pool ? sim.machine.slot(used) : undefined;
       const next = sim.apply(t, move.i, move.j, out);
-      const key = bucket(next, side);
+      const key = bucket(next);
       const head = states.get(key);
       for (let entry = head; entry; entry = entry.other) {
         if (equal(next, entry.t)) {
@@ -72,8 +70,7 @@ export function actionGraph(sim, side, pool = null) {
     score(t) {
       let value = values.get(t);
       if (value === undefined) {
-        value = sim.pointsOnly && t.swing !== undefined && sim.alive(t)
-          ? t.swing : sim.evaluate(t, side) * side;
+        value = sim.evaluate(t, side) * side;
         values.set(t, value);
       } else sim.stats.scoreHits++;
       return value;

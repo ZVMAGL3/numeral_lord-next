@@ -29,8 +29,6 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
     previous = "";
     const allowed = new Set(options.legal.map(m => sim.key(state, m)));
     const roots = [...sim.legal(sim.root)].filter(([key, m]) => allowed.has(key) && m.i !== undefined);
-    // Knapsack reconstruction visits stacks in descending index order.
-    if (phase === "reinforcement") roots.reverse();
     const order = roots
       .map(([, m]) => m.i! * n + (m.j ?? m.i!));
     const pass = allowed.has(phase === "action" ? "end-action-phase" : "end-reinforcement-phase");

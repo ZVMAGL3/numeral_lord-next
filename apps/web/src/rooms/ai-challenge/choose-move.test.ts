@@ -33,7 +33,7 @@ it("plays both seats and phases without loading neural policy weights", async ()
   }
 }, 20_000);
 
-it("uses the generic engine outside the standard rules", async () => {
+it("returns a legal command outside the standard rules", async () => {
   const root = createMatchFromMapCode(aiChallengeMap.code);
   const state = { ...root, settings: { ...root.settings, friendlyFire: true } };
   const intent = await chooseChallengeMove(state, coreTerrainCatalog, true, 500);

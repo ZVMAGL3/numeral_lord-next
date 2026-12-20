@@ -46,7 +46,7 @@ it("sees a second attack through the square vacated by a counterattack", () => {
 
 it("commutes independent powered expansions without mutating persistent handoffs", () => {
   const state = createMatchFromMapCode(JSON.stringify(map));
-  const sim = planner(state, { pointsOnly: true });
+  const sim = planner(state);
   const t = sim.root;
   for (let i = 0; i < sim.n; i++) if (t.a[i] > 0) t.a[i] = 3;
   const graph = actionGraph(sim, 1, sim.beginGraph());

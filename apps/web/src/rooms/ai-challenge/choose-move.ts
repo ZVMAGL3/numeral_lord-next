@@ -74,7 +74,7 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
     ...(allowedRootKeys ? { allowedRootKeys } : {}),
     ...(!points ? { rootHints } : {})
   });
-  const fallback = () => genericSearch(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, { ...options(), maxNodes: 2400 });
+  const fallback = () => points ? (queued ?? intents[0]) : genericSearch(state, terrains, coreUnitCatalog, coreMatchConditionCatalog, { ...options(), maxNodes: 2400 });
   if (state.board.columns !== BOARD_COLUMNS || state.board.rows !== BOARD_ROWS) return fallback();
   for (const id of new Set(Object.values(state.cells).map(cell => cell.terrainId))) {
     if (JSON.stringify(terrains[id]?.capabilities) !== JSON.stringify(coreTerrainCatalog[id]?.capabilities)) {

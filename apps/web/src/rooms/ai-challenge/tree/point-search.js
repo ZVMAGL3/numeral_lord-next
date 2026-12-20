@@ -1,5 +1,114 @@
-import { planner } from "./planner.js";
-import { plans } from "./search.js";
+import { createRoamerBoard } from "@numeral-lord/game-core";
+import { coreTerrainMod } from "@numeral-lord/core-content";
+import { turnMachine } from "./turn-machine.js";
+
+// Keep the fallback independent of the legacy policy and evaluation modules.
+function pointMachine(state, options) {
+  const board = createRoamerBoard(state, { patterns: coreTerrainMod.spatialPatterns, rules: coreTerrainMod.rules });
+  const stats = { chargeHits: 0 };
+  const machine = turnMachine(board, stats, options);
+  const code = m => {
+    if (!m.unitId) return -1;
+    const i = board.idx.get(state.units[m.unitId].cellId);
+    return i * board.n + (m.type === "reinforce-unit" ? i : board.idx.get(m.destinationId ?? m.targetId));
+  };
+  return { ...board, machine, stats, code, budget: options.maxNodes, valid: machine.valid,
+    get nodes() { return machine.nodes; } };
+}
+
+// Mirror Map::strike. A failed bounded probe yields no information.
+function assault(sim, t, side, limit) {
+  const bases = sim.hubs.filter(i => t.a[i] * side < 0);
+  if (bases.length !== 1) return;
+  const target = bases[0], ring = sim.adj[target];
+  const live = (b, i) => b.a[i] * side > b.p[i] && !b.spent[i];
+  if (!ring.some(i => live(t, i))) return;
+  const near = [...new Set([...ring, ...ring.flatMap(i => sim.adj[i])])].sort((a,b) => a-b);
+  let win;
+  const path = [];
+  function visit(b, moved) {
+    if (path.length >= 7) return;
+    for (const i of near) if (live(b, i)) for (const j of sim.adj[i]) {
+      if (!sim.valid(limit)) return;
+      const walk = !b.a[j];
+      if (walk ? moved || !ring.includes(j) || path.length + 2 > 7 : j !== target) continue;
+      const next = sim.machine.apply(b, i, j);
+      path.push(i * sim.n + j);
+      if (sim.hubs.some(k => next.a[k] * side > 0)) {
+        if (next.a[target] * side < 0) visit(next, moved || walk);
+        else if (!win || win.moves.length > path.length) win = { t: next, moves: path.slice() };
+      }
+      path.pop();
+    }
+  }
+  visit(t, false);
+  return win;
+}
+
+// Same command strata and stars-and-bars traversal as Rust Map::plans.
+function plans(sim, t, side, funds, limit, cap, root) {
+  const action = root?.action ?? true;
+  const pass = Number(!action || !root || root.moves.has(-1));
+  const first = action ? sim.actions(t, side).filter(m => !root || root.moves.has(m.code)) : [];
+  const turn = sim.machine.start(t, side, funds, action);
+  const terminal = (b, moves) => [{ t: sim.machine.finish(turn, b), first: moves[0], moves, buys: [], winner: side }];
+  if (action) {
+    const win = assault(sim, t, side, sim.nodes + Math.floor((limit - sim.nodes) / 5));
+    if (win && first.some(m => m.code === win.moves[0])) return terminal(win.t, win.moves);
+  }
+  if (!pass && !first.length) return [];
+  let seed = t.a.reduce((h, v) => Math.imul(h, 31) + v * side | 0, 1);
+  function draw(n) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return Math.floor(seed * n / 2 ** 32);
+  }
+  const offset = draw(first.length), span = Math.max(1, Math.min(first.length, cap - pass));
+  const lines = [], seen = new Set();
+  for (let k = 0; k < cap * 3 && lines.length < cap && sim.valid(limit - funds); k++) {
+    let b = t;
+    const moves = [], rank = k % (span + pass);
+    if (first.length && rank >= pass) {
+      const slot = Math.floor((rank - pass) * first.length / span);
+      let m = first[(slot + offset) % first.length];
+      const mode = (k - pass) % 3;
+      const length = mode === 0 ? sim.n : mode === 1 ? 1 : 2 + draw(first.length);
+      while (m) {
+        b = sim.machine.apply(b, m.i, m.j);
+        moves.push(m.code);
+        if (!sim.hubs.some(i => b.a[i] * side > 0)) break;
+        if (!sim.hubs.some(i => b.a[i] * side < 0)) return terminal(b, moves);
+        if (moves.length >= length || !sim.valid(limit - funds)) break;
+        const row = sim.actions(b, side);
+        if (!row.length) break;
+        m = row[draw(row.length)];
+      }
+      if (!sim.hubs.some(i => b.a[i] * side > 0)) continue;
+    }
+    const slots = [], buys = [];
+    for (let i = 0; i < sim.n; i++) if (b.p[i] && b.a[i] * side > 0) slots.push(i);
+    if (funds && !slots.length) continue;
+    let index = 0;
+    while (buys.length < funds) {
+      const left = funds - buys.length;
+      if (draw(left + slots.length - 1 - index) < left) buys.push(slots[index]);
+      else index++;
+    }
+    const code = action ? moves[0] ?? -1 : buys.length ? buys[0] * (sim.n + 1) : -1;
+    if (root && !root.moves.has(code)) continue;
+    sim.machine.beginGraph();
+    const after = sim.machine.reinforce(b, side, funds, buys, limit);
+    if (!after) break;
+    const key = after.a.join(",");
+    if (!seen.has(key)) {
+      seen.add(key);
+      const stopped = { ...turn };
+      sim.machine.stop(stopped);
+      lines.push({ t: sim.machine.handoff(stopped, after, funds), moves, buys, first: code, winner: 0 });
+    }
+    if (!first.length && (!funds || slots.length === 1)) break;
+  }
+  return lines;
+}
 
 // Measured immediately after both sides have spent their points, before
 // crediting the next player. +/-1 is reserved for actual elimination.
@@ -66,10 +175,9 @@ export function solve(root, expand, valid, maxDepth, stats) {
 }
 
 export function choosePointTurn(state, options) {
-  const sim = planner(state, { ...options, pointsOnly: true });
+  const sim = pointMachine(state, options);
   const actor = state.turn.currentPlayerId;
   const moves = new Map(options.legal.map(m => [sim.code(m), m]));
-  const hints = new Map();
   const bank = Object.values(state.players).find(p => p.id !== actor).reinforcementPoints;
   const root = { t: sim.root, phase: state.turn.phase, side: 1, funds: state.players[actor].reinforcementPoints };
   // Re-root only a fresh, exact handoff, never reuse a prior depth's value.
@@ -86,10 +194,12 @@ export function choosePointTurn(state, options) {
   function expand(node) {
     const { t, side, funds } = node;
     const initial = node === root;
-    const limit = Math.min(sim.budget, sim.nodes + (initial ? 3200 : node.reply ? 1600 : Math.max(240, funds * 20)));
+    const budget = initial ? 3200 : node.reply ? 1600 : Math.max(240, funds * 20);
+    if (!initial && sim.nodes + budget > sim.budget) return [];
+    const limit = Math.min(sim.budget, sim.nodes + budget);
     const capacity = initial ? 7 : node.reply ? 3 : 2;
-    const lines = plans(sim, t, side, funds, limit, initial || node.reply ? 5 : 2,
-      initial ? { action: node.phase === "action", moves, hints } : undefined, capacity);
+    const lines = plans(sim, t, side, funds, limit, capacity,
+      initial ? { action: node.phase === "action", moves } : undefined);
     // An interrupted expansion may omit the opponent's strongest reply.
     // Discard that iteration instead of backing up a partial candidate set.
     if (!initial && !sim.valid(sim.budget)) return [];

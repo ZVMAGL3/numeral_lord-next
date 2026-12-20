@@ -137,7 +137,7 @@ function propagate(session){
    const row=target.rows[index],before=row.ends.size
    for(const id of ids)target.add(row,id)
    ids=target.delta;target.delta=[]
-   if(row.ends.size>before)changed.push(snapshot(parent))
+   if(row.ends.size>before){const update=snapshot(parent,target);update.key=parent.key;changed.push(update)}
   }
   session=parent
  }
@@ -222,8 +222,8 @@ function advance(run,next=false){
  const changed=propagate(s)
  self.postMessage({...snapshot(s),epoch,changed})
 }
-function snapshot(s){
- const l=s.layer
+function snapshot(s,shown=s.layer){
+ const l=shown
  let display=l
  for(const layer of s.future.values())if(layer.depth>display.depth)display=layer
  const rows=l.rows.map((r,i)=>{

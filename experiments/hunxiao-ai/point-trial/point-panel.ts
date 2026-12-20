@@ -69,6 +69,7 @@ export class AnalysisPanel{
      if(this.worker!==w)return
      for(const update of data.changed??[]){
       if(this.cache.has(update.key))this.cache.set(update.key,update)
+      if(update.key===this.key){this.data=update;this.paint()}
      }
      delete data.changed
      if(data.key&&!data.error){

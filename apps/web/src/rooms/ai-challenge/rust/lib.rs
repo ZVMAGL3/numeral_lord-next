@@ -1,6 +1,7 @@
 // Standard 9x9 roamer projection. No IDs, UI state or network protocol.
 use std::collections::{HashMap, HashSet};
 const N: usize = 81;
+const DEPTH: usize = 24;
 const WIN: i32 = 1_000_000_000;
 type Cells = [i32; N];
 type Path = Vec<usize>;
@@ -263,12 +264,12 @@ impl<'a> Graph<'a> {
             score: self.scores[start],
         }];
         let mut lines = active.clone();
-        let mut seen = HashSet::new();
+        let mut seen = vec![false; self.states.len()];
         for d in 0..N {
             if active.is_empty() || *nodes >= limit {
                 break;
             }
-            let mut layer = Vec::new();
+            let mut layer: Vec<Line> = Vec::with_capacity(width + 1);
             for (h, row) in active.iter().enumerate() {
                 if *nodes >= limit {
                     break;
@@ -316,7 +317,15 @@ impl<'a> Graph<'a> {
                         self.step(row.at, m, nodes)
                     };
                     let score = self.scores[next];
-                    if !seen.insert(next) || score == -WIN {
+                    if next >= seen.len() {
+                        seen.resize(next + 1, false)
+                    }
+                    if std::mem::replace(&mut seen[next], true) || score == -WIN {
+                        continue;
+                    }
+                    // Keep only the stable top k. Inferior siblings need no path.
+                    let rank = layer.partition_point(|l| l.score >= score);
+                    if rank >= width {
                         continue;
                     }
                     let mut path = row.path.clone();
@@ -330,11 +339,11 @@ impl<'a> Graph<'a> {
                     if score == WIN {
                         return vec![line];
                     }
-                    layer.push(line);
+                    layer.insert(rank, line);
+                    layer.truncate(width);
                 }
             }
-            layer.sort_by_key(|l| -l.score);
-            layer.truncate(width);
+
             active = layer;
             lines.extend(active.iter().cloned())
         }
@@ -900,11 +909,128 @@ impl Node {
 #[derive(Clone, Copy)]
 struct ResultLine {
     value: f64,
-    pv: [usize; 12],
+    pv: [usize; DEPTH],
 }
 type Key = (Cells, i32, usize, i32);
 type Memory = HashMap<Key, Vec<Plan>>;
 thread_local! {static LAST:std::cell::RefCell<Memory>=Default::default();}
+// A loss at depth two only covers the sampled plans. Enumerate alternative
+// root actions and full-spend allocations. Accept an escape only after all
+// opposing action paths have been exhausted. None denotes incomplete work.
+struct Rescue<'a> {
+    map: &'a Map,
+    root: &'a Root,
+    nodes: &'a mut usize,
+    limit: usize,
+    end: f64,
+    tested: HashSet<Cells>,
+}
+impl Rescue<'_> {
+    fn tick(&mut self) -> Option<()> {
+        if *self.nodes >= self.limit || (*self.nodes % 128 == 0 && time() >= self.end) {
+            return None;
+        }
+        *self.nodes += 1;
+        Some(())
+    }
+    fn kill(&mut self, b: &Board, visited: &mut HashSet<Board>, depth: usize) -> Option<bool> {
+        if depth > 96 || visited.len() >= 8192 {
+            return None;
+        }
+        if !visited.insert(*b) {
+            return Some(false);
+        }
+        let mut moves = self.map.moves(b, -1);
+        moves.sort_by_key(|&m| self.map.hubs & bit(m % N) == 0);
+        for m in moves {
+            self.tick()?;
+            let t = self.map.step(b, m);
+            if !self.map.owns(&t, -1) {
+                continue;
+            }
+            if !self.map.owns(&t, 1) || self.kill(&t, visited, depth + 1)? {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+    fn allocate(&mut self, b: &mut Board, left: usize, buys: &mut Path) -> Option<bool> {
+        if left == 0 {
+            if self.tested.len() >= 4096 {
+                return None;
+            }
+            if !self.tested.insert(b.a) {
+                return Some(false);
+            }
+            // A single winning witness suffices to reject a defense.
+            // Failure to find one under a cap is not a safe handoff.
+            return self.kill(b, &mut HashSet::new(), 0).map(|win| !win);
+        }
+        for i in bits(b.power) {
+            if b.a[i] <= 0 || buys.last().is_some_and(|&j| j > i) {
+                continue;
+            }
+            self.tick()?;
+            b.a[i] += 1;
+            buys.push(i);
+            if self.allocate(b, left - 1, buys)? {
+                return Some(true);
+            }
+            buys.pop();
+            b.a[i] -= 1;
+        }
+        Some(false)
+    }
+    fn find(&mut self, b: Board, f: usize) -> Option<Plan> {
+        if f > 32 || !self.root.action {
+            return None;
+        }
+        let mut queue = std::collections::VecDeque::from([(b, vec![])]);
+        let mut seen = HashSet::from([b]);
+        let mut stops = HashSet::new();
+        while let Some((b, path)) = queue.pop_front() {
+            if (self.root.pass || !path.is_empty()) && stops.insert(b.a) {
+                let mut t = b;
+                t.fresh();
+                let mut buys = vec![];
+                if self.allocate(&mut t, f, &mut buys)? {
+                    return Some(Plan {
+                        b: t,
+                        moves: path,
+                        buys,
+                        winner: 0,
+                        replies: vec![],
+                    });
+                }
+            }
+            if path.len() >= 81 {
+                continue;
+            }
+            let moves = if path.is_empty() {
+                self.root.order.clone()
+            } else {
+                self.map.moves(&b, 1)
+            };
+            for m in moves {
+                self.tick()?;
+                let t = self.map.step(&b, m);
+                if !self.map.owns(&t, 1) || !seen.insert(t) {
+                    continue;
+                }
+                if seen.len() > 4096 {
+                    return None;
+                }
+                let mut next = path.clone();
+                next.push(m);
+                if !self.map.owns(&t, -1) {
+                    return Some(Plan::win(t, next, 1));
+                }
+                queue.push_back((t, next))
+            }
+        }
+        None
+    }
+}
 struct Search {
     map: Map,
     root: Root,
@@ -919,6 +1045,9 @@ struct Search {
     cutoffs: usize,
     reused: usize,
     merged: usize,
+    width: usize,
+    max_depth: usize,
+    rescue: bool,
 }
 impl Search {
     fn expand(&mut self, id: usize) {
@@ -929,8 +1058,13 @@ impl Search {
         } else if n.reply {
             (1600, 5, 3)
         } else {
-            (240.max(f * 20), 2, 2)
+            (240.max(f * 20), self.width, self.width)
         };
+        // A truncated candidate set can bias the backup even if its
+        // final batch leaves a few unused nodes. Never publish that iteration.
+        if id != 0 && self.nodes + budget > self.budget {
+            return;
+        }
         let limit = self.budget.min(self.nodes + budget);
         let mut plans = self.map.plans(
             b,
@@ -958,25 +1092,28 @@ impl Search {
             }
         }
         for plan in plans {
-            let funds = if plan.winner != 0 {
-                0
-            } else {
-                bits(plan.b.power).filter(|&i| plan.b.a[i] * s < 0).count()
-                    + if id == 0 { self.bank } else { 0 }
-            };
-            let key = (plan.b.a, -s, funds, plan.winner);
-            let next = if let Some(&i) = self.index.get(&key) {
-                self.merged += 1;
-                i
-            } else {
-                let i = self.tree.len();
-                self.index.insert(key, i);
-                self.tree
-                    .push(Node::new(plan.b, -s, funds, id == 0, plan.replies.clone()));
-                i
-            };
-            self.tree[id].kids.push(Edge { plan, next })
+            self.attach(id, s, plan)
         }
+    }
+    fn attach(&mut self, id: usize, s: i32, plan: Plan) {
+        let funds = if plan.winner != 0 {
+            0
+        } else {
+            bits(plan.b.power).filter(|&i| plan.b.a[i] * s < 0).count()
+                + if id == 0 { self.bank } else { 0 }
+        };
+        let key = (plan.b.a, -s, funds, plan.winner);
+        let next = if let Some(&i) = self.index.get(&key) {
+            self.merged += 1;
+            i
+        } else {
+            let i = self.tree.len();
+            self.index.insert(key, i);
+            self.tree
+                .push(Node::new(plan.b, -s, funds, id == 0, plan.replies.clone()));
+            i
+        };
+        self.tree[id].kids.push(Edge { plan, next })
     }
     fn visit(&mut self, id: usize, left: usize, mut a: f64, mut b: f64) -> Option<ResultLine> {
         if self.nodes >= self.budget || time() >= self.end {
@@ -987,6 +1124,10 @@ impl Search {
             return Some(*v);
         }
         if self.tree[id].kids.is_empty() {
+            // Bound persistent tree storage on low-branching positions.
+            if self.tree.len() >= 24000 {
+                return None;
+            }
             self.expand(id);
             if self.nodes >= self.budget || time() >= self.end {
                 return None;
@@ -1009,7 +1150,7 @@ impl Search {
                     } else {
                         e.plan.b.ratio()
                     },
-                    pv: [0; 12],
+                    pv: [0; DEPTH],
                 }
             } else {
                 self.visit(e.next, left - 1, a, b)?
@@ -1036,12 +1177,46 @@ impl Search {
         let mut depth = 0;
         let mut result = ResultLine {
             value: 0.,
-            pv: [0; 12],
+            pv: [0; DEPTH],
         };
-        for d in (2..=12).step_by(2) {
+        let mut history = vec![];
+        let mut rescued = false;
+        let start = time();
+        for d in (2..=self.max_depth).step_by(2) {
             let Some(r) = self.visit(0, d, -2., 2.) else {
                 break;
             };
+            let mut r = r;
+            if self.rescue && d == 2 && r.value == -1. {
+                let root = &self.tree[0];
+                let limit = self.budget.saturating_sub(3200).min(self.nodes + 100000);
+                let mut check = Rescue {
+                    map: &self.map,
+                    root: &self.root,
+                    nodes: &mut self.nodes,
+                    limit,
+                    end: self.end,
+                    tested: root.kids.iter().map(|e| e.plan.b.a).collect(),
+                };
+                if let Some(plan) = check.find(root.b, root.f) {
+                    self.attach(0, 1, plan);
+                    self.tree[0].exact.clear();
+                    self.tree[0].preferred = self.tree[0].kids.len() - 1;
+                    if let Some(updated) = self.visit(0, d, -2., 2.) {
+                        r = updated;
+                        rescued = true
+                    }
+                }
+            }
+            let score = r.value.to_bits();
+            history.extend([
+                self.nodes as i32,
+                self.index.len() as i32,
+                (1000. * (time() - start)) as i32,
+                r.pv[d - 1] as i32,
+                score as i32,
+                (score >> 32) as i32,
+            ]);
             depth = d;
             result = r;
             if r.value.abs() == 1. {
@@ -1059,6 +1234,8 @@ impl Search {
         ];
         let bytes = result.value.to_bits();
         out.extend([bytes as i32, (bytes >> 32) as i32]);
+        out.push(rescued as i32);
+        out.extend(history);
         let mut id = 0;
         let mut memory = Memory::new();
         for j in (0..depth.max(1)).rev() {
@@ -1111,7 +1288,7 @@ pub extern "C" fn search() -> usize {
         sea: 0,
         hubs: 0,
     };
-    let mut pos = 7;
+    let mut pos = 10;
     for i in 0..N {
         let flags = data[pos + 1];
         b.a[i] = data[pos];
@@ -1146,6 +1323,7 @@ pub extern "C" fn search() -> usize {
     let mut engine = Search {
         map,
         root,
+        rescue: data[9] != 0,
         bank: data[3] as usize,
         tree: vec![Node::new(b, 1, data[2] as usize, false, vec![])],
         index: HashMap::new(),
@@ -1157,6 +1335,8 @@ pub extern "C" fn search() -> usize {
         cutoffs: 0,
         reused: 0,
         merged: 0,
+        width: data[7].clamp(2, 6) as usize,
+        max_depth: data[8].clamp(2, DEPTH as i32) as usize,
     };
     let out = engine.solve();
     if out.len() > SIZE {

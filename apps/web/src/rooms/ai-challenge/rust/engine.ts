@@ -7,6 +7,9 @@ type Options = {
   legal: readonly GameIntent[];
   rootHints?: ReadonlyMap<string, number>;
   maxNodes: number;
+  width?: number;
+  rescue?: boolean;
+  maxDepth?: number;
   maxTimeMs: number;
 };
 
@@ -34,8 +37,8 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
     // Header, then variable-length rows [stack, flags, counter, degree, ...neighbors], then legal roots.
     const input = view();
     input.set([phase === "action" ? (reuse ? 2 : 1) : 0, +pass, funds[1]!, funds[-1]!,
-      options.maxNodes, Math.ceil(options.maxTimeMs), order.length]);
-    let pos = 7;
+      options.maxNodes, Math.ceil(options.maxTimeMs), order.length, options.width ?? 2, options.maxDepth ?? 12, Number(options.rescue ?? true)]);
+    let pos = 10;
     for (let i = 0; i < n; i++) {
       const adj = sim.adj[i]!;
       input[pos++] = t.a[i]!;
@@ -48,16 +51,23 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
     input.set(order, pos);
     const length = wasm.search();
     const out = view().subarray(0, length);
-    if (length <= 9) return;
+    if (length <= 10) return;
     const pv: TurnPlan[] = [];
-    for (let i = 9; i < length;) {
+    const iterations = [];
+    const data = new DataView(out.buffer, out.byteOffset);
+    let offset = 10;
+    for (let depth = 2; depth <= out[1]!; depth += 2, offset += 6) {
+      iterations.push({ depth, nodes: out[offset]!, positions: out[offset + 1]!, ms: out[offset + 2]! / 1000,
+        choice: out[offset + 3]!, score: data.getFloat64(4 * (offset + 4), true) });
+    }
+    for (let i = offset; i < length;) {
       const winner = out[i++]!, moves = out[i++]!, buys = out[i++]!;
       if (moves < 0 || buys < 0 || !(i + moves + buys <= length)) throw new Error("Invalid Wasm turn");
       pv.push({ winner, moves: Array.from(out.subarray(i, i + moves)), buys: Array.from(out.subarray(i + moves, i + moves + buys)) });
       i += moves + buys;
     }
     previous = signature(state.turn.round + 1);
-    return { nodes: out[0]!, depth: out[1]!, positions: out[2]!, hits: out[3]!, cutoffs: out[4]!, reused: out[5]!,
+    return { rescued: !!out[9], iterations, memoryBytes: out.buffer.byteLength, nodes: out[0]!, depth: out[1]!, positions: out[2]!, hits: out[3]!, cutoffs: out[4]!, reused: out[5]!,
       merged: out[6]!, score: out[1] ? new DataView(out.buffer, out.byteOffset).getFloat64(28, true) : undefined, pv };
   };
 }

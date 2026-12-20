@@ -17,6 +17,8 @@ const queue = createTurnQueue();
 const memory = new Map<string, unknown>();
 const legacyMemory = new Map<string, unknown>();
 const MAX_NODES = 120_000;
+// Keep the JS fallback small. Wasm shares the same wall-clock deadline.
+const WASM_NODES = 1_200_000;
 const MAX_TIME_MS = 1800;
 let policyPromise: Promise<ReturnType<typeof createHexPolicy>> | undefined;
 
@@ -112,7 +114,9 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
             : new Uint8Array(await (await fetch(pointUrl)).arrayBuffer());
           engine = createPointEngine(bytes);
         }
-        const plan = engine(state, sim, { ...options(), legal: intents })?.pv[0];
+        const plan = engine(state, sim, {
+          ...options(), legal: intents, width: 3, maxDepth: 24, maxNodes: WASM_NODES - tacticalNodes
+        })?.pv[0];
         if (plan) {
           queue.prepare(state, terrains, plan, [], checked);
           const first = queue.take(state, terrains);

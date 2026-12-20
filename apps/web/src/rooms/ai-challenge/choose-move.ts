@@ -12,7 +12,6 @@ const queue = createTurnQueue();
 const memory = new Map<string, unknown>();
 const MAX_NODES = 12_000;
 const MAX_TIME_MS = 750;
-const POLICY_HINTS = [2.7, 1.6, 0.8, 0.4];
 let policyPromise: Promise<ReturnType<typeof createHexPolicy>> | undefined;
 
 function loadPolicy() {
@@ -89,10 +88,11 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
     const policy = await loadPolicy().catch(() => undefined);
     started += performance.now() - loading;
     const logits = policy?.score(encodePosition(state, intents));
-    const ordered = !logits ? [] : intents.map((intent, index) => ({ intent, logit: logits[index]! }))
-      .sort((left, right) => right.logit - left.logit);
-    for (const [index, { intent }] of ordered.slice(0, POLICY_HINTS.length).entries()) {
-      rootHints.set(aiIntentKey(intent), POLICY_HINTS[index]!);
+    if (logits) {
+      const peak = Math.max(...logits);
+      const total = logits.reduce((sum, x) => sum + Math.exp(x - peak), 0);
+      for (const [i, intent] of intents.entries())
+        rootHints.set(aiIntentKey(intent), Math.exp(logits[i]! - peak) / total);
     }
   }
   try {

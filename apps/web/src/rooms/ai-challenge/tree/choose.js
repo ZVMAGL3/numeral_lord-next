@@ -26,9 +26,11 @@ function assessment(sim, plan, mover, net) {
   // The original evaluator expects the same two 14-element rows in reverse.
   const opponent = x.slice(14, 28).concat(x.slice(0, 14));
   const learned = -mover * (2 * predict(models, opponent) - 1);
-  const material = Math.tanh(sim.evaluate(plan.t, -mover) / 55);
-  const estimate = 0.99 * (0.55 * learned + 0.45 * material);
-  const value = net ? 0.8 * estimate + 0.2 * mover * model.value : estimate;
+  // Both predictions are signed for the root player. Terminal results
+  // remain strictly outside the learned value range.
+  const estimate = learned;
+  const prediction = net ? (learned + mover * model.value) / 2 : learned;
+  const value = Math.max(-1 + Number.EPSILON, Math.min(1 - Number.EPSILON, prediction));
   const result = { x, value, estimate, policy: model.policy };
   if (sim.assessments.size >= 1024) sim.assessments.delete(sim.assessments.keys().next().value);
   sim.assessments.set(key, result);
@@ -47,7 +49,7 @@ function income(t, side) {
 function children(sim, candidates, mover, net, hints) {
   const kids = candidates.map(plan => {
     const { x, value, policy, estimate } = assessment(sim, plan, mover, net);
-    const prior = policy + 2 * mover * estimate + (hints?.get(plan.first) ?? 0) * 0.4;
+    const prior = policy + mover * estimate + (hints?.get(plan.first) ?? 0);
     return { ...plan, x, value, prior, side: -mover, n: 0, sum: 0, kids: null };
   });
   const peak = Math.max(...kids.map(k => k.prior));
@@ -191,8 +193,9 @@ export function chooseAiIntent(state, terrains, units, conditions, options = {})
       if (!variants) {
         const remaining = budget - sim.nodes;
         const share = Math.floor(remaining / Math.max(1, root.kids.length - pass));
-        const cap = Math.min(budget, sim.nodes + Math.min(share, 130 + 6 * points));
-        variants = plans(sim, t, side, points, cap, 2);
+        const cap = Math.min(budget, sim.nodes + Math.min(share, Math.max(
+          Math.floor(budget / 32), sim.actions(t, side).length * Math.max(1, points))));
+        variants = plans(sim, t, side, points, cap, 5);
         // A partial expansion at a budget boundary is not authoritative.
         if (variants.length && sim.valid(cap)) cache.set(key, variants);
       } else sim.stats.expansionHits++;

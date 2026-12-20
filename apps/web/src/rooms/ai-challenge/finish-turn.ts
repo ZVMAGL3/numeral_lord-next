@@ -1,4 +1,4 @@
-import type { createRoamerSimulation, RoamerEdge } from "@numeral-lord/game-core";
+import { optimizeSequence, type createRoamerSimulation } from "@numeral-lord/game-core";
 
 type Simulation = ReturnType<typeof createRoamerSimulation>;
 
@@ -36,28 +36,25 @@ export function findFinish(sim: Simulation, deadline: number, budget: number) {
       }
     }
     if (!nearby.some(i => a[i]! > p[i]! && !x.t.spent[i])) return;
-    const moves: { key: string; edge: RoamerEdge; priority: number }[] = [];
     for (const [key, edge] of sim.legal(x, nearby)) {
-      if (edge.j === undefined) continue;
-      const { i, j } = edge;
-      if (distance[j]! < 0 || distance[j]! >= distance[i]!) continue;
-      const force = a[i]! - p[i]!;
-      const finishes = distance[j] === 0 && force >= -a[j]!;
-      const priority = (finishes ? 100 : 0) - distance[j]! * 10
-        - (sim.base[i] && !finishes ? 5 : 0) + Math.min(4, force);
-      moves.push({ key, edge, priority });
-    }
-    moves.sort((a, b) => b.priority - a.priority);
-    for (const move of moves) {
+      if (edge.j === undefined || distance[edge.j]! < 0 || distance[edge.j]! >= left) continue;
       if (!available()) break;
-      cursor.push(move.edge);
+      cursor.push(edge);
       nodes++;
-      path.push(move.key);
+      path.push(key);
       const line = visit(left - 1);
       path.pop();
       cursor.pop();
       if (line) return line;
     }
+  }
+  // In low-branching positions search all legal action orders, including
+  // paths outside the local ring. A truncated bound is never a proof.
+  if (available() && sim.legal(sim.root).size ** 2 <= budget) {
+    const bound = optimizeSequence(sim, sim.root, { commands: 7, transitions: Math.floor(budget / 2) },
+      () => 0, x => x.phase !== "action" || performance.now() >= deadline);
+    nodes += bound.transitions;
+    if (bound.exact && bound.lower === Infinity && bound.line) return { line: bound.line, nodes };
   }
   const line = visit(7);
   return { line, nodes };

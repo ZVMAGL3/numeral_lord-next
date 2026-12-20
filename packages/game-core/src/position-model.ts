@@ -8,15 +8,10 @@ type Side = 1 | -1;
 export function powerCuts(sim: Pick<Simulation, "base" | "adj">, x: Pick<RoamerPosition, "t">) {
   const { a, p } = x.t;
   const source = a.length;
-  const edges: number[][] = Array.from({ length: source + 1 }, () => []);
-  for (let i = 0; i < source; i++) {
-    if (!p[i]) continue;
-    for (const j of sim.adj[i]!) if (p[j] && a[i]! * a[j]! > 0) edges[i]!.push(j);
-    if (sim.base[i]) {
-      edges[source]!.push(i);
-      edges[i]!.push(source);
-    }
-  }
+  // Traverse the fixed topology directly. Only the virtual source needs
+  // a new adjacency list. A powered anchor has a back edge to the source.
+  const anchors: number[] = [];
+  for (let i = 0; i < source; i++) if (p[i] && sim.base[i]) anchors.push(i);
   const fresh = () => new Int32Array(source + 1);
   const order = fresh(), low = fresh(), size = fresh(), next = fresh(), lost = fresh();
   const stack = [source];
@@ -25,11 +20,13 @@ export function powerCuts(sim: Pick<Simulation, "base" | "adj">, x: Pick<RoamerP
   while (stack.length) {
     const i = stack[stack.length - 1]!;
     const parent = stack[stack.length - 2];
-    const j = edges[i]![next[i]!];
+    const j = (i === source ? anchors : sim.adj[i]!)[next[i]!];
     if (j !== undefined) {
       next[i] = next[i]! + 1;
+      if (i !== source && (!p[j] || a[i]! * a[j]! <= 0)) continue;
       if (!order[j]) {
-        order[j] = low[j] = ++clock;
+        order[j] = ++clock;
+        low[j] = sim.base[j] ? 1 : clock;
         stack.push(j);
       } else if (j !== parent) low[i] = Math.min(low[i]!, order[j]!);
       continue;

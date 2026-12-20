@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { coreMatchConditionCatalog, coreTerrainCatalog, coreUnitCatalog, createMatchFromMapDefinition, createMatchFromMapCode } from "@numeral-lord/core-content";
-import { applyIntent, getLegalIntents } from "@numeral-lord/game-core";
+import { applyIntent, getLegalIntents, toCellId } from "@numeral-lord/game-core";
 import { expect, it, vi } from "vitest";
 import { aiChallengeMap } from "../ai-match";
 import { chooseChallengeMove } from "./choose-move";
@@ -43,7 +43,8 @@ it("strikes with the supporting stack before risking the last anchor", async () 
     matchConditionIds: ["core/lose-all-survival-anchors", "core/last-team-standing"]
   });
   const team = state.players[state.turn.currentPlayerId]!.teamId;
-  for (const from of ["1,1", "0,0"] as const) {
+  for (const index of [1, 0]) {
+    const from = toCellId({ column: index, row: index });
     const move = await chooseChallengeMove(state, coreTerrainCatalog);
     expect(move).toEqual({ type: "attack-unit", unitId: state.cells[from]!.unitId, targetId: "1,0" });
     const result = applyIntent(state, move!, "strike-" + from, coreTerrainCatalog, coreUnitCatalog, coreMatchConditionCatalog);

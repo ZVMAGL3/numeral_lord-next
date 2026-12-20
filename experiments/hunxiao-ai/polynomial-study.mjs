@@ -3,6 +3,7 @@ import { applyIntent, getLegalIntents, getPoweredUnitIds, createRoamerSimulation
 import { coreTerrainCatalog as terrains, coreUnitCatalog as units, coreMatchConditionCatalog as conditions,
   createMatchFromMapDefinition, coreTerrainMod } from "../../packages/core-content/src/index.ts";
 import { economy, factorPhase, sandwich, prove, orbitGame, certifyMove } from "./polynomial.mjs";
+import { reserveResponse } from "./reserve-response.mjs";
 import { PositionSpace } from "./kernel-position.ts";
 
 const rules = {patterns:coreTerrainMod.spatialPatterns,rules:coreTerrainMod.rules};
@@ -67,10 +68,111 @@ function random(n) {
   seed=(Math.imul(1664525,seed)+1013904223)>>>0;
   return Math.floor(seed*n/2**32);
 }
+if (process.argv.includes("--response")) {
+  let vectors=0,calls=0,multi=0,terminal=0,unused=0,changed=0,combos=0;
+  const focus=process.argv.includes("--focus");
+  const step=(s,a)=>{
+    const r=applyIntent(s,a,"vector-"+s.sequence,terrains,units,conditions);
+    assert.ok(r.accepted);
+    return r.state;
+  };
+  function response(y,sim,target) {
+    let value=oracle(y,sim,0,false);
+    if (y.result || y.turn.phase!=="action") return value;
+    for (const a of getLegalIntents(y,terrains,units)) {
+      if (a.type==="move-unit" && !target) {
+        nativeEdges++;
+        value=Math.min(value,oracle(step(y,a),sim,0,false));
+      }
+      if (a.type!=="attack-unit" || (target && a.targetId!==target)) continue;
+      nativeEdges++;
+      value=Math.min(value,response(step(y,a),sim,a.targetId));
+    }
+    return value;
+  }
+  if (focus) {
+    const ring=make("SSPSSSSSP",3,[[4,1,11],...[0,1,3,5,6,7].map(i=>[i,2,3])]);
+    const s={...ring,turn:{...ring.turn,phase:"reinforcement"}};
+    const sim=createRoamerSimulation(s,rules);
+    const r=reserveResponse(sim,sim.root,true);
+    const options=getLegalIntents(s,terrains,units).map(a=>response(step(s,a),sim));
+    assert.equal(r.value,Math.max(...options));
+    assert.equal(r.replies,6);
+    assert.equal(r.line.length,6);
+    console.log("six sources",r);
+    nativeEdges=0;
+  }
+  for (let trial=0;trial<240;trial++) {
+    const soldiers=[[0,1,1+random(3)],[5,2,1+random(5)]];
+    let terrain="S";
+    for (let i=1;i<5;i++) {
+      terrain+="MMSOP"[random(5)];
+      if (terrain[i]!=="P" && random(4)) soldiers.push([i,1+random(2),1+random(5)]);
+    }
+    let s=make(terrain+"S",3,soldiers);
+    const actor=Object.keys(s.players)[trial%2];
+    const budget=trial%5;
+    s={...s,turn:{...s.turn,currentPlayerId:actor,phase:"reinforcement"},
+      players:{...s.players,[actor]:{...s.players[actor],reinforcementPoints:budget}}};
+    const sim=createRoamerSimulation(s,rules);
+    const r=reserveResponse(sim,sim.root,focus);
+    if (focus) changed+=Number(r.value!==reserveResponse(sim,sim.root).value);
+    combos+=Number(r.line.length>1);
+    calls+=r.calls;
+    multi+=Number(r.targets>=2);
+    terminal+=Number(Math.abs(r.value)===limit);
+    unused+=Number(r.cost<budget);
+    let best=-Infinity,minimum=Infinity;
+    function walk(y,low,cost) {
+      if (y.turn.currentPlayerId!==actor) {
+        vectors++;
+        const v=focus?response(y,sim):oracle(y,sim,1,true);
+        if (v>best || (v===best && cost<minimum)) {best=v;minimum=cost;}
+        return;
+      }
+      for (const a of getLegalIntents(y,terrains,units)) {
+        if (a.type==="end-reinforcement-phase") walk(step(y,a),low,cost);
+        else {
+          const i=sim.cells.indexOf(y.units[a.unitId].cellId);
+          if (i>=low) walk(step(y,a),i,cost+1);
+        }
+      }
+    }
+    walk(s,0,0);
+    assert.deepEqual([r.value,r.cost],[best,minimum]);
+    const line=r.vector.flatMap(([i,k])=>Array(k).fill("reinforce-unit|"+sim.cells[i]+"|"));
+    if (r.cost<budget || !budget) line.push("end-reinforcement-phase");
+    line.push(...r.line);
+    assert.equal(replay(s,sim,line),best);
+  }
+  assert.equal(vectors,1625);
+  assert.equal(changed,focus?23:0);
+  console.log({vectors,calls,multi,terminal,unused,nativeEdges,changed,combos});
+  for (const m of [4,8,16,24]) {
+    const soldiers=Array.from({length:m},(_,i)=>[[i,1,1],[i+m,2,4]]).flat();
+    const s=make("S".repeat(2*m),m,soldiers);
+    const sim=createRoamerSimulation(s,rules);
+    for (const budget of [m,1000000000]) {
+      const x={...sim.root,phase:"reinforcement",funds:{...sim.root.funds,1:budget}};
+      const r=reserveResponse(sim,x,focus);
+      let count=1n;
+      for (let i=1;i<=m;i++) count=count*BigInt(budget+i)/BigInt(i);
+      assert.equal(r.cost,budget===m?0:3*m);
+      console.log({m,budget,digits:String(count).length,calls:r.calls,cost:r.cost});
+    }
+  }
+  process.exit(0);
+}
+const fourteen=process.argv.includes("--fourteen");
+const deep=process.argv.includes("--deep");
+function openingCertificate(sim,k) {
+  const scale=fourteen?8:deep?6:1;
+  return certifyMove(sim,sim.root,k,scale*sim.cells.length**2*k,process.argv.includes("--ordered"));
+}
 if (process.argv.includes("--verify-move")) {
   const s=new PositionSpace().initial,sim=createRoamerSimulation(s,rules);
-  for (const k of (process.argv.includes("--deep")?[12]:[4,6,8,10])) {
-    const r=certifyMove(sim,sim.root,k,process.argv.includes("--deep")?6*sim.cells.length**2*k:undefined);
+  for (const k of (fourteen?[14]:deep?[12]:[4,6,8,10])) {
+    const r=openingCertificate(sim,k);
     assert.ok(r.certified);
     const cut=r.alternatives.find(a=>a.key===r.key).lower;
     nativeEdges=0;
@@ -89,15 +191,15 @@ if (process.argv.includes("--verify-move")) {
 }
 if (process.argv.includes("--move")) {
   const s=new PositionSpace().initial,sim=createRoamerSimulation(s,rules);
-  for (const k of (process.argv.includes("--deep")?[12]:[4,6,8,10,12,14])) {
-    const r=certifyMove(sim,sim.root,k,process.argv.includes("--deep")?6*sim.cells.length**2*k:undefined);
+  for (const k of (fourteen?[14]:deep?[12]:[4,6,8,10,12,14])) {
+    const r=openingCertificate(sim,k);
     console.log(JSON.stringify({k,...r},(_,v)=>v===Infinity?"unbounded":v));
   }
   process.exit(0);
 }
 const stats={};
 let checks=0, certified=0, uncertainValue=0;
-const summary={},direct={};
+const summary={},direct={},orderedStats={};
 let sample;
 function verifyBounds(s,sim,x,k) {
   if (x.phase==="finished" || !k) return;
@@ -120,6 +222,23 @@ function verifyBounds(s,sim,x,k) {
     }
     assert.ok(x.side*(value-scores.get(plan.path[0]))<=plan.regret);
     const result=certifyMove(sim,x,k,plan.edges);
+    const compressed=certifyMove(sim,x,k,plan.edges,true);
+    assert.ok(compressed.edges<=plan.edges);
+    assert.equal(compressed.alternatives.length,scores.size);
+    for (const a of compressed.alternatives) {
+      const v=scores.get(a.key);
+      assert.ok(a.lower<=v && v<=a.upper,JSON.stringify({k,a,v}));
+    }
+    assert.ok(x.side*(value-scores.get(compressed.key))<=compressed.regret);
+    if (scores.size>1) {
+      const d=orderedStats[w]??={edges:0,certified:0,gained:0,lost:0,skipped:0,tails:0};
+      d.edges+=compressed.edges;
+      d.certified+=Number(compressed.certified);
+      d.gained+=Number(compressed.certified && !result.certified);
+      d.lost+=Number(!compressed.certified && result.certified);
+      d.skipped+=compressed.skipped;
+      d.tails+=compressed.tails;
+    }
     assert.ok(result.edges<=plan.edges);
     assert.equal(result.alternatives.length,scores.size);
     for (const a of result.alternatives) {
@@ -181,9 +300,11 @@ if (process.argv.includes("--bounds")) {
   assert.equal(checks,2067);
   assert.equal(direct[16].certified,654);
   assert.equal(direct[16].lost,0);
+  assert.deepEqual([1,4,16].map(w=>orderedStats[w].certified),[194,503,658]);
+  for (const v of Object.values(orderedStats)) assert.equal(v.lost,0);
   assert.equal(summary[16].cases,668);
   assert.ok(summary[16].optimal>summary[16].oldOptimal);
-  console.log({checks,certified,uncertainValue,nativeEdges,summary,direct,sample:JSON.stringify(sample)});
+  console.log({checks,certified,uncertainValue,nativeEdges,summary,direct,orderedStats,sample:JSON.stringify(sample)});
   process.exit(0);
 }
 function verify(s,k,phase) {

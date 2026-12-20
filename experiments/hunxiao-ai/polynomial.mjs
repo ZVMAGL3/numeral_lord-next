@@ -171,7 +171,7 @@ function floorByPassing(sim,x,side,left) {
 
 // Spend every available reinforcement on a surviving anchor. For each
 // possible handoff count h, bound the remaining hostile physical commands.
-function reserveFloor(sim,x,side,left) {
+function reserveFloor(sim,x,side,left,minimum=0) {
   const n=sim.cells.length, a=x.t.a;
   const first=x.side===side;
   const dist=new Int32Array(n).fill(-1), queue=[];
@@ -216,7 +216,9 @@ function reserveFloor(sim,x,side,left) {
       protectedCells[i]=1;
       lit.push(i);
     }
-    if (!lit.length) return -limit;
+    // A safe anchor at or above the cutoff can absorb the entire balance.
+    // The cutoff disappears at handoff, so later purchases are unrestricted.
+    if (!lit.length || (minimum && !lit.some(i=>i>=minimum))) return -limit;
     for (const i of lit) for (const j of sim.adj[i]) {
       if (!protectedCells[j] && a[j]*side>0 && sim.land[j] && (dist[j]<0 || dist[j]>moves)) {
         protectedCells[j]=1;
@@ -335,11 +337,11 @@ export function sandwich(sim,start,commands,width=sim.cells.length,reserve=true)
 
 // Threshold proof search. A proposition is either demonstrated, disproved,
 // or unresolved. Never count a budget cutoff as a proof.
-function thresholdEngine(sim,start,commands,budget,reserve) {
+function thresholdEngine(sim,start,commands,budget,reserve,ordered=false) {
   domain(start,commands);
   check(budget,"budget");
   const table=new Map();
-  let edges=0, hits=0;
+  let edges=0, hits=0, skipped=0, tails=0;
   const root = {x:start,lo:-limit,hi:limit};
   function decide(node,left,t) {
     if (node.lo>=t) return true;
@@ -350,27 +352,46 @@ function thresholdEngine(sim,start,commands,budget,reserve) {
       return node.lo>=t;
     }
     const max=x.side===1;
+    // Only the current player needs a reachable purchase index.
     if (reserve && !node.bounded) {
       node.bounded=true;
-      node.lo=Math.max(reserveFloor(sim,x,1,left),floorByPassing(sim,x,1,left));
-      node.hi=-Math.max(reserveFloor(sim,x,-1,left),floorByPassing(sim,x,-1,left));
+      node.lo=Math.max(reserveFloor(sim,x,1,left,max?node.minimum:0),floorByPassing(sim,x,1,left));
+      node.hi=-Math.max(reserveFloor(sim,x,-1,left,max?0:node.minimum),floorByPassing(sim,x,-1,left));
       if (node.lo>node.hi) throw Error("empty interval");
       if (node.lo>=t) return true;
       if (node.hi<t) return false;
     }
     if (!node.children) {
       const moves=sim.legal(x);
+      if (ordered && x.phase==="reinforcement") {
+        let representative=false;
+        for (const [key,e] of moves) {
+          if (e.i===undefined) continue;
+          // With one command left every purchase has identical economic
+          // value. With two left and >=2 points, the next command is
+          // still ours and can only transfer stock or trigger a handoff.
+          const tail=left===1 || (left===2 && x.funds[x.side]>=2);
+          if (e.i<(node.minimum??0)) {
+            moves.delete(key);
+            skipped++;
+          } else if (tail && representative) {
+            moves.delete(key);
+            tails++;
+          } else representative=true;
+        }
+      }
       if (edges+moves.size>budget) return;
       node.children=[];
       for (const [key,e] of moves) {
         const y=sim.step(x,e);
         edges++;
-        const id=left+"#"+identity(y);
+        const minimum=ordered && e.type==="reinforce-unit" && y.side===x.side ? e.i : 0;
+        const id=left+"#"+minimum+"#"+identity(y);
         let c=table.get(id);
         if (!c) {
           const v=economy(y);
           const leaf=y.winner || left===1;
-          c={x:y,v,lo:leaf?v:-limit,hi:leaf?v:limit};
+          c={x:y,v,minimum,lo:leaf?v:-limit,hi:leaf?v:limit};
           table.set(id,c);
         } else hits++;
         node.children.push({key,c});
@@ -396,7 +417,7 @@ function thresholdEngine(sim,start,commands,budget,reserve) {
     if (node.hi<t) return false;
     if (resolved) throw Error("inconsistent threshold");
   }
-  return {root,decide,stats:()=>({edges,hits,states:table.size})};
+  return {root,decide,stats:()=>({edges,hits,skipped,tails,states:table.size})};
 }
 
 export function prove(sim,start,commands,budget=sim.cells.length**2*commands,reserve=false) {
@@ -522,13 +543,16 @@ export function orbitGame(sim,start,commands,width=sim.cells.length**2,reduce=tr
 
 // All root actions share a depth-indexed table. Bounds are compared in
 // actor units. The threshold engine itself keeps the original root signs.
-export function certifyMove(sim,start,commands,budget=sim.cells.length**2*commands) {
+export function certifyMove(sim,start,commands,budget=sim.cells.length**2*commands,ordered=false) {
   domain(start,commands);
   check(budget,"budget");
+  // At most one unit can be added to a stack per command.
+  if (ordered && start.t.a.some(v=>Math.abs(v)>0x7fffffff-commands))
+    throw RangeError("unsupported stack range");
   if (!commands || start.winner) throw RangeError("live decision required");
   const moves=sim.legal(start);
   if (budget<moves.size) return {certified:false,edges:0,regret:Infinity};
-  const {decide,stats}=thresholdEngine(sim,start,commands,budget-moves.size,true);
+  const {decide,stats}=thresholdEngine(sim,start,commands,budget-moves.size,true,ordered);
   const side=start.side;
   const lo=n=>side===1?n.lo:-n.hi, hi=n=>side===1?n.hi:-n.lo;
   const roots=[];

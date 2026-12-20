@@ -1,3 +1,4 @@
+import { suggest } from "./similarity.js";
 import { encodePlan, infer } from "./turn-net.js";
 import weights from "./turn-net.json";
 import { getLegalIntents } from "@numeral-lord/game-core";
@@ -122,11 +123,12 @@ export function chooseAiIntent(state, terrains, units, conditions, options = {})
   const net = options.net === undefined ? weights : options.net;
   const compatible = prior && prior.signature === signature && prior.net === net && prior.round + 1 === state.turn.round;
   sim.assessments = compatible ? prior.assessments : new Map();
-  const reused = compatible &&
-    action && !bank && funds === income(sim.root, 1) && !sim.root.spent.some(Boolean) &&
-    !sim.root.counter.some(Boolean) && prior.replies.find(k =>
+  const fresh = compatible && action && !bank && funds === income(sim.root, 1) &&
+    !sim.root.spent.some(Boolean) && !sim.root.counter.some(Boolean);
+  const reused = fresh && prior.replies.find(k =>
       !k.winner && k.t.a.every((v, i) => v === sim.root.a[i]));
   sim.stats.reusedVisits = reused?.n ?? 0;
+  sim.stats.similarHints = fresh && !reused ? suggest(sim, prior.replies, moves, hints) : 0;
   const roots = plans(sim, sim.root, 1, funds, Math.floor(budget * (action ? 0.31 : 0.22)),
     5, { action, moves, hints });
   if (!roots.length) {

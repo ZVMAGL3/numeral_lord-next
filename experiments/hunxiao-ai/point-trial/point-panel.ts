@@ -35,6 +35,24 @@ export class AnalysisPanel{
   this.worker.postMessage({more:true,epoch:this.epoch})
  }
  constructor(private board,private url,private weights,private button,private label,private redraw){
+  const clear=document.createElement('button')
+  clear.id='clearAnalysis'
+  clear.textContent='清空数据'
+  clear.title='暂停并清空训练室分析缓存、胜率和节点计数，保留当前对局及棋谱'
+  clear.style.cssText='flex:none;font-size:11px;padding:2px 5px;line-height:1.5;border-radius:6px'
+  this.pause.after(clear)
+  clear.onclick=()=>{
+   this.worker?.terminate()
+   this.worker=null
+   this.cache.clear()
+   this.keys=new WeakMap()
+   this.key=null
+   this.data=null
+   this.continuous=true
+   this.paused=true
+   this.epoch++
+   this.redraw()
+  }
   button.onclick=()=>{this.enabled=!this.enabled;redraw()}
   this.toggle.onclick=()=>{
    this.continuous=!this.continuous
@@ -107,27 +125,29 @@ export class AnalysisPanel{
   if(!s||!data){this.board.badges([]);label.title='';label.textContent='正在分析…';return}
   const groups=new Map()
   const details=[]
-  const format=v=>v==null?'未知':v===1?'必胜':'必败'
+  const redActs=s.players[s.turn.currentPlayerId].seat===1
+  const format=v=>v==null?'…':v===1?'必胜':v===0?'必败':pct(oddsPair(v,redActs).actor)
   let estimate
-  for(const {move:m,score,hint,branchCount,groupCount} of data.rows){
-   const count=branchCount||'—'
-   const groupLabel=groupCount||'—'
+  for(const {move:m,score,hint,branchCount,nodes,groupNodes} of data.rows){
+   const count=nodes
+   const groupLabel=groupNodes
    const from=m.unitId?s.units[m.unitId].cellId:'结束阶段'
    const dest=m.destinationId??m.targetId
-   details.push(from+(dest?' → '+dest:'')+'　'+format(score)+'　'+count)
+   const pair=oddsPair(score,redActs)
+   details.push(from+(dest?' → '+dest:'')+'　'+(pair?'红 '+pct(pair.red)+' / 绿 '+pct(pair.green):'…')+'　子局面 '+count+'　结局 '+branchCount)
    if(!m.unitId){if(!endButton.disabled)estimate=format(score)+" · "+count;continue}
    if(selected&&selected!==m.unitId)continue
    const id=selected?(m.destinationId??m.targetId??s.units[m.unitId].cellId):s.units[m.unitId].cellId
    const g=groups.get(id)??{score,hint:false,label:selected?count:groupLabel}
    g.hint ||= hint
-   g.score=g.score===1||score===1?1:g.score==null||score==null?null:0
+   if(score!=null)g.score=g.score==null?score:Math.max(g.score,score)
    groups.set(id,g)
   }
   if(estimate!==endButton.dataset.estimate){
    if(estimate)endButton.dataset.estimate=estimate
    else delete endButton.dataset.estimate
   }
-  const best=1
+  const best=Math.max(...(selected?[...groups.values()]:data.rows).map(r=>r.score).filter(Number.isFinite))
   this.board.badges([...groups].map(([id,{score:v,hint,label:count}])=>({kind:'analysis',cellId:id,empty:!s.cells[id].unitId,active:v===best,color:v===best?0x79ebda:0xe3f2ff,text:(hint?"↗":"")+format(v)+"\n"+count})))
   const side=s.players[s.turn.currentPlayerId].seat===1?'红':'绿'
   const status=data.solved?'全部终局':this.paused?'已暂停':this.continuous?'穷举中':'快速分析'
@@ -136,6 +156,6 @@ export class AnalysisPanel{
   const line2='本层展开 '+data.expanded.toLocaleString()+' · 本层结局 '+data.layerUnique.toLocaleString()+' · 累计去重 '+data.unique.toLocaleString()+(!this.continuous&&!data.solved?' · 点击加搜':'')
   const summary=line1+'\n'+line2
   if(label.textContent!==summary)label.textContent=summary
-  label.title='每层为一方行动及增援。本层展开按局面和剩余层数去重，所有走法共享搜索进度。棋盘下排和顶部统计各深度已发现的结局并集，包含提前终局。不同深度到达同一局面也只计一次。相同结局在各走法内分别计一次，在总数中只计一次。必胜和必败仅显示已证明的结果。未知表示当前深度或时间内尚未证明胜负。— 表示尚未到达结局。\n'+details.join('\n')
+  label.title='每层为一方行动及增援。本层展开按局面和剩余层数去重，所有走法共享搜索进度。棋盘下排为各走法累计发现的去重子局面数，含中间局面。顶部结局只计提前终局和深度边界。胜率按最近完整层的双方最优兵力比估算，未经实战校准。必胜和必败只显示已证明的结果。\n'+details.join('\n')
  }
 }

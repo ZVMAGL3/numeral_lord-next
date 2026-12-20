@@ -5,6 +5,7 @@ type Api = {
   io(): number;
   position(): number;
   evaluate(id:number, depth:number, ms:number, limit:number):number;
+  estimate(id:number, depth:number, ms:number):number;
   edges(id:number, outer:number, inner:number):number;
   metrics():void;
 };
@@ -37,6 +38,7 @@ export function createGraph(bytes:Uint8Array<ArrayBuffer>) {
   }
   return {position,
     evaluate:(id:number,depth:number,ms:number,limit=0xffffffff)=>wasm.evaluate(id,depth,ms,limit),
+    estimate:(id:number,depth:number,ms:number)=>wasm.estimate(id,depth,ms),
     *pages(id:number) {
       let outer=0, inner=0;
       for (;;) {

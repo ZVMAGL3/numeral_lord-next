@@ -234,7 +234,7 @@ impl Cursor {
 #[derive(Clone, Copy)]
 struct Progress {
     next: Cursor,
-    best: i8,
+    best: f64,
     done: bool,
 }
 #[derive(Default)]
@@ -245,7 +245,7 @@ struct Graph {
     pool: Vec<u8>,
     links: Path,
     data: Vec<NodeData>,
-    values: HashMap<(usize, usize), Progress>,
+    values: HashMap<(usize, usize, bool), Progress>,
     generated: usize,
     solved: usize,
     hits: usize,
@@ -386,18 +386,39 @@ impl Graph {
             return Some(end);
         }
     }
-    fn solve(&mut self, id: usize, left: usize, end: f64, limit: usize) -> Option<i8> {
+    fn solve(
+        &mut self,
+        id: usize,
+        left: usize,
+        end: f64,
+        limit: usize,
+        estimate: bool,
+    ) -> Option<f64> {
         let x = &self.states[id];
         // Buying cannot end the game. If the horizon is the next handoff,
         // every allocation has the same unresolved proof status.
-        if x.winner != 0 || left == 0 || (left == 1 && !x.action) {
-            return Some(x.winner as i8);
+        if x.winner != 0 {
+            return Some(x.winner as f64);
+        }
+        // Estimates are display-only. Keep +/-1 exclusive to proven outcomes.
+        if estimate && left == 0 {
+            let board = x.unpack(&self.pool).b;
+            let (mut diff, mut total) = (0i64, 0i64);
+            for a in board.a {
+                diff += a as i64;
+                total += (a as i64).abs();
+            }
+            let bound = 1.0 - f64::EPSILON;
+            return Some((diff as f64 / total.max(1) as f64).clamp(-bound, bound));
+        }
+        if !estimate && (left == 0 || (left == 1 && !x.action)) {
+            return Some(0.0);
         }
         let side = x.side;
-        let key = (id, left);
+        let key = (id, left, estimate);
         let mut p = *self.values.entry(key).or_insert(Progress {
             next: Cursor::default(),
-            best: -side as i8,
+            best: -side as f64,
             done: false,
         });
         if p.done {
@@ -412,14 +433,14 @@ impl Graph {
                 break;
             };
             let depth = left - (self.states[child].side != side) as usize;
-            let score = self.solve(child, depth, end, limit)?;
+            let score = self.solve(child, depth, end, limit, estimate)?;
             if side > 0 {
                 p.best = p.best.max(score)
             } else {
                 p.best = p.best.min(score)
             }
 
-            if p.best == side as i8 {
+            if p.best == side as f64 {
                 self.cuts += 1;
                 break;
             }
@@ -486,8 +507,14 @@ pub extern "C" fn position() -> usize {
 #[no_mangle]
 pub extern "C" fn evaluate(id: usize, left: usize, ms: f64, limit: usize) -> f64 {
     GRAPH.with_borrow_mut(|g| {
-        g.solve(id, left, time() + ms, limit)
-            .map(f64::from)
+        g.solve(id, left, time() + ms, limit, false)
+            .unwrap_or(f64::NAN)
+    })
+}
+#[no_mangle]
+pub extern "C" fn estimate(id: usize, left: usize, ms: f64) -> f64 {
+    GRAPH.with_borrow_mut(|g| {
+        g.solve(id, left, time() + ms, usize::MAX, true)
             .unwrap_or(f64::NAN)
     })
 }

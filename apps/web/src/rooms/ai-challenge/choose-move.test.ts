@@ -323,3 +323,17 @@ it("spends a legal reinforcement even with no thinking time left", async () => {
     expect(getLegalIntents(state, coreTerrainCatalog, coreUnitCatalog)).toContainEqual(choice);
   }
 });
+
+it("keeps display estimates separate from exact proofs in both cache orders", async () => {
+  const { graph, sim } = await fixedGraph();
+  const x = sim.step(sim.root, sim.legal(sim.root).get("end-action-phase")!);
+  x.funds[1] = 3;
+  for (const first of [true, false]) {
+    const { id } = graph.position(sim, [], 1, true, x);
+    if (first) expect(graph.evaluate(id, 1, 100)).toBe(0);
+    expect(graph.estimate(id, 1, 0)).toBeNaN();
+    expect(graph.estimate(id, 1, 100)).toBeCloseTo(6 / 8);
+    expect(graph.evaluate(id, 1, 100)).toBe(0);
+    expect(graph.estimate(id, 1, 100)).toBeCloseTo(6 / 8);
+  }
+});

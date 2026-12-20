@@ -33,3 +33,20 @@ test("late origins propagate through converging actions, terminals and repeated 
   assert.deepEqual(result.ends, [[8, 9], [8, 9]]);
   assert.equal(result.visits.filter(id => id === 9).length, 2);
 });
+
+test("reports intermediate descendants from distant ID ranges before reaching leaves", () => {
+  const rows = [1, 2].map(id => ({ child: { id, x: {} }, left: 2 }));
+  const discovered = new Set();
+  const graph = {
+    *pages(id) {
+      if (id <= 2) {
+        for (let j = 0; j < 512; j++) yield [id * 512 + j, 1];
+      } else if (id < 2000) yield [id + 2000, 0];
+      else yield [id + 2000, 1];
+    }
+  };
+  const work = expandLayer(graph, rows, 2, () => assert.fail("too early"),
+    (id, mask) => { if (id >= 2000) discovered.add(mask); });
+  for (let i = 0; i < 1028; i++) work.next();
+  assert.deepEqual(discovered, new Set([1n, 2n]));
+});

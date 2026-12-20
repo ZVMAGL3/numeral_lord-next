@@ -48,14 +48,25 @@ class Arena{
   return child
  }
 }
+// Legacy material odds for the display only. The sign is relative to the
+// player choosing a move. Only terminals can reach either exact endpoint.
+function odds(value,depth){
+ if(value==null)return null
+ if(Math.abs(value)===1)return (1+value)/2
+ const ratio=Math.sqrt((1+Math.sqrt(5))/2)
+ const a=(1+value)*(depth%2?1/ratio:ratio)
+ return a/(a+1-value)
+}
 class Counts{
  union=new IdSet()
  groups=new Map()
+ nodeGroups=new Map()
  rows=new Map()
  constructor(moves){
   for(const {move,k} of moves){
    if(!this.groups.has(move.unitId))this.groups.set(move.unitId,new IdSet())
-   this.rows.set(k,{ends:new IdSet(),group:this.groups.get(move.unitId)})
+   if(!this.nodeGroups.has(move.unitId))this.nodeGroups.set(move.unitId,new IdSet())
+   this.rows.set(k,{nodes:new IdSet(),nodeGroup:this.nodeGroups.get(move.unitId),ends:new IdSet(),group:this.groups.get(move.unitId)})
   }
  }
 }
@@ -76,6 +87,8 @@ class Layer{
   this.statistics=expandLayer(arena.graph,this.rows,depth,(row,id,terminal)=>{
    if(!terminal)row.onlyTerminal=false
    this.add(row,id)
+  },(id,mask)=>{
+   for(let i=0;mask;i++,mask>>=1n)if(mask&1n)discover(this.rows[i].totals,id)
   })
  }
  add(row,id){
@@ -97,7 +110,7 @@ class Layer{
    if(r.done)continue
    const remaining=until-performance.now()
    if(remaining<=0)return
-   const v=this.arena.graph.evaluate(r.child.id,r.left,remaining)
+   const v=this.arena.graph.estimate(r.child.id,r.left,remaining)
    if(!Number.isFinite(v))return
    r.child.values.set(r.left,v)
    r.value=v;r.done=true
@@ -111,7 +124,11 @@ let current,epoch
 // Follow the graph, including unplayed paths. Distinct incoming edges must
 // update their own rows even if their parent's union already contains an ID.
 // Accumulated endpoints are independent of a particular search horizon.
+function discover(row,id){
+ if(row.nodes.add(id))row.nodeGroup.add(id)
+}
 function include(row,counts,id){
+ discover(row,id)
  if(!row.ends.add(id))return
  row.group.add(id);counts.union.add(id)
 }
@@ -294,9 +311,10 @@ function advance(run,next=false){
 function snapshot(s){
  const l=s.layer
  const rows=l.rows.map((r,i)=>{
-  const v=r.done&&l.depth>=s.depth?r.value:s.values?.[i]
+  const v=s.values?.[i]??(r.done?r.value:null)
   return {move:s.moves[i].move,ends:r.ends.size,branchCount:r.totals.ends.size,groupCount:r.totals.group.size,
-   score:v ? (1+v*s.root.x.side)/2 : null}
+   nodes:r.totals.nodes.size,groupNodes:r.totals.nodeGroup.size,
+   score:odds(v==null?null:v*s.root.x.side,s.depth||l.depth)}
  })
  return {key:s.key,rows,depth:s.depth,horizon:l.depth,
   layerUnique:l.union.size,

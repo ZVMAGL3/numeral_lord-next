@@ -274,14 +274,14 @@ function distinctCount(){
 function analyze(){
  if(finished){publish();return}
  if(!cursor&&!active&&!branches[0]?.replyIndex)baseline=distinctCount()
- const horizon=Math.min(10,4+batch*2);
- const until=performance.now()+100;
+ const horizon=batch===0?4:10;
+ const until=performance.now()+125;
  do{
   const root=branches[cursor]
   const b=root.replies?.[root.replyIndex]??root
   if(b.score===undefined){
    if(!active)active={sim:traversal(root.sim,batch),started:false};
-   const r=engine(root.s,active.sim,{legal:root.replies?[b.move]:b.legal,trace:true,shared:true,width:100000,maxDepth:horizon,
+   const r=engine(root.s,active.sim,{legal:root.replies?[b.move]:b.legal,trace:true,shared:true,width:3,maxDepth:horizon,
     maxTimeMs:active.retried?500:Math.max(90,Math.ceil(until-performance.now())),maxNodes:null,
     continuation:active.started?-4:-2});
    if(!r){if(active.retried)throw Error("当前局面不支持深搜");active.retried=true;break}

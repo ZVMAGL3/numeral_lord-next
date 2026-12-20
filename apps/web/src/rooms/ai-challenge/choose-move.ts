@@ -1,5 +1,6 @@
 import { coreTerrainCatalog, coreTerrainMod, coreMatchConditionCatalog, coreUnitCatalog } from "@numeral-lord/core-content";
 import { createRoamerSimulation, OutsideModel, createCommandCursor, type GameState, type TerrainCatalog } from "@numeral-lord/game-core";
+import { findFinish } from "./finish-turn";
 import { chooseAiIntent as genericSearch } from "./search";
 import weightsUrl from "./web-policy.bin?url";
 import { BOARD_COLUMNS, BOARD_ROWS, encodePosition } from "./encode-position";
@@ -29,19 +30,23 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
   if (legal.length <= 1) return legal[0];
 
   const team = state.players[state.turn.currentPlayerId]?.teamId;
-  const safe = legal.filter((intent) => {
+  const safe = [];
+  for (const intent of legal) {
     const result = branch.pushIntent(intent, "ai-challenge-root");
-    if (!result.accepted) return false;
+    if (!result.accepted) continue;
     branch.pop();
     const winners = result.state.result?.winningTeamIds;
-    return result.state.turn.phase !== "finished" || !winners?.length || winners.some((winner) => winner === team);
-  });
+    if (team && winners?.includes(team)) return intent;
+    if (result.state.turn.phase !== "finished" || !winners?.length) safe.push(intent);
+  }
+  if (safe.length === 1) return safe[0];
+  let tacticalNodes = 0;
   const restrict = safe.length > 0 && safe.length < legal.length;
   const intents = restrict ? safe : legal;
   const allowedRootKeys = restrict ? new Set(intents.map(aiIntentKey)) : undefined;
   const rootHints = new Map<string, number>();
   const options = () => ({
-    maxNodes: MAX_NODES,
+    maxNodes: MAX_NODES - tacticalNodes,
     maxTimeMs: Math.max(1, MAX_TIME_MS - (performance.now() - started)),
     ...(allowedRootKeys ? { allowedRootKeys } : {}),
     rootHints
@@ -54,7 +59,22 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
     }
   }
   try {
-    createRoamerSimulation(state, { patterns: coreTerrainMod.spatialPatterns ?? [], rules: coreTerrainMod.rules ?? [] });
+    const sim = createRoamerSimulation(state, { patterns: coreTerrainMod.spatialPatterns ?? [], rules: coreTerrainMod.rules ?? [] });
+    if (state.turn.phase === "action") {
+      const result = findFinish(sim, Math.min(started + MAX_TIME_MS, performance.now() + 24), 320);
+      tacticalNodes = result.nodes;
+      if (result.line && team) {
+        // Confirm the whole sequence with authoritative events and unit IDs.
+        let first;
+        for (const key of result.line) {
+          const move = branch.legal().find(m => sim.key(branch.state, m) === key);
+          if (!move || !branch.pushIntent(move, "finish-" + branch.depth).accepted) break;
+          first ??= move;
+        }
+        if (first && branch.state.result?.winningTeamIds.includes(team)) return first;
+        while (branch.depth) branch.pop();
+      }
+    }
   } catch (error) {
     if (!(error instanceof OutsideModel)) throw error;
     return fallback();

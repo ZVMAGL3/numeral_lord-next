@@ -1,47 +1,21 @@
 import { features } from "./features.js";
 import { predict } from "./predict.js";
 import models from "./value.json";
-import { getLegalIntents } from "@numeral-lord/game-core";
+import { getLegalIntents, powerCuts } from "@numeral-lord/game-core";
 import { planner, aiIntentKey } from "./planner.js";
 export { aiIntentKey };
-function generate(t, sim, side, points, style) {
-  const { a, p } = t, choices = [];
-  sim.threats(t, side);
-  const { base, exposure, pressure, risk, adj, land } = sim;
+function generate(t, sim, side, points, style, routes, cuts) {
+  const { a } = t;
+  const { base, exposure, pressure } = sim;
   const requests = new Map();
-  // Estimate income hanging off a single tile by temporarily removing that tile.
-  const near = (i) => adj[i].filter(k => p[k] && a[k] * side > 0);
-  const networks = (i) => {
-    const open = near(i), checked = new Set([i]);
-    let total = 0;
-    for (const j of open) {
-      if (checked.has(j))
-        continue;
-      const todo = [j];
-      checked.add(j);
-      let linked = false;
-      for (const k of todo) {
-        if (base[k])
-          linked = true;
-        for (const next of near(k))
-          if (!checked.has(next)) {
-            checked.add(next);
-            todo.push(next);
-          }
-      }
-      if (!linked)
-        total += todo.length;
-    }
-    return total;
-  };
-  for (const row of sim.routes(t)) {
+  for (const row of routes) {
     if (row.side !== side)
       continue;
     const { i, growth, hits, ports } = row;
     const old = side * a[i];
     let width = 0;
     const resistance = Math.max(exposure[i], pressure[i]);
-    const severity = resistance > 0 ? networks(i) : 0;
+    const severity = cuts[i];
     const link = base[i] ? 48 : 5.4 + Math.min(18, severity * 4.6);
     const danger = pressure[i] ? 1 : 0.58;
     // Plans buy an entire threshold. Paying part of a defense does not
@@ -111,8 +85,15 @@ const profiles = [
 function allocate(t, sim, side, points, profile, limit, bias) {
   const plan = [];
   let next = t;
+  if (!points || !sim.valid(limit))
+    return { t: sim.renew(t), plan };
+  // Buying changes friendly strengths only. Routes, enemy pressure and
+  // the supply graph stay fixed for this entire allocation.
+  sim.threats(t, side);
+  const routes = sim.routes(t);
+  const cuts = powerCuts(sim, { t });
   while (points && sim.valid(limit)) {
-    const requests = generate(next, sim, side, points, profile);
+    const requests = generate(next, sim, side, points, profile, routes, cuts);
     let pick = null, best = -1;
     for (const [i, entries] of requests) {
       for (const item of entries) {

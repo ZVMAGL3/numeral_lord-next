@@ -5,7 +5,7 @@ type Side = 1 | -1;
 
 /** Connect occupied anchors to a virtual source. A child subtree loses
  * power iff its lowest back edge cannot bypass the removed parent. */
-export function powerCuts(sim: Simulation, x: RoamerPosition) {
+export function powerCuts(sim: Pick<Simulation, "base" | "adj">, x: Pick<RoamerPosition, "t">) {
   const { a, p } = x.t;
   const source = a.length;
   const edges: number[][] = Array.from({ length: source + 1 }, () => []);

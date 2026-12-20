@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { coreMatchConditionCatalog, coreTerrainCatalog, coreUnitCatalog, createMatchFromMapCode } from "@numeral-lord/core-content";
+import { coreMatchConditionCatalog, coreTerrainCatalog, coreUnitCatalog, createMatchFromMapDefinition, createMatchFromMapCode } from "@numeral-lord/core-content";
 import { applyIntent, getLegalIntents } from "@numeral-lord/game-core";
 import { expect, it, vi } from "vitest";
 import { aiChallengeMap } from "../ai-match";
@@ -32,4 +32,23 @@ it("uses the generic engine outside the standard rules", async () => {
   const state = { ...root, settings: { ...root.settings, friendlyFire: true } };
   const intent = await chooseChallengeMove(state, coreTerrainCatalog);
   expect(getLegalIntents(state, coreTerrainCatalog, coreUnitCatalog)).toContainEqual(intent);
+});
+
+it("strikes with the supporting stack before risking the last anchor", async () => {
+  let state = createMatchFromMapDefinition({
+    version: 1, id: "ordered-assault", name: "Ordered assault", columns: 9,
+    terrain: "SS" + "M".repeat(79), terrainLegend: { S: "core/stronghold", M: "core/plain" },
+    requiredTerrainModIds: [], players: 2, teams: [1, 2],
+    soldiers: [[0, 1, 3], [1, 2, 3], [10, 1, 2]],
+    matchConditionIds: ["core/lose-all-survival-anchors", "core/last-team-standing"]
+  });
+  const team = state.players[state.turn.currentPlayerId]!.teamId;
+  for (const from of ["1,1", "0,0"]) {
+    const move = await chooseChallengeMove(state, coreTerrainCatalog);
+    expect(move).toEqual({ type: "attack-unit", unitId: state.cells[from]!.unitId, targetId: "1,0" });
+    const result = applyIntent(state, move!, "strike-" + from, coreTerrainCatalog, coreUnitCatalog, coreMatchConditionCatalog);
+    if (!result.accepted) throw new Error(result.error.code);
+    state = result.state;
+  }
+  expect(state.result?.winningTeamIds).toContain(team);
 });

@@ -50,6 +50,7 @@ class Arena{
  }
 }
 class Layer{
+ delta=[]
  union=new Set()
  groups=new Map()
  cursor=0
@@ -65,6 +66,10 @@ class Layer{
   })
   this.pending=this.rows.length
  }
+ add(row,id){
+  row.ends.add(id);row.group.add(id)
+  if(!this.union.has(id)){this.union.add(id);this.delta.push(id)}
+ }
  // Membership belongs to a first move. Transitions and minimax values
  // belong to states. Reaching a shared node never re-applies its moves.
  *walk(parent,k,left,row){
@@ -73,7 +78,7 @@ class Layer{
   yield
   if(!left||n.x.winner){
    if(!n.x.winner)row.onlyTerminal=false
-   row.ends.add(n.id);row.group.add(n.id);this.union.add(n.id)
+   this.add(row,n.id)
    return n.value??=value(n.x)
   }
   const mark=n.id*(this.depth+1)+left
@@ -109,25 +114,59 @@ class Layer{
 
 const history=new Map()
 let current,epoch
+// IDs are local to an arena. Relay only newly discovered leaves, with
+// their original distance measured in handoffs, through the played edges.
+function propagate(session){
+ const changed=[]
+ let ids=session.layer.delta,depth=session.layer.depth
+ session.layer.delta=[]
+ const seen=new Set([session.key])
+ while(ids.length&&session.parentKey&&!seen.has(session.parentKey)){
+  const parent=history.get(session.parentKey)
+  if(!parent||parent.arena!==session.arena)break
+  seen.add(parent.key)
+  depth+=Number(parent.root.x.side!==session.root.x.side)
+  const index=parent.moves.findIndex(m=>m.k===session.moveKey)
+  if(index<0||parent.root.edges.get(session.moveKey)!==session.root)break
+  if(depth>=parent.layer.depth){
+   let target=parent.layer
+   if(depth>target.depth){
+    if(!parent.future.has(depth))parent.future.set(depth,new Layer(parent.arena,parent.root,parent.moves,depth))
+    target=parent.future.get(depth)
+   }
+   const row=target.rows[index],before=row.ends.size
+   for(const id of ids)target.add(row,id)
+   ids=target.delta;target.delta=[]
+   if(row.ends.size>before)changed.push(snapshot(parent))
+  }
+  session=parent
+ }
+ return changed
+}
+function matches(x,y){
+ if(x.side===1)return identity(x)===identity(y)
+ const t={...x.t,a:x.t.a.map(v=>-v)}
+ return identity({...x,side:1,t,funds:{1:x.funds[-1],[-1]:x.funds[1]}})===identity(y)
+}
 function open(data){
- const {state,key,parentKey,move,sameActor}=data
+ const {state,key,parentKey,move}=data
  const saved=history.get(key)
  if(saved){history.delete(key);history.set(key,saved);return saved}
  const sim=createRoamerSimulation(state,rules)
  const moves=getLegalIntents(state,terrain,units).map(move=>({move,k:sim.key(state,move)}))
  const parent=history.get(parentKey)
- let arena,root,depth=1
- if(parent&&sameActor&&move){
+ let arena,root,depth=1,moveKey
+ if(parent&&move){
   const prior=parent.moves.find(m=>JSON.stringify(m.move)===JSON.stringify(move))
   if(prior){
    const reached=parent.arena.follow(parent.root,prior.k)
-   if(identity(reached.x)===identity(sim.root)){
-    arena=parent.arena;root=reached;depth=parent.layer.depth
+   if(matches(reached.x,sim.root)){
+    arena=parent.arena;root=reached;depth=Math.max(1,parent.layer.depth-Number(parent.root.x.side!==reached.x.side));moveKey=prior.k
    }
   }
  }
  if(!arena){arena=new Arena(sim);root=arena.root}
- const session={arena,root,moves,layer:new Layer(arena,root,moves,depth),key,depth:0}
+ const session={future:new Map(),arena,root,moves,layer:new Layer(arena,root,moves,depth),key,depth:0,parentKey:moveKey?parentKey:null,moveKey}
  // Replay only cached edges for a paused child. This preserves the parent's
  // discovered endpoints without generating or charging new moves.
  if(parent&&arena===parent.arena){
@@ -138,7 +177,7 @@ function open(data){
    while(stack.length){
     const [n,left]=stack.pop()
     if(!left||n.x.winner){
-     row.ends.add(n.id);row.group.add(n.id);session.layer.union.add(n.id)
+     session.layer.add(row,n.id)
      continue
     }
     const mark=n.id*(depth+1)+left
@@ -147,14 +186,15 @@ function open(data){
     for(const c of n.edges.values())stack.push([c,left-Number(c.x.side!==n.x.side)])
    }
   }
-  if(parent.depth){
+  const inherited=parent.depth-Number(parent.root.x.side!==root.x.side)
+  if(inherited>0){
    const values=moves.map(({k})=>{
     const n=root.edges.get(k)
     if(!n)return null
-    const left=parent.depth-Number(n.x.side!==root.x.side)
+    const left=inherited-Number(n.x.side!==root.x.side)
     return !left||n.x.winner?value(n.x):n.values.get(left)
    })
-   if(values.every(Number.isFinite)){session.depth=parent.depth;session.values=values}
+   if(values.every(Number.isFinite)){session.depth=inherited;session.values=values}
   }
  }
  history.set(key,session)
@@ -167,7 +207,10 @@ function advance(run,next=false){
  const s=current
  if(next&&run&&!s.layer.pending&&!s.finished){
   const d=s.layer.depth
-  s.layer=new Layer(s.arena,s.root,s.moves,d===1?2:d+2)
+  const nextDepth=d===1||d%2?d+1:d+2
+  const target=s.future.has(d+1)?d+1:nextDepth
+  s.layer=s.future.get(target)??new Layer(s.arena,s.root,s.moves,target)
+  s.future.delete(target)
  }
  const l=s.layer
  if(run&&l.pending)l.step(80)
@@ -176,18 +219,35 @@ function advance(run,next=false){
   s.values=l.rows.map(r=>r.value)
   s.finished=l.rows.every(r=>r.onlyTerminal)
  }
- const rows=l.rows.map((r,i)=>({
-  move:r.move,ends:r.ends.size,group:r.group.size,
-  score:odds(s.values?.[i]??(r.done?r.value:null),s.depth||l.depth)
- }))
- self.postMessage({key:s.key,epoch,rows,depth:s.depth,horizon:l.depth,
+ const changed=propagate(s)
+ self.postMessage({...snapshot(s),epoch,changed})
+}
+function snapshot(s){
+ const l=s.layer
+ let display=l
+ for(const layer of s.future.values())if(layer.depth>display.depth)display=layer
+ const rows=l.rows.map((r,i)=>{
+  const v=s.values?.[i]??(r.done?r.value:null)
+  let branch=l,group=l
+  for(const layer of s.future.values()){
+   if(layer.depth>branch.depth&&layer.rows[i].ends.size)branch=layer
+   if(layer.depth>group.depth&&layer.rows[i].group.size)group=layer
+  }
+  return {move:r.move,ends:r.ends.size,group:r.group.size,
+   branchDepth:branch.depth,branchCount:branch.rows[i].ends.size,
+   groupDepth:group.depth,groupCount:group.rows[i].group.size,
+   score:odds(v==null?null:v*s.root.x.side,s.depth||l.depth)}
+ })
+ return {key:s.key,rows,depth:s.depth,horizon:l.depth,
+  deeper:display.depth>l.depth?display.depth:null,deeperUnique:display.union.size,
   complete:!l.pending,solved:s.finished,
-  cursor:rows.length-l.pending,total:rows.length,unique:l.union.size})
+  cursor:rows.length-l.pending,total:rows.length,unique:l.union.size}
 }
 self.onmessage=async({data})=>{
  try{
   if(data.more){if(data.epoch===epoch)advance(true,true);return}
   if(data.mode==='analysis'){
+   if(current&&current.key!==data.key)history.set(current.key,current)
    epoch=data.epoch
    current=open(data)
    advance(!data.paused)

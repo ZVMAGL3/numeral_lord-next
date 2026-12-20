@@ -6,17 +6,36 @@
 :root{color-scheme:dark;font:16px/1.6 system-ui,sans-serif;background:#111820;color:#edf1f5}body{margin:0;padding:24px}main{max-width:1050px;margin:auto}h1{margin:0;font-size:28px}p{color:#aebbc8}header{display:flex;justify-content:space-between;gap:24px;align-items:center}.tag{border:1px solid #475769;border-radius:20px;padding:4px 14px;color:#bcd6df;font-size:13px}.layout{display:grid;grid-template-columns:minmax(0,2fr) minmax(240px,1fr);gap:22px;margin-top:20px}.panel{background:#19242f;border:1px solid #304355;border-radius:16px;padding:20px}svg{width:100%;display:block;max-height:670px}.cell{cursor:pointer}.cell:focus{outline:none}button,select{font:inherit;padding:9px 14px;border:1px solid #506174;border-radius:9px;background:#263847;color:#fff}button{cursor:pointer}button:hover:enabled{background:#375264}button:disabled{opacity:.45;cursor:default}.buttons{display:flex;flex-wrap:wrap;gap:10px;margin:15px 0}.primary{background:#276458;border-color:#3d9a82}.status{font-size:20px;line-height:1.6;margin:16px 0}.small{font-size:13px;color:#aebbc8}.error{color:#f4c581}#boardNote{min-height:26px}.legend{display:flex;flex-wrap:wrap;gap:14px;font-size:13px;color:#b8c7d5}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px}.players{margin:15px 0}.player{padding:9px;border-left:3px solid;margin:9px 0;background:#111b24}.number{font-weight:700;color:#fff}@media(max-width:740px){body{padding:14px}.layout{grid-template-columns:1fr}header{align-items:flex-start}.tag{max-width:170px}.panel{padding:12px}}
 </style><style>
 h2{margin:0;font-size:22px}.replay-progress{display:flex;align-items:center;gap:12px;margin:-4px 0 12px}.replay-progress input{flex:1;min-width:0;accent-color:#57e2a4}.replay-progress span{min-width:104px;text-align:right;font-size:13px;color:#aebbc8}.training-panel{margin-top:22px}.training-header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px}.training-header p{margin:6px 0 0}.training-games{display:grid;gap:10px}.training-game{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:12px 14px;border:1px solid #304355;border-radius:10px;background:#111b24}.training-details{display:grid;gap:2px}.training-score{font-weight:700;color:#e7d69b}.training-game button{flex:none}@media(max-width:740px){.training-header{align-items:flex-start;flex-direction:column}.training-game{align-items:flex-start;flex-direction:column}.training-game button{width:100%}.replay-progress span{min-width:88px}}
+.lab{margin-top:15px}.lab .buttons{align-items:center}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}.metrics div{background:#111b24;border-radius:10px;padding:11px 14px;font-size:13px;color:#aebbc8}.metrics strong{display:block;font-size:21px;color:#84e5c5;font-variant-numeric:tabular-nums}summary{cursor:pointer}#pv{overflow-wrap:anywhere;font-size:14px}#lab-state{font-weight:400;margin-left:8px}
 </style></head>
 <body><main>
 <header><div><h1>昏晓 · AI 试验</h1><p>固定地图，双人两队。仅使用核心默认规则：失去全部据点即淘汰，最后存活队伍获胜；没有临时回合胜负条件。</p></div><span class="tag" id="model">正在连接</span></header>
+<section class="panel lab">
+<div class="training-header"><h2>点数深搜 <span class="small" id="lab-state">等待启动</span></h2><button id="lab-pause" disabled>暂停</button></div>
+<div class="buttons">
+<button id="analyze">持续分析当前局面</button><button class="primary" id="arena">启动连续自对弈</button>
+<label>宽度 <select id="width"><option>2</option><option selected>3</option><option>4</option></select></label>
+<label>自对弈每步 <select id="pace"><option value="250">0.25 秒</option><option value="1000" selected>1 秒</option><option value="5000">5 秒</option><option value="10000">10 秒</option></select></label>
+</div>
+<div id="live-report" hidden>
+<div class="metrics">
+<div>完成深度<strong id="horizon"></strong></div><div>主线点差占比<strong id="balance"></strong></div>
+<div>逻辑节点<strong id="nodes"></strong></div><div>本步计算<strong id="elapsed"></strong></div>
+</div>
+<div id="curve" class="buttons"></div>
+<p id="line" class="number"></p><details><summary>查看双方主线和搜索统计</summary><p id="stats" class="small"></p><ol id="pv"></ol></details>
+</div>
+<p id="rate"></p>
+<div class="small">点差占比 =（行动方兵力 − 对方兵力）÷ 双方总兵力。正值代表行动方在主线末端领先。仅统计本次连续自对弈的终局胜率，不能用它预测当前局面。重新启动自对弈会清零。</div>
+</section>
 <div class="layout"><section class="panel"><svg id="board" viewBox="0 0 620 530" role="img" aria-label="昏晓棋盘"></svg>
 <div class="legend"><span><i class="dot" style="background:#BB5F5F"></i>玩家 1</span><span><i class="dot" style="background:#7BBB5E"></i>玩家 2</span><span>金边：据点</span><span>实线兵圈：通电</span><span>绿边：可行动目标</span></div><p id="boardNote" class="small">点击己方单位，再点击高亮目标；加点阶段点击单位即可加点。</p></section>
 <aside class="panel"><label>你控制 <select id="seat"><option value="1">玩家 1 · 先手</option><option value="2">玩家 2 · 后手</option></select></label>
-<div class="buttons"><button class="primary" id="new">开始新局</button><button id="watch">观看 AI 对战</button><button id="pause">暂停</button></div>
+<div class="buttons"><button class="primary" id="new">开始新局</button><button id="watch">旧版 AI 对战</button><button id="pause">暂停</button></div>
 <div class="buttons"><button id="load-replay">载入棋谱</button><button id="play-replay" disabled>播放棋谱</button><button id="previous-replay" disabled>上一步</button><button id="next-replay" disabled>下一步</button><input id="replay-file" type="file" accept="application/json,.json" hidden></div><div class="replay-progress"><input id="replay-seek" type="range" min="0" max="0" step="1" value="0" aria-label="棋谱进度" disabled><span id="replay-position">第 0 / 0 步</span></div><p id="replay-status" class="small">训练时不绘制棋盘；点击下方“查看棋谱”后会载入并自动播放。</p>
 <div id="status" class="status">正在读取局面</div><div id="players" class="players"></div>
 <div class="buttons"><button id="end-action">结束行动</button><button id="end-reinforcement">结束加点</button></div>
-<p class="small">观看模式：当前模型控制玩家 1，规则搜索控制玩家 2。两边初始兵力不同，可在命令行中交换席位评测。</p>
+<p class="small">旧版对战：当前模型控制玩家 1，规则搜索控制玩家 2。两边初始兵力不同，可在命令行中交换席位评测。</p>
 <p id="error" class="error"></p><p id="search" class="small"></p></aside></div>
 <section class="panel training-panel"><div class="training-header"><div><h2>训练对局与终局结果</h2><p class="small">新对局会加入列表，页面每 10 秒自动刷新。旧规则对局会标记出来，不能在当前规则下回放；当前规则的对局可直接载入上方棋盘逐步复盘。</p></div><button id="refresh-games">刷新列表</button></div><p id="training-count" class="small">正在读取训练记录…</p><div id="training-games" class="training-games"></div></section></main>
 <script>
@@ -24,9 +43,45 @@ let current,selected=null,pending=false,trainingGames=[],totalTrainingGames=0,tr
 const byId=id=>document.getElementById(id);
 async function api(path,data){const response=await fetch(path,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const result=await response.json();if(!response.ok)throw new Error(result.error||'请求失败');return result;}
 async function send(path,data){if(pending)return false;pending=true;try{current=await api(path,data);selected=null;return true;}catch(error){if(current)current.error=error.message;else byId('error').textContent=error.message;return false;}finally{pending=false;render();}}
+function renderLab(lab) {
+  const r=lab.report, arena=lab.mode==='arena', idle=lab.mode==='baseline';
+  const button=byId('lab-pause');
+  button.disabled=idle||lab.complete;
+  button.textContent=current.paused?'继续':'暂停';
+  byId('pause').disabled=lab.complete&&!idle;
+  byId('live-report').hidden=!r;
+  byId('analyze').disabled=!!current.state.result||pending;
+  byId('arena').disabled=pending;
+  byId('arena').textContent=arena?'重开自对弈并清零':'启动连续自对弈';
+  const games=lab.wins[0]+lab.wins[1]+lab.draws;
+  const rate=i=>games?(lab.wins[i]*100/games).toFixed(1)+'%':'—';
+  if(!byId('pace').dataset.initialized){byId('pace').value=String(lab.moveMs);byId('width').value=String(lab.width);byId('pace').dataset.initialized='1';}
+  byId('rate').textContent=arena?'已结束 '+games+' 局 · 先手 '+lab.wins[0]+' 胜（'+rate(0)+'） · 后手 '+lab.wins[1]+' 胜（'+rate(1)+'） · 平 '+lab.draws:'';
+  const end=current.error?'出错':!lab.complete?current.paused?'暂停中':'计算中':r?.positions>=129999?'已达局面上限':r?.depth>=24?'已达深度上限':'候选内已分胜负';
+  byId('lab-state').textContent=idle?'选择分析或连续自对弈':(arena?'第 '+lab.game+' 局 · ':'固定局面 · ')+'宽 '+lab.width+(arena?' · '+lab.moveMs/1000+' 秒/步':'')+' · '+(arena&&current.state.result?'等待下一局':end);
+  if(!r)return;
+  const score=x=>x==null?'—':Math.abs(x)===1?(x>0?'候选胜':'候选负'):(x>0?'+':'')+(100*x).toFixed(1)+'%';
+  byId('horizon').textContent='双方各 '+r.depth/2+' 轮';
+  byId('balance').textContent=score(r.score);
+  byId('nodes').textContent=r.nodes.toLocaleString('zh-CN');
+  byId('elapsed').textContent=(r.elapsedMs/1000).toFixed(2)+' 秒';
+  byId('stats').textContent=r.positions.toLocaleString()+' 个换手局面 · '+r.cutoffs+' 次剪枝 · '+r.hits+' 次精确命中 · '+(r.memoryBytes/1048576).toFixed(1)+' MiB';
+  byId('line').textContent='第 '+r.sequence+' 步后 · 玩家 '+r.seat+' 的建议走法　'+r.line[0];
+  byId('curve').replaceChildren(...r.iterations.map(i=>{
+    const el=document.createElement('span');el.className='tag';el.textContent=i.depth/2+'轮 '+score(i.score);return el;
+  }));
+  byId('pv').replaceChildren(...r.line.map((text,i)=>{
+    const li=document.createElement('li');li.textContent='玩家 '+(i%2?3-r.seat:r.seat)+'　'+text;return li;
+  }));
+}
+for(const [id,mode] of [['arena','arena'],['analyze','analysis']])byId(id).onclick=()=>{
+  stopReplayPlayback();
+  return send('/api/lab',{mode,width:Number(byId('width').value),ms:Number(byId('pace').value)});
+};
+byId('lab-pause').onclick=()=>send('/api/pause',{paused:!current.paused});
 const phaseNames={action:'行动',reinforcement:'加点',finished:'结束'};
-const snapshotKey=data=>JSON.stringify([data.state.sequence,data.state.turn.phase,data.state.turn.currentPlayerId,data.thinking,data.paused,data.watching,data.humanSeat,data.error,data.lastSearch?.elapsedMs,data.playback?.index,data.state.result]);
-function render(){if(!current)return;const {state,legal,powered}=current;const poweredSet=new Set(powered);const me='player-'+current.humanSeat;const mine=!current.watching&&!current.thinking&&!current.paused&&state.turn.currentPlayerId===me&&state.turn.phase!=='finished';
+const snapshotKey=data=>JSON.stringify([data.lab.mode,data.lab.report?.nodes,data.lab.report?.elapsedMs,data.lab.complete,data.lab.game,data.state.sequence,data.state.turn.phase,data.state.turn.currentPlayerId,data.thinking,data.paused,data.watching,data.humanSeat,data.error,data.lastSearch?.elapsedMs,data.playback?.index,data.state.result]);
+function render(){if(!current)return;renderLab(current.lab);const {state,legal,powered}=current;const poweredSet=new Set(powered);const me='player-'+current.humanSeat;const mine=!current.watching&&!current.thinking&&!current.paused&&state.turn.currentPlayerId===me&&state.turn.phase!=='finished';
 byId('model').textContent=current.model+' · '+current.device;byId('error').textContent=current.error||'';
 byId('status').textContent=state.result?(state.result.winningTeamIds.length?'队伍 '+state.result.winningTeamIds.map(x=>x.replace('team-','')).join('、')+' 获胜':'平局'):'第 '+state.turn.round+' 回合 · '+state.players[state.turn.currentPlayerId].displayName+' '+phaseNames[state.turn.phase]+(current.paused?'（已暂停）':current.thinking?' · AI 思考中':'');
 if(state.result?.message)byId('status').textContent=state.result.message;
@@ -52,7 +107,7 @@ byId('replay-seek').addEventListener('pointerdown',()=>{replaySeeking=true;if(re
 byId('load-replay').onclick=()=>byId('replay-file').click();byId('replay-file').onchange=async event=>{const input=event.currentTarget;const file=input.files?.[0];if(!file)return;try{const replay=JSON.parse(await file.text());replayDetails=replay.result||null;await send('/api/replay/load',{fingerprint:replay.fingerprint,actions:replay.actions});}catch(error){byId('error').textContent=error instanceof Error?error.message:String(error);}finally{input.value='';}};
 byId('previous-replay').onclick=()=>{stopReplayPlayback();return send('/api/replay/seek',{index:(current?.playback?.index||0)-1});};byId('next-replay').onclick=()=>{stopReplayPlayback();return send('/api/replay/seek',{index:(current?.playback?.index||0)+1});};
 for(const [id,type]of[['end-action','end-action-phase'],['end-reinforcement','end-reinforcement-phase']])byId(id).onclick=()=>{const index=current.legal.findIndex(x=>x.type===type);if(index>=0)send('/api/action',{index,sequence:current.state.sequence});};
-setInterval(async()=>{if(pending)return;try{const update=await api('/api/state');const changed=!current||snapshotKey(current)!==snapshotKey(update);if(current&&update.state.sequence!==current.state.sequence)selected=null;current=update;if(changed)render();}catch(error){byId('error').textContent=error.message;}},400);
+setInterval(async()=>{if(pending)return;try{const update=await api('/api/state');if(pending)return;const changed=!current||snapshotKey(current)!==snapshotKey(update);if(current&&update.state.sequence!==current.state.sequence)selected=null;current=update;if(changed)render();}catch(error){byId('error').textContent=error.message;}},400);
 api('/api/state').then(data=>{current=data;render();}).catch(error=>{byId('error').textContent=error.message;});
 void loadTrainingGames();setInterval(()=>{if(document.visibilityState==='visible')void loadTrainingGames();},10000);
 </script></body></html>

@@ -672,6 +672,7 @@ impl Plan {
         }
     }
 }
+#[derive(PartialEq, Eq)]
 struct Root {
     action: bool,
     order: Path,
@@ -1472,7 +1473,23 @@ pub extern "C" fn search() -> usize {
         max_depth: data[8].clamp(2, DEPTH as i32) as usize,
     };
     if let Some(old) = ACTIVE.with_borrow_mut(Option::take) {
-        if data[10] >= -1 {
+        if data[10] == -4
+            && old.map == engine.map
+            && old.root == engine.root
+            && old.bank == engine.bank
+            && old.tree[0].b == b
+            && old.tree[0].f == engine.tree[0].f
+            && old.width == engine.width
+            && old.rescue == engine.rescue
+        {
+            // Analysis on an unchanged position. Keep completed horizons
+            // and partial expansions, giving this slice a fresh work budget.
+            let mut retained = old;
+            retained.end = engine.end;
+            retained.budget = retained.nodes.saturating_add(engine.budget);
+            retained.max_depth = engine.max_depth;
+            engine = retained;
+        } else if data[10] >= -1 {
             engine.resume(old, data[10])
         }
     }

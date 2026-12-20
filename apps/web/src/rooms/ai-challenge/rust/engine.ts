@@ -1,6 +1,6 @@
 import type { createRoamerSimulation, GameIntent, GameState } from "@numeral-lord/game-core";
-import { aiIntentKey } from "../search";
-import type { TurnPlan } from "../turn-queue";
+import { aiIntentKey } from "../search.js";
+import type { TurnPlan } from "../turn-queue.js";
 
 type Simulation = ReturnType<typeof createRoamerSimulation>;
 type Options = {

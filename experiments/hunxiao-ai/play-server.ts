@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createLabSearch } from "./point-lab.js";
 import { createEnvironment } from "./environment.js";
 import { createHeuristicEvaluator, search, type Evaluator } from "./search.js";
 import { InferenceService } from "./runtime.js";
@@ -32,14 +33,91 @@ export async function startPlayServer(options: { checkpoint?: string | undefined
   let replayStates: GameState[] | undefined;
   let replayCursor = 0;
 
+  let mode: "baseline" | "analysis" | "arena" = "baseline";
+  let labReport: ReturnType<ReturnType<ReturnType<typeof createLabSearch>>>["report"] | null = null;
+  let wins = [0, 0], draws = 0, game = 1, width = 3, moveMs = 1000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pausedAt = 0, turnEnd = 0;
+  let tick: (() => void) | undefined;
+
+  function stopLab() {
+    clearTimeout(timer);
+    tick = undefined;
+    mode = "baseline";
+    labReport = null;
+  }
+
+  function startLab(arena: boolean) {
+    stopLab();
+    generation++;
+    thinking = false;
+    paused = false;
+    error = "";
+    lastSearch = null;
+    watching = true;
+    if (arena) {
+      state = env.initialState();
+      replayStates = undefined;
+      wins = [0, 0]; draws = 0; game = 1;
+    }
+    mode = arena ? "arena" : "analysis";
+    let searcher = createLabSearch();
+    let slice: ReturnType<typeof searcher> | undefined;
+    let playedAt = 0;
+    turnEnd = 0;
+    let nextGame = false;
+    tick = () => {
+      if (!tick || paused) return;
+      try {
+        if (nextGame) {
+          state = env.initialState();
+          searcher = createLabSearch();
+          nextGame = false;
+          game++;
+          labReport = null;
+        }
+        if (!turnEnd) turnEnd = performance.now() + 59000;
+        slice ??= searcher(state, env.legal(state), width);
+        const spent = labReport?.sequence === state.sequence ? labReport.elapsedMs : 0;
+        const result = slice(arena ? Math.max(5, Math.min(200, moveMs - spent)) : 250);
+        labReport = result.report;
+        if (!arena && labReport.done) { paused = true; tick = undefined; return; }
+        if (arena && (labReport.done || labReport.elapsedMs >= moveMs || performance.now() >= turnEnd - 400)) {
+          const actor = state.turn.currentPlayerId;
+          if (performance.now() >= turnEnd - 400) {
+            for (let i=0; i<2 && !state.result && actor===state.turn.currentPlayerId; i++) {
+              const end = env.legal(state).find(m => m.type.startsWith("end-"));
+              if (end) state = env.step(state,end);
+            }
+          } else state = env.step(state, result.play());
+          if (state.turn.currentPlayerId !== actor || state.result) turnEnd = 0;
+          slice = undefined;
+          playedAt = performance.now();
+          if (state.result) {
+            const winner = Object.values(state.players).find(p => state.result!.winningTeamIds.includes(p.teamId));
+            if (winner) wins[winner.seat-1] = wins[winner.seat-1]! + 1;
+            else draws++;
+            nextGame = true;
+          }
+        }
+        timer = setTimeout(tick, nextGame ? 2500 : Math.max(15, playedAt + 320 - performance.now()));
+      } catch (cause) {
+        error = cause instanceof Error ? cause.message : String(cause);
+        paused = true; tick = undefined;
+      }
+    };
+    timer = setTimeout(tick, 10);
+  }
+
   function snapshot() {
     return { state, legal: env.legal(state), powered: [...getPoweredUnitIds(state, coreTerrainCatalog)], humanSeat, watching, paused, thinking,
-      error, lastSearch, model: options.checkpoint ? basename(options.checkpoint) : "规则搜索基线", device: service?.stats.device ?? "CPU",
+      lab: { mode, report: labReport, wins, draws, game, complete: !tick, width, moveMs },
+      error, lastSearch, model: mode !== "baseline" ? "点数深搜 · Wasm" : options.checkpoint ? basename(options.checkpoint) : "规则搜索基线", device: mode === "baseline" ? service?.stats.device ?? "CPU" : "CPU",
       fingerprint: env.fingerprint, conditions: env.normalizedMap.matchConditionIds,
       playback: replayStates ? { active: true, index: replayCursor, totalActions: replayStates.length - 1 } : { active: false, index: 0, totalActions: 0 } };
   }
 
-  const isAiTurn = () => state.turn.phase !== "finished" && !paused
+  const isAiTurn = () => mode === "baseline" && state.turn.phase !== "finished" && !paused
     && (watching || state.players[state.turn.currentPlayerId]!.seat !== humanSeat);
 
   function scheduleAi() {
@@ -199,9 +277,18 @@ export async function startPlayServer(options: { checkpoint?: string | undefined
             ? { trainingFilterMessage: storedGame.trainingFilterMessage } : {})
         } }));
       }
-      else if (request.method === "POST" && request.url === "/api/new") {
+      else if (request.method === "POST" && request.url === "/api/lab") {
+        const data = await body(request);
+        if (data.mode !== "analysis" && data.mode !== "arena") throw new Error("未知分析方式");
+        if (data.mode === "analysis" && state.result) throw new Error("请先选择未结束的局面。");
+        width = data.width === 2 || data.width === 4 ? data.width : 3;
+        moveMs = data.ms === 250 || data.ms === 5000 || data.ms === 10000 ? data.ms : 1000;
+        startLab(data.mode === "arena");
+        response.end(JSON.stringify(snapshot()));
+      } else if (request.method === "POST" && request.url === "/api/new") {
         const data = await body(request);
         if (data.seat !== 1 && data.seat !== 2) throw new Error("seat must be 1 or 2");
+        stopLab();
         generation += 1;
         state = env.initialState();
         replayStates = undefined;
@@ -219,7 +306,6 @@ export async function startPlayServer(options: { checkpoint?: string | undefined
         const data = await body(request);
         if (data.fingerprint !== env.fingerprint) throw new Error("棋谱规则/特征指纹与当前实验环境不匹配。");
         if (!Array.isArray(data.actions) || data.actions.length > 10000) throw new Error("棋谱动作格式错误或超过 10000 步。");
-        generation += 1;
         const frames = [env.initialState()];
         let replayState = frames[0]!;
         for (const [index, action] of data.actions.entries()) {
@@ -233,6 +319,7 @@ export async function startPlayServer(options: { checkpoint?: string | undefined
           replayState = env.step(replayState, item.intent as GameIntent);
           frames.push(replayState);
         }
+        stopLab(); generation++;
         replayStates = frames;
         replayCursor = 0;
         state = frames[0]!;
@@ -250,6 +337,7 @@ export async function startPlayServer(options: { checkpoint?: string | undefined
           throw new Error("棋谱步数超出范围。");
         }
         generation += 1;
+        stopLab(); watching = false;
         replayCursor = data.index as number;
         state = replayStates[replayCursor]!;
         paused = true;
@@ -257,7 +345,13 @@ export async function startPlayServer(options: { checkpoint?: string | undefined
         response.end(JSON.stringify(snapshot()));
       } else if (request.method === "POST" && request.url === "/api/pause") {
         const data = await body(request);
-        paused = data.paused === true;
+        if (mode !== "baseline") {
+          clearTimeout(timer);
+          if (!paused && data.paused === true) pausedAt = performance.now();
+          if (paused && tick && data.paused !== true && turnEnd) turnEnd += performance.now() - pausedAt;
+          paused = data.paused === true || !tick;
+          if (!paused && tick) timer = setTimeout(tick, 10);
+        } else paused = data.paused === true;
         response.end(JSON.stringify(snapshot()));
         if (!paused) scheduleAi();
       } else if (request.method === "POST" && request.url === "/api/action") {
@@ -278,7 +372,7 @@ export async function startPlayServer(options: { checkpoint?: string | undefined
       response.end(JSON.stringify({ error: cause instanceof Error ? cause.message : String(cause) }));
     });
   });
-  server.on("close", () => { generation += 1; service?.close(); });
+  server.on("close", () => { stopLab(); generation += 1; service?.close(); });
   await new Promise<void>((resolveRun, rejectRun) => {
     server.once("error", rejectRun);
     server.listen(options.port, "127.0.0.1", () => { server.off("error", rejectRun); resolveRun(); });

@@ -166,6 +166,19 @@ function matches(x,y){
  const t={...x.t,a:x.t.a.map(v=>-v)}
  return identity({...x,side:1,t,funds:{1:x.funds[-1],[-1]:x.funds[1]}})===identity(y)
 }
+// Prove a commuting order by executing the same legal commands. Never
+// infer independence from coordinates (supply and exhaustion can change).
+function connectOrders(arena,start,path,expected){
+ for(let i=1;i<path.length;i++){
+  if(path.indexOf(path[i])!==i)continue
+  let n=start
+  for(const k of [path[i],...path.slice(0,i),...path.slice(i+1)]){
+   if(n.x.winner||n.x.side!==start.x.side||!arena.legal(n).has(k))break
+   n=arena.follow(n,k)
+   if(n===expected)break
+  }
+ }
+}
 function open(data){
  const {state,key,parentKey,move}=data
  const saved=history.get(key)
@@ -173,18 +186,23 @@ function open(data){
  const sim=createRoamerSimulation(state,rules)
  const moves=getLegalIntents(state,terrain,units).map(move=>({move,k:sim.key(state,move)}))
  const parent=history.get(parentKey)
- let arena,root,depth=1,turn=0
+ let arena,root,depth=1,turn=0,route=[]
  if(parent&&move){
   const prior=parent.moves.find(m=>JSON.stringify(m.move)===JSON.stringify(move))
   if(prior){
    const reached=parent.arena.follow(parent.root,prior.k)
    if(matches(reached.x,sim.root)){
-    arena=parent.arena;root=reached;depth=Math.max(1,parent.layer.depth-Number(parent.root.x.side!==reached.x.side));turn=parent.turn+Number(parent.root.x.side!==reached.x.side)
+    const flip=Number(parent.root.x.side!==reached.x.side)
+    arena=parent.arena;root=reached;depth=Math.max(1,parent.layer.depth-flip);turn=parent.turn+flip
+    route=[...parent.route,{node:parent.root,k:prior.k}]
+    const path=route.map(entry=>entry.k)
+    for(let i=0;i+1<route.length;i++)connectOrders(arena,route[i].node,path.slice(i),root)
+    if(flip)route=[]
    }
   }
  }
  if(!arena){arena=new Arena(sim);root=arena.root}
- const session={future:new Map(),arena,root,moves,layer:new Layer(arena,root,moves,depth),key,depth:0,turn}
+ const session={future:new Map(),arena,root,moves,layer:new Layer(arena,root,moves,depth),key,depth:0,turn,route}
  // Register all legal first edges before any one branch gets CPU time.
  for(const {k} of moves)arena.follow(root,k)
  // Replay only cached edges for a paused child. This preserves the parent's

@@ -51,25 +51,40 @@ class Arena{
   return child
  }
 }
+// Keep the display union independent of the solver's horizon and cursor.
+class Counts{
+ union=new Set()
+ groups=new Map()
+ rows=new Map()
+ constructor(moves){
+  for(const {move,k} of moves){
+   if(!this.groups.has(move.unitId))this.groups.set(move.unitId,new Set())
+   this.rows.set(k,{ends:new Set(),group:this.groups.get(move.unitId)})
+  }
+ }
+}
 class Layer{
  delta=[]
  union=new Set()
- groups=new Map()
  cursor=0
- constructor(arena,root,moves,depth){
+ constructor(arena,root,moves,depth,counts){
+  this.counts=counts
   this.arena=arena;this.root=root;this.depth=depth
   this.rows=moves.map(({move,k})=>{
    const row={move,k,onlyTerminal:true,ends:new Set(),seen:new Set()}
-   const id=move.unitId
-   if(!this.groups.has(id))this.groups.set(id,new Set())
-   row.group=this.groups.get(id)
+   row.totals=counts.rows.get(k)
    row.task=this.walk(root,k,depth,row)
    return row
   })
   this.pending=this.rows.length
  }
  add(row,id){
-  row.ends.add(id);row.group.add(id)
+  row.ends.add(id)
+  if(!row.totals.ends.has(id)){
+   row.totals.ends.add(id)
+   row.totals.group.add(id)
+   this.counts.union.add(id)
+  }
   if(!this.union.has(id)){this.union.add(id);this.delta.push(id)}
  }
  // Membership belongs to a first move. Transitions and minimax values
@@ -149,7 +164,7 @@ function propagate(session){
     if(index<0)continue
     let target=parent.layer
     if(depth>target.depth){
-     if(!parent.future.has(depth))parent.future.set(depth,new Layer(parent.arena,parent.root,parent.moves,depth))
+     if(!parent.future.has(depth))parent.future.set(depth,new Layer(parent.arena,parent.root,parent.moves,depth,parent.counts))
      target=parent.future.get(depth)
     }
     const row=target.rows[index],before=row.ends.size
@@ -202,7 +217,8 @@ function open(data){
   }
  }
  if(!arena){arena=new Arena(sim);root=arena.root}
- const session={future:new Map(),arena,root,moves,layer:new Layer(arena,root,moves,depth),key,depth:0,turn,route}
+ const counts=new Counts(moves)
+ const session={counts,future:new Map(),arena,root,moves,layer:new Layer(arena,root,moves,depth,counts),key,depth:0,turn,route}
  // Register all legal first edges before any one branch gets CPU time.
  for(const {k} of moves)arena.follow(root,k)
  // Replay only cached edges for a paused child. This preserves the parent's
@@ -247,7 +263,7 @@ function advance(run,next=false){
   const d=s.layer.depth
   const nextDepth=d===1||d%2?d+1:d+2
   const target=s.future.has(d+1)?d+1:nextDepth
-  s.layer=s.future.get(target)??new Layer(s.arena,s.root,s.moves,target)
+  s.layer=s.future.get(target)??new Layer(s.arena,s.root,s.moves,target,s.counts)
   s.future.delete(target)
  }
  const l=s.layer
@@ -262,24 +278,15 @@ function advance(run,next=false){
 }
 function snapshot(s){
  const l=s.layer
- let display=l
- for(const layer of s.future.values())if(layer.depth>display.depth)display=layer
  const rows=l.rows.map((r,i)=>{
   const v=s.values?.[i]??(r.done?r.value:null)
-  let branch=l,group=l
-  for(const layer of s.future.values()){
-   if(layer.depth>branch.depth&&layer.rows[i].ends.size)branch=layer
-   if(layer.depth>group.depth&&layer.rows[i].group.size)group=layer
-  }
-  return {move:r.move,ends:r.ends.size,group:r.group.size,
-   branchDepth:branch.depth,branchCount:branch.rows[i].ends.size,
-   groupDepth:group.depth,groupCount:group.rows[i].group.size,
+  return {move:r.move,ends:r.ends.size,branchCount:r.totals.ends.size,groupCount:r.totals.group.size,
    score:odds(v==null?null:v*s.root.x.side,s.depth||l.depth)}
  })
  return {key:s.key,rows,depth:s.depth,horizon:l.depth,
-  deeper:display.depth>l.depth?display.depth:null,deeperUnique:display.union.size,
+  layerUnique:l.union.size,
   complete:!l.pending,solved:s.finished,
-  cursor:rows.length-l.pending,total:rows.length,unique:l.union.size}
+  cursor:rows.length-l.pending,total:rows.length,unique:s.counts.union.size}
 }
 self.onmessage=async({data})=>{
  try{

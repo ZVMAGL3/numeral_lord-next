@@ -135,9 +135,9 @@ export class AnalysisPanel{
   const status=data.solved?'全部终局':this.paused?'已暂停':this.continuous?'穷举中':'快速分析'
   const progress=data.depth?data.depth+' 层已穷举':data.horizon+' 层计算中'
   const line1=side+'方 · '+progress+' · '+status
-  const line2='去重结局 '+data.unique.toLocaleString()+(data.deeper?' · 深层已发现 '+data.deeperUnique.toLocaleString():'')+' · 已完成 '+data.cursor+'/'+data.total+' 个首步'+(!this.continuous&&!data.solved?' · 点击加搜':'')
+  const line2='累计去重 '+data.unique.toLocaleString()+' · 已完成 '+data.cursor+'/'+data.total+' 个首步'+(!this.continuous&&!data.solved?' · 点击加搜':'')
   const summary=line1+'\n'+line2
   if(label.textContent!==summary)label.textContent=summary
-  label.title='每层为一方行动及增援。棋盘下排显示各走法在其最深一层已发现的不同结局数，包含提前终局。各层独立计数。相同结局在各走法内分别计一次，在总数中只计一次。胜率使用最近完整层的双方最优兵力比估计，未经实战校准。首层只显示已算完的走法。— 表示尚未到达结局。\n'+details.join('\n')
+  label.title='每层为一方行动及增援。棋盘下排和顶部统计各深度已发现的结局并集，包含提前终局。不同深度到达同一局面也只计一次。相同结局在各走法内分别计一次，在总数中只计一次。胜率使用最近完整层的双方最优兵力比估计，未经实战校准。首层只显示已算完的走法。— 表示尚未到达结局。\n'+details.join('\n')
  }
 }

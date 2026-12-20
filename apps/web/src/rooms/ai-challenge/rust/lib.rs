@@ -818,11 +818,9 @@ impl Rescue<'_> {
         None
     }
 }
-// Optional analysis accounting. Only charge work performed below a
-// root edge. Candidate generation and rescue probes are shared work.
+// Optional per-plan estimates. Reachability is tracked by endpoint, not visits.
 #[derive(Default)]
 struct EdgeWork {
-    nodes: usize,
     depth: usize,
     exact: f64,
 }
@@ -1567,7 +1565,6 @@ impl Search {
                 // beating the incumbent inside the window needs a full search.
                 let probe = self.fast && best.is_some() && alpha.next_up() < beta;
                 let high = if probe { alpha.next_up() } else { beta };
-                let before = self.nodes;
                 let result = self.visit(next, left - 1, -high, -alpha).and_then(|child| {
                     if probe && -child.value > alpha && -child.value < beta {
                         self.visit(next, left - 1, -beta, -alpha)
@@ -1581,7 +1578,6 @@ impl Search {
                             work.resize_with(i + 1, EdgeWork::default);
                         }
                         let row = &mut work[i];
-                        row.nodes += self.nodes - before;
                         if let Some(r) = result {
                             // A fail-low or cutoff is not an exact estimate.
                             if -r.value > alpha && -r.value < beta && left >= row.depth {
@@ -1844,7 +1840,11 @@ pub extern "C" fn search() -> usize {
         tree: vec![Box::new(Node::new(b, 1, data[2] as usize, false))],
         index: Index::default(),
         nodes: 0,
-        budget: data[4] as usize,
+        budget: if data[4] == -1 && data[9] & 8 != 0 {
+            usize::MAX
+        } else {
+            data[4] as usize
+        },
         end: time() + data[5] as f64,
         reuse: data[0] == 2,
         hits: 0,
@@ -1922,7 +1922,6 @@ pub extern "C" fn search() -> usize {
                 // Keep zero-cost slots so indices stay stable across slices.
                 let bits = row.exact.to_bits();
                 buf.extend([
-                    row.nodes as i32,
                     row.depth as i32,
                     bits as i32,
                     (bits >> 32) as i32,

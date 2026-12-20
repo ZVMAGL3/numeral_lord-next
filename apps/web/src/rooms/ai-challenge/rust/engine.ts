@@ -4,7 +4,7 @@ import type { TurnPlan } from "../turn-queue.js";
 type Simulation = ReturnType<typeof createRoamerSimulation>;
 type Options = {
   legal: readonly GameIntent[];
-  maxNodes: number;
+  maxNodes: number | null;
   width?: number;
   continuation?: number;
   trace?: boolean;
@@ -37,7 +37,7 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
     // Header, then variable-length rows [stack, flags, counter, degree, ...neighbors], then legal roots.
     const input = view();
     input.set([phase === "action" ? (reuse ? 2 : 1) : 0, +pass, funds[1]!, funds[-1]!,
-      options.maxNodes, Math.ceil(options.maxTimeMs), order.length, options.width ?? 2, options.maxDepth ?? 12, Number(options.rescue ?? true) | (Number(options.progressive ?? true) << 1) | (Number(options.fast ?? true) << 2) | (Number(!!options.trace) << 3) | (Number(!!options.shared) << 4), options.continuation ?? -3]);
+      options.maxNodes ?? -1, Math.ceil(options.maxTimeMs), order.length, options.width ?? 2, options.maxDepth ?? 12, Number(options.rescue ?? true) | (Number(options.progressive ?? true) << 1) | (Number(options.fast ?? true) << 2) | (Number(!!options.trace) << 3) | (Number(!!options.shared) << 4), options.continuation ?? -3]);
     let pos = 11;
     for (let i = 0; i < n; i++) {
       const adj = sim.adj[i]!;
@@ -67,7 +67,7 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
       i += moves + buys;
     }
     previous = signature(state.turn.round + 1);
-    const work: { outcome: string; nodes: number; depth: number; value: number; moves: number[]; buys: number[] }[] = [];
+    const work: { outcome: string; depth: number; value: number; moves: number[]; buys: number[] }[] = [];
     let graph;
     if (options.trace) {
       const address = wasm.trace();
@@ -75,14 +75,14 @@ export function createPointEngine(bytes: Uint8Array<ArrayBuffer>) {
       const words = new Int32Array(out.buffer, address, view.getInt32(0, true));
       graph = { unique: words[1]!, generation: words[2]!, stepHits: words[3]!, stateHits: words[4]!, sharedHits: words[5]!, retained: words[6]!, actionJoins: words[7]!, actionStates: words[8]! };
       for (let i = 9; i < words.length;) {
-        const nodes = words[i]!, depth = words[i+1]!, value = view.getFloat64((i+2)*4, true);
-        const m = words[i+4]!, n = words[i+5]!;
-        i += 6;
+        const depth = words[i]!, value = view.getFloat64((i+1)*4, true);
+        const m = words[i+3]!, n = words[i+4]!;
+        i += 5;
         const start = i + m + n;
         let end = start + 5;
         while (end < words.length && words[end] !== -1) end += 2;
         const outcome = words.subarray(start,end).join(",");
-        work.push({ outcome, nodes, depth, value, moves: Array.from(words.subarray(i,i+m)), buys: Array.from(words.subarray(i+m,start)) });
+        work.push({ outcome, depth, value, moves: Array.from(words.subarray(i,i+m)), buys: Array.from(words.subarray(i+m,start)) });
         i = end + 1;
       }
     }

@@ -19,7 +19,7 @@ export class AnalysisPanel{
  state=null
  worker=null
  data=null
- target=2048
+ target=1
  continuous=true
  paused=false
  busy=false
@@ -30,23 +30,23 @@ export class AnalysisPanel{
  pump(){
   if(!this.state||!this.data||!this.worker||this.failed||this.busy||document.hidden||this.paused)return
   if(this.data?.solved)return
-  if(!this.continuous&&this.data?.depth&&this.data?.visits>=this.target)return
+  if(!this.continuous&&this.data.depth&&!this.data.cursor&&this.data.complete&&(this.data.unique>=this.target||this.data.stalled))return
   this.busy=true
-  this.worker.postMessage({more:true,epoch:this.epoch,limit:this.continuous?512:Math.min(512,this.target-this.data.visits)})
+  this.worker.postMessage({more:true,epoch:this.epoch})
  }
  constructor(private board,private url,private weights,private button,private label,private redraw){
   button.onclick=()=>{this.enabled=!this.enabled;redraw()}
   this.toggle.onclick=()=>{
    this.continuous=!this.continuous
    this.paused=false
-   if(!this.continuous)this.target=Math.max(2048,this.data?.visits??0)
+   if(!this.continuous)this.target=Math.max(1,this.data?.unique??0)
    this.paint();this.pump()
   }
   this.pause.onclick=()=>{this.paused=!this.paused;this.paint();this.pump()}
   document.addEventListener('visibilitychange',()=>this.pump())
   label.onclick=()=>{
    if(this.continuous)return
-   if(this.data&&this.data.visits>=this.target){this.target=this.data.visits*2;this.paint();this.pump()}
+   if(this.data&&!this.busy){this.target=Math.max(1,this.data.unique*2);this.data.stalled=false;this.paint();this.pump()}
   }
  }
  update(state,selected,map,moves,index,initial,parent){
@@ -60,7 +60,7 @@ export class AnalysisPanel{
    this.state=state
    this.epoch++;this.busy=false;this.failed=false
    this.data=this.cache.get(key)??null
-   this.target=2048
+   this.target=1
    if(state&&!this.worker){
     const w=this.worker=new Worker(this.url)
     const fail=()=>{if(this.worker===w){this.failed=true;this.label.textContent='当前局面不支持点数分析或分析中断';w.terminate();this.worker=null}}
@@ -100,7 +100,7 @@ export class AnalysisPanel{
   const {state:s,data,selected,label}=this
   this.toggle.setAttribute('aria-pressed',String(this.continuous))
   this.toggle.textContent=this.continuous?'∞ 持续分析':'快速分析'
-  this.toggle.title=this.continuous?'切换为限次分析':'切换为持续分析'
+  this.toggle.title=this.continuous?'切换为按去重分支数分析':'切换为持续分析'
   this.pause.hidden=!this.continuous
   this.pause.textContent=this.paused?'继续':'暂停'
   const endButton=document.getElementById('end'),alert=document.getElementById('cutAlert')
@@ -109,7 +109,7 @@ export class AnalysisPanel{
    if(alert)alert.hidden=true
   }
   if(this.failed)return
-  if(!s||!data){delete label.dataset.visits;delete label.dataset.inherited;this.board.badges([]);label.title='';label.textContent='正在分析分支…';return}
+  if(!s||!data){this.board.badges([]);label.title='';label.textContent='正在分析分支…';return}
   const groups=new Map()
   const details=[]
   const redActs=s.players[s.turn.currentPlayerId].seat===1
@@ -138,7 +138,7 @@ export class AnalysisPanel{
   const status=data.solved?'已终局':this.paused?'已暂停':this.continuous?'计算中':'快速分析'
   const progress=data.inherited!=null?'继承分支 · 剩余 '+data.inherited+' 层':data.depth?data.depth+' 层 · '+data.reported+' 批均值':'初算中'
   const line1=side+'方候选 · '+progress+' · 第 '+data.batch+' 批 '+data.cursor+'/'+data.total+' · '+status
-  const line2='去重分支 '+(data.unique?data.unique.toLocaleString()+' 支':'—')
+  const line2='去重分支 '+(data.unique?data.unique.toLocaleString()+' 支':'—')+(!this.continuous&&data.complete?(data.stalled?' · 本批无新增':'')+' · 点击加搜':'')
   const summary=line1+'\n'+line2
   if(label.textContent!==summary)label.textContent=summary
   label.title='换手时对手最佳应手继承上一步的互补胜率。分支按已发现的本回合换手或提前终局去重。相同结局在各走法内分别计一次，在总数中只计一次。↗ 为继承的路线估计，子局面算完后替换。— 表示尚无分支数据。上排为行动方估计胜率，未经实战校准。对手刚增援，兵力为己方的 √φ 倍时按 50% 计算。每批用 ln(√φ × 己方兵力 ÷ 对方兵力) 作为对数赔率，再转成概率并按同深度平均。0% 和 100% 仅代表已搜索分支。下排为去重分支数。起点合并各落点的结局，选中后分开显示。\n'+details.join('\n')

@@ -19,9 +19,7 @@ function winEstimate(diff){
 }
 // Keep compact per-position totals independently of the two resident Wasm arenas.
 const history=new Map(),hot=new Map(),statistics=new WeakMap()
-let currentKey,priorNodes=0,sessionNodes=0,link,inherit
-// The Rust counters are cumulative within one arena. Charge each delta
-// once to a command prefix tree. Never split shared root work by weight.
+let currentKey,link,inherit,baseline,stalled
 // Only compare endpoints within the same actor's turn. A direct handoff
 // has already changed perspective, so normalize its stacks to the old actor.
 function endpoint({t,funds,winner},sign){
@@ -43,12 +41,7 @@ function include(target,source){
  for(const id of source)target.outcomes.add(id)
 }
 function recordWork(b,root,result){
- const prev=active.previous??[]
- const next=[]
- for(const [i,row] of result.work.entries()){
-  const delta=row.nodes-(prev[i]??0)
-  next.push(row.nodes)
-  if(i<prev.length&&delta<=0&&!row.depth)continue
+ for(const row of result.work){
   ;(b.outcomes??=new Set()).add(row.outcome)
   const path=[]
   if(root.s.turn.phase==='action'){
@@ -58,29 +51,24 @@ function recordWork(b,root,result){
   let children=b.children??=new Map()
   for(const code of path){
    let node=children.get(code)
-   if(!node)children.set(code,node={nodes:0,children:new Map()})
+   if(!node)children.set(code,node={children:new Map()})
    ;(node.outcomes??=new Set()).add(row.outcome)
-   node.nodes+=delta
    if(row.depth&&(node.depth==null||row.depth>node.depth||row.depth===node.depth&&row.value>node.value)){
     node.depth=row.depth;node.value=row.value
    }
    children=node.children
   }
  }
- active.previous=next
 }
-function mergeCounts(target,source,previous){
+function mergePrefixes(target,source){
  for(const [code,node] of source){
-  const old=previous?.get(code)
-  const delta=node.nodes-(old?.nodes??0)
   let dest=target.get(code)
-  if(!dest)target.set(code,dest={nodes:0,children:new Map()})
+  if(!dest)target.set(code,dest={children:new Map()})
   include(dest,node.outcomes)
-  dest.nodes+=Math.max(0,delta)
   if(node.depth&&(!dest.depth||node.depth>=dest.depth)){
    dest.depth=node.depth;dest.value=node.value
   }
-  mergeCounts(dest.children,node.children,old?.children)
+  mergePrefixes(dest.children,node.children)
  }
 }
 function restorePrefixes(state,prior){
@@ -94,21 +82,17 @@ function restorePrefixes(state,prior){
   // Auto-stop can skip the explicit end-action command.
   const prefix=prior.children.get(code)??(state.turn.phase==='reinforcement'?prior.children.get(-1)?.children.get(code):null)
   if(!prefix)continue
-  const extra=prefix.nodes-(child.carried??0)
   include(child,prefix.outcomes)
-  child.nodes+=Math.max(0,extra)
   child.children??=new Map()
-  mergeCounts(child.children,prefix.children,child.previousPrefix)
-  child.previousPrefix=structuredClone(prefix.children)
-  child.carried=Math.max(child.carried??0,prefix.nodes)
+  mergePrefixes(child.children,prefix.children)
   if(prefix.depth)child.traceScore=winEstimate(prefix.value)
  }
 }
 function park(){
  if(!currentKey)return
- const rows=branches.map(({move,nodes,scores,samples,display,pv,hint,reply,backed,pendingPV,replies,replyIndex,completed,children,carried,traceScore,outcomes,previousPrefix})=>({move,nodes,scores,samples,display,pv,hint,reply,backed,pendingPV,replies,replyIndex,completed,children,carried,traceScore,outcomes,previousPrefix}))
+ const rows=branches.map(({move,scores,samples,display,pv,hint,reply,backed,pendingPV,replies,replyIndex,completed,children,traceScore,outcomes})=>({move,scores,samples,display,pv,hint,reply,backed,pendingPV,replies,replyIndex,completed,children,traceScore,outcomes}))
  history.delete(currentKey)
- history.set(currentKey,{rows,cursor,batch,reported,common,priorNodes,finished,link,inherit})
+ history.set(currentKey,{rows,cursor,batch,reported,common,baseline,stalled,finished,link,inherit})
  if(active)hot.set(currentKey,{active,engine})
  if(history.size>128){
   const oldest=history.keys().next().value
@@ -134,15 +118,14 @@ function switchTo(data){
   }else engine=createPointEngine(bytes)
  }
  graph=statistics.get(engine)
- priorNodes=0;link=null;inherit=null
+ baseline=0;stalled=false;link=null;inherit=null
  if(saved){
   for(const [i,row] of saved.rows.entries())Object.assign(branches[i],row)
-  ;({cursor,batch,reported,common,priorNodes,finished,link,inherit}=saved)
+  ;({cursor,batch,reported,common,baseline,stalled,finished,link,inherit}=saved)
   if(data.sameActor&&link?.key===parentKey){
    const prior=history.get(parentKey)?.rows[link.index]
    if(prior){
     restorePrefixes(state,prior)
-    priorNodes=prior.nodes
    }
   }
   publish();return
@@ -151,7 +134,6 @@ function switchTo(data){
  const index=move&&parent?parent.rows.findIndex(r=>JSON.stringify(r.move)===JSON.stringify(move)):-1
  const prior=parent?.rows[index]
  if(prior){
-  priorNodes=prior.nodes
   link={key:parentKey,index,flip:!data.sameActor}
   if(!data.sameActor&&prior.completed&&prior.display!=null&&!prior.backed){
    // Re-root the exact reply set that was used to price this handoff.
@@ -182,7 +164,7 @@ function switchTo(data){
    }
   }
  }
- if(data.paused||priorNodes||prior?.outcomes?.size)publish()
+ if(data.paused||prior?.outcomes?.size)publish()
  else analyze()
 }
 function start(state){
@@ -199,7 +181,7 @@ function start(state){
    const replies=getLegalIntents(s,terrain,units).map(m=>{
     const t=applyIntent(s,m,'reply-check',terrain,units,conditions)
     const score=t.state.result?(t.state.result.winningTeamIds.includes(s.players[s.turn.currentPlayerId].teamId)?1:-1):undefined
-    return {move:m,outcomes:t.state.result?terminal(sim,s,m):undefined,nodes:0,samples:new Map(),scores:new Map(),score}
+    return {move:m,outcomes:t.state.result?terminal(sim,s,m):undefined,samples:new Map(),scores:new Map(),score}
    })
    branches.push({move,s,sim,replies,replyIndex:0,outcomes:new Set([endpoint(sim.root,-1)])});continue
   }
@@ -214,7 +196,7 @@ function start(state){
 let cursor,batch,active,reported,common;
 function resetStream(){
  cursor=batch=reported=common=0;active=null;
- for(const b of branches){b.nodes=0;b.scores=new Map();b.samples=new Map()}
+ for(const b of branches){b.scores=new Map();b.samples=new Map()}
  finished=branches.every(b=>b.score!==undefined)
 }
 // Vary legal edge order only. Keep cell indices, topology and rules intact.
@@ -281,22 +263,26 @@ function publish(){
   changed.push({key:e.key,index:e.index,unique:all.size,group:group.size,count:row.outcomes?.size??0})
   e=parent.link
  }
- const rows=branches.map(b=>({move:b.move,ends:b.outcomes?.size??0,group:groups.get(b.move.unitId).size,nodes:b.nodes,carried:b.carried??0,hint:!!inherit&&(b.hint!=null||b.traceScore!=null),score:b.score===undefined?(inherit?(b.hint??b.traceScore??null):(b.backed?.value??b.display??b.hint??b.traceScore??null)):winEstimate(b.score)}));
- const visits=rows.reduce((sum,row)=>sum+row.nodes,0);
- const carried=rows.reduce((sum,r)=>sum+r.carried,0)
- self.postMessage({unique:union.size,changed,graph,valueHits,sharedHits,carried,updates:propagate(),inherited:inherit?.depth,key:currentKey,sessionNodes,priorNodes,depth:common,rows,total,visits,epoch,solved:finished,batch:batch+1,reported,cursor})
+ const rows=branches.map(b=>({move:b.move,ends:b.outcomes?.size??0,group:groups.get(b.move.unitId).size,hint:!!inherit&&(b.hint!=null||b.traceScore!=null),score:b.score===undefined?(inherit?(b.hint??b.traceScore??null):(b.backed?.value??b.display??b.hint??b.traceScore??null)):winEstimate(b.score)}));
+ self.postMessage({unique:union.size,changed,graph,valueHits,sharedHits,updates:propagate(),inherited:inherit?.depth,key:currentKey,complete:!active&&!cursor&&!branches[0]?.replyIndex&&batch>0,stalled,depth:common,rows,total,epoch,solved:finished,batch:batch+1,reported,cursor})
+}
+function distinctCount(){
+ const ids=new Set()
+ for(const b of branches)for(const id of b.outcomes??[])ids.add(id)
+ return ids.size
 }
 function analyze(){
  if(finished){publish();return}
+ if(!cursor&&!active&&!branches[0]?.replyIndex)baseline=distinctCount()
  const horizon=batch===0?4:10;
  const until=performance.now()+125;
  do{
   const root=branches[cursor]
   const b=root.replies?.[root.replyIndex]??root
   if(b.score===undefined){
-   if(!active)active={sim:traversal(root.sim,batch),nodes:0,started:false};
+   if(!active)active={sim:traversal(root.sim,batch),started:false};
    const r=engine(root.s,active.sim,{legal:root.replies?[b.move]:b.legal,trace:true,shared:true,width:3,maxDepth:horizon,
-    maxTimeMs:active.retried?500:Math.max(90,Math.ceil(until-performance.now())),maxNodes:20000000,
+    maxTimeMs:active.retried?500:Math.max(90,Math.ceil(until-performance.now())),maxNodes:null,
     continuation:active.started?-4:-2});
    if(!r){if(active.retried)throw Error("当前局面不支持深搜");active.retried=true;break}
    graph=r.graph;statistics.set(engine,graph)
@@ -305,15 +291,13 @@ function analyze(){
    sharedHits+=Math.max(0,graph.sharedHits-(active.sharedHits??0))
    active.hits=hits;active.sharedHits=graph.sharedHits
    recordWork(b,root,r);
-   const delta=r.nodes-active.nodes;
-   b.nodes+=Math.max(0,delta);sessionNodes+=Math.max(0,delta);
-   if(root.replies)root.nodes+=Math.max(0,delta);
-   active.nodes=r.nodes;
    active.started=true;
    if(r.depth&&r.pv[0])b.pendingPV=r.pv;
    for(const row of r.iterations)b.scores.set(row.depth,row.score);
-   if(r.depth===0&&delta>0)break;
-   if(!r.settled&&r.depth<horizon&&r.positions<129998&&delta>0)break;
+   // Widening can hit the arena guard a few slots before it is full.
+   const full=r.positions>=129998||(r.positions>129900&&active.positions===r.positions)
+   active.positions=r.positions
+   if(!r.settled&&r.depth<horizon&&!full)break;
    if(!r.depth)throw Error("没有完整的搜索层");
    // An early elimination applies to this sample only.
    if(r.settled&&Math.abs(r.score)===1&&r.positions<129998)
@@ -325,7 +309,7 @@ function analyze(){
    root.replyIndex=0
   }
   if(++cursor===total){
-   cursor=0;batch++;
+   cursor=0;batch++;stalled=distinctCount()===baseline;
    const live=branches.flatMap(x=>x.replies??[x]).filter(x=>x.score===undefined);
    const depth=Math.min(horizon,...live.map(x=>Math.max(...x.scores.keys())));
    for(const x of live){
@@ -350,7 +334,7 @@ function analyze(){
      const value=r=>r.score===undefined?r.display:winEstimate(r.score)
      const best=root.replies.reduce((a,b)=>value(a)>=value(b)?a:b)
      // Keep partial work in its original arena. Transfer only the
-     // last completed batch, including its per-reply node counts.
+     // last completed batch, including the reachable outcomes.
      root.completed=structuredClone(root.replies)
      root.display=1-value(best)
      root.reply=best.pv

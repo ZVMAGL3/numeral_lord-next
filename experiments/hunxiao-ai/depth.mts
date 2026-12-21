@@ -1,5 +1,5 @@
 // From the repository root, use tsx --tsconfig experiments/hunxiao-ai/tsconfig.json
-// experiments/hunxiao-ai/depth.mts [--reuse]. Metrics are cumulative with --reuse.
+// experiments/hunxiao-ai/depth.mts [--midgame] [--reuse] [--extended]. Metrics are cumulative with --reuse.
 import { readFileSync } from "node:fs";
 import { coreTerrainCatalog, coreTerrainMod, coreUnitCatalog, coreMatchConditionCatalog,
   createMatchFromMapDefinition } from "../../packages/core-content/src/index.ts";
@@ -47,13 +47,14 @@ for (const [name, x, ms] of cases.slice(midgame ? 2 : 0)) {
     if (Number.isFinite(result)) calls.set(depth, (calls.get(depth) ?? 0) + 1);
     return result;
   } };
-  const r = solveRoots(measured, sim, keys, t + ms, undefined, Infinity, side, () => {
+  const budget = process.argv.includes("--extended") ? 30000 : ms;
+  const r = solveRoots(measured, sim, keys, t + budget, undefined, Infinity, side, () => {
     completedMs.push(Math.round(performance.now() - t));
   });
   if (!r) throw Error("Unsupported benchmark position");
   const elapsed = Math.round(performance.now() - t);
-  const { states, bytes: memory, streamed, hits, cuts, boundHits, grouped, symbolic, reused, sectors, frozen, localHits, families, deferred, four, narrowed, ordered } = graph.metrics();
-  console.log(JSON.stringify({ name, warm, elapsed, states, MiB: Math.round(memory / 1048576),
-    streamed, hits, cuts, boundHits, grouped, symbolic, reused, sectors, frozen, localHits, families, deferred, four, narrowed, ordered, depth: r.estimateDepth, completedMs,
+  const { states, bytes: memory, streamed, hits, cuts, boundHits, grouped, symbolic, reused, sectors, frozen, localHits, families, deferred, four, narrowed, matrices, sharedSteps, adaptive, covered, mixed, strikes, ordered } = graph.metrics();
+  console.log(JSON.stringify({ name, warm, budget, elapsed, states, MiB: Math.round(memory / 1048576),
+    streamed, hits, cuts, boundHits, grouped, symbolic, reused, sectors, frozen, localHits, families, deferred, four, narrowed, matrices, sharedSteps, adaptive, covered, mixed, strikes, ordered, depth: r.estimateDepth, completedMs,
     nextDepthFinished: sim.root.phase === "action" ? calls.get(r.estimateDepth + 1) ?? 0 : undefined, values: r.estimates }));
 }

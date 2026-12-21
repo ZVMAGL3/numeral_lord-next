@@ -89,7 +89,7 @@ impl Reach {
         }
         order
     }
-    fn distances(map: &Map, stop: u128) -> Vec<[u8; N]> {
+    pub(super) fn distances(map: &Map, stop: u128) -> Vec<[u8; N]> {
         let mut cost = vec![[255; N]; N];
         // Mobile force is |stack|-power. Disconnecting a stack cannot
         // increase it. A continuing capture must be powered, and entering
@@ -196,7 +196,7 @@ impl Reach {
     // A powered guard cannot leave its cell except through a failed
     // attack or a cut. Enemies cannot approach during our action phase.
     // Grow an invariant powered component from these safe anchors.
-    fn permanent(&self, map: &Map, b: &Board, side: i32) -> u128 {
+    pub(super) fn permanent(&self, map: &Map, b: &Board, side: i32) -> u128 {
         let mut fixed = 0;
         for i in bits(b.power) {
             if b.a[i] * side > 0 && !map.adj[i].iter().any(|&j| b.a[j] * side < 0) {
@@ -269,7 +269,7 @@ impl Reach {
         idle
     }
 
-    fn costs(&mut self, map: &Map, b: &Board, foes: u128, sources: u128) -> &[[u8; N]] {
+    pub(super) fn costs(&mut self, map: &Map, b: &Board, foes: u128, sources: u128) -> &[[u8; N]] {
         // Every arrival beside a surviving enemy anchor ends that
         // stack's turn. Only stacks already adjacent can attack it.
         // Even if all of them hit, some anchors are guaranteed to stay.

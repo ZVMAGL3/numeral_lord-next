@@ -542,17 +542,27 @@ it("matches exhaustive spending across separated sectors and four handoffs", asy
   }
   expect(fast.metrics().localHits).toBeGreaterThan(0);
   compare("DADBBBBBBAD", [[0,1,2],[2,2,2],[9,2,1],[10,2,1]], 1, 4, true);
+  expect(fast.metrics().matrices).toBeGreaterThan(0);
+  expect(fast.metrics().sharedSteps).toBeGreaterThan(0);
+  expect(fast.metrics().adaptive).toBeGreaterThan(0);
+  expect(full.metrics().matrices).toBe(0);
+  // Adding inaccessible empty land exercises the wide-board solver.
+  const wide = "DADBBBBBBAD".padEnd(63, "B") + "A".repeat(18);
+  expect(compare(wide, [[0,1,2],[2,2,2],[9,2,1],[10,2,1]], 1, 4, true)).toBe(-0.5);
+  expect(fast.metrics().covered).toBeGreaterThan(0);
   expect(fast.metrics().symbolic).toBeGreaterThan(0);
   expect(fast.metrics().reused).toBeGreaterThan(0);
   expect(fast.metrics().families).toBeGreaterThan(0);
   expect(fast.metrics().deferred).toBeGreaterThan(0);
   // The quiet expansion is a legal defense against every assignment.
-  expect(compare("DADBBBBBBAD", [[0,1,2],[2,2,1],[9,1,1],[10,2,1]], 1, 4, true)).toBe(0.2);
+  expect(compare(wide, [[0,1,2],[2,2,1],[9,1,1],[10,2,1]], 1, 4, true)).toBe(0.2);
   const { four = 0, narrowed = 0 } = fast.metrics();
   expect(four + narrowed).toBeGreaterThan(0);
+  expect(compare(wide, [[0,1,2],[2,2,2],[9,1,2],[10,2,1]], -1, 4, true)).toBe(1 / 15);
+  expect(fast.metrics().mixed).toBeGreaterThan(0);
   // A saved allocation can auto-pass. More troops at 7 unlock an attack
   // even while the remote anchor at 0 is still a free coordinate.
-  const wake = compare("DBBBBBDAD".padEnd(80, "B") + "D",
+  const wake = compare("DBBBBBDAD".padEnd(36, "B") + "A".repeat(18) + "B".repeat(26) + "D",
     [[0,1,1],[6,2,1],[7,1,1],[8,1,1],[80,2,1]], 1, 3, true, 4);
   expect(wake).toBe(0.5);
   expect(fast.metrics().frozen).toBeGreaterThan(0);

@@ -3,8 +3,12 @@ use super::*;
 use std::cell::RefCell;
 #[path = "bounds.rs"]
 mod bounds;
+#[path = "cover.rs"]
+mod cover;
 #[path = "family.rs"]
 mod family;
+#[path = "matrix.rs"]
+mod matrix;
 #[path = "sectors.rs"]
 mod sectors;
 #[path = "sweep.rs"]
@@ -346,6 +350,13 @@ struct Graph {
     deferred: usize,
     four: usize,
     narrowed: usize,
+    matrices: usize,
+    shared_steps: usize,
+    adaptive: usize,
+    covered: usize,
+    mixed: usize,
+    strikes: usize,
+    routes: HashMap<u128, Vec<[u8; N]>>,
     reused: usize,
     sectors: usize,
     tables: sectors::Tables,
@@ -620,6 +631,16 @@ impl Graph {
             self.cuts += 1;
             return Some((ceiling, if ceiling == pass { 0 } else { u128::MAX }));
         }
+        if estimate
+            && x.b.spent == 0
+            && low != pass
+            && x.b.power.count_ones() >= 12
+            && self.defended(x, low * x.side as f64, end)
+        {
+            self.cuts += 1;
+            return Some((low, if low == pass { 0 } else { u128::MAX }));
+        }
+        let map = self.map.as_ref().unwrap();
         let mut moves = map.moves(&x.b, x.side);
         self.reach.order(map, x, &mut moves);
         let mut best = pass;
@@ -905,7 +926,10 @@ impl Graph {
             && own.count_ones() >= 2
             && funds <= 1000000
         {
-            let v = self.sweep(x, own, left, end, limit, alpha, beta)?;
+            let v = match self.matrix(x, left, end) {
+                Some(v) => v,
+                None => self.sweep(x, own, left, end, limit, alpha, beta)?,
+            };
             let interval = if v <= alpha {
                 (lo, v)
             } else if v >= beta {
@@ -1359,6 +1383,12 @@ pub extern "C" fn metrics() {
             g.deferred,
             g.four,
             g.narrowed,
+            g.matrices,
+            g.shared_steps,
+            g.adaptive,
+            g.covered,
+            g.mixed,
+            g.strikes,
         ]
         .into_iter()
         .enumerate()

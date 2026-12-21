@@ -1,14 +1,15 @@
 // Run via tsx --tsconfig experiments/hunxiao-ai/tsconfig.json
-// experiments/hunxiao-ai/verify-families.mts [2|3|4] [trials] [seed]
+// experiments/hunxiao-ai/verify-families.mts [2|3|4] [trials] [seed] [--wide]
 import { readFileSync } from "node:fs";
 import { coreTerrainMod, createMatchFromMapDefinition } from "../../packages/core-content/src/index.ts";
 import { createRoamerSimulation } from "../../packages/game-core/src/index.ts";
 import { createGraph } from "../../apps/web/src/rooms/ai-challenge/rust/graph.ts";
 
-const depth = Number(process.argv[2] ?? 4);
+const args = process.argv.filter(arg => arg !== "--wide");
+const depth = Number(args[2] ?? 4);
 if (![2, 3, 4].includes(depth)) throw Error("Expected 2, 3 or 4 handoffs");
-const trials = Number(process.argv[3] ?? 600);
-let seed = Number(process.argv[4] ?? 8232);
+const trials = Number(args[3] ?? 600);
+let seed = Number(args[4] ?? 8232);
 const pick = (n: number) => ((seed = (Math.imul(1664525, seed) + 1013904223) >>> 0) >>> 8) % n;
 const map = JSON.parse(readFileSync("apps/web/src/rooms/ai-challenge-map.json", "utf8"));
 const bytes = new Uint8Array(readFileSync("apps/web/src/rooms/ai-challenge/rust/point.wasm"));
@@ -16,10 +17,13 @@ const fast = createGraph(bytes);
 const full = createGraph(bytes, true);
 const cells = depth === 2 ? [0,1,2,6,7,8,72,80] : depth === 3 ? [0,1,2,9,10,11,18,19,20] : [0,1,2,9,10];
 const anchors = depth === 2 ? [0,2,3,5,6,7] : depth === 3 ? [0,3,6,8] : [0,2,4];
-const limit = depth === 4 ? 30000 : 16000;
-const totals = { compared: 0, oversized: 0, states: 0, families: 0, deferred: 0, four: 0, narrowed: 0 };
+const limit = depth === 4 ? 200000 : 16000;
+const totals = { compared: 0, oversized: 0, states: 0, families: 0, deferred: 0, four: 0, narrowed: 0, matrices: 0, sharedSteps: 0, adaptive: 0, covered: 0, mixed: 0, strikes: 0 };
 for (let trial = 0; trial < trials; trial++) {
   const terrain = Array(81).fill("B");
+  // Disconnected empty cells cannot affect play, but force the
+  // large-map dispatcher for an independent comparison.
+  if (depth > 2 && process.argv.includes("--wide")) terrain.fill("A",63);
   const soldiers = [];
   for (const [k, i] of cells.entries()) {
     const hub = anchors.includes(k);
@@ -61,7 +65,7 @@ for (let trial = 0; trial < trials; trial++) {
     throw Error(JSON.stringify({ trial, depth, expected, actual, terrain: terrain.join(""), soldiers, side, funds: x.funds }));
   }
   const m = fast.metrics();
-  for (const key of ["families", "deferred", "four", "narrowed"] as const) totals[key] += m[key]!;
+  for (const key of ["families", "deferred", "four", "narrowed", "matrices", "sharedSteps", "adaptive", "covered", "mixed", "strikes"] as const) totals[key] += m[key]!;
   totals.compared++;
   totals.states += seen.size;
 }

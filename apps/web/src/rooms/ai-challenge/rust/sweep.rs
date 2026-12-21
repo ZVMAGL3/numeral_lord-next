@@ -133,12 +133,23 @@ impl Sweep {
 
     // Negamax coordinates relative to the purchasing actor throughout.
     // A prefix represents all integer completions with sum <= balance.
-    fn visit(&mut self, g: &mut Graph, x: &State, slots: u128, mut a: f64, b: f64) -> Option<f64> {
+    fn visit(
+        &mut self,
+        g: &mut Graph,
+        x: &State,
+        slots: u128,
+        mut a: f64,
+        b: f64,
+        mask: Option<u128>,
+    ) -> Option<f64> {
         if time() >= self.end || g.states.len() >= self.limit {
             return None;
         }
         let money = x.funds[x.actor()];
         let variable = if money == 0 { 0 } else { slots };
+        if mask == Some(0) {
+            return Some(a);
+        }
         let upper = self.prove(g, x, variable, a).unwrap_or(1.);
         if upper <= a {
             if variable != 0 {
@@ -180,12 +191,31 @@ impl Sweep {
             return Some(v.min(upper));
         }
         let j = self.order[self.order.len() - variable.count_ones() as usize];
+        let mut pending = mask;
+        if pending.is_none()
+            && a > -1.
+            && (self.left == 4
+                || self.owned.count_ones() >= 6
+                || money >= 5
+                || x.b.power.count_ones() < 9)
+        {
+            let order = &self.order[self.order.len() - variable.count_ones() as usize..];
+            pending = g.cover(x, order, self.left, a, self.end);
+            if pending == Some(0) {
+                return Some(a);
+            }
+        }
         let mut best: f64 = -1.;
         for n in 0..=money {
             let mut z = *x;
             z.b.a[j] += x.side * n as i32;
             z.funds[x.actor()] -= n;
-            let v = self.visit(g, &z, slots & !bit(j), a, b)?;
+            let child = pending.map(|bits| {
+                let size = cover::count(variable.count_ones() as usize - 1, money - n);
+                pending = Some(bits.checked_shr(size as u32).unwrap_or(0));
+                bits & cover::low(size)
+            });
+            let v = self.visit(g, &z, slots & !bit(j), a, b, child)?;
             best = best.max(v);
             a = a.max(v);
             if a >= b {
@@ -217,7 +247,7 @@ impl Graph {
         };
         let (lo, hi) = if x.side > 0 { (a, b) } else { (-b, -a) };
         group
-            .visit(self, x, owned, lo, hi)
+            .visit(self, x, owned, lo, hi, None)
             .map(|v| v * x.side as f64)
     }
 }

@@ -403,3 +403,46 @@ it("prefers a better complete unresolved estimate to the first legal command", a
   expect(result.estimates[1]).toBeGreaterThan(result.estimates[0]!);
   expect(result.estimates[1]).toBeCloseTo(6 / 8);
 });
+
+it("matches exhaustive command minimax after bound hits, handoffs and root changes", async () => {
+  const { graph, sim } = await fixedGraph();
+  const atomic = createGraph(new Uint8Array(await readFile(new URL("./rust/point.wasm", import.meta.url))), true);
+  const visited = new Set<string>();
+  function expand(id: number, depth: number) {
+    const key = id + "/" + depth;
+    if (!depth || visited.has(key)) return;
+    visited.add(key);
+    for (const edge of atomic.commands(id, true)) {
+      if ((edge & 3) !== 2) expand(edge >>> 2, depth - (edge & 1));
+    }
+  }
+  const x = sim.root;
+  for (const [red, green, points, depth] of [[2, 1, 1, 3], [2, 2, 2, 2], [1, 3, 2, 2]] as const) {
+    x.t.a[0] = red;
+    x.t.a[8] = 1;
+    x.t.a[1] = -green;
+    x.t.a[80] = -1;
+    x.funds[1] = points;
+    x.funds[-1] = 1;
+    for (const side of [1, -1]) {
+      const root = { ...x, side };
+      const keys = [...sim.legal(root).keys()];
+      const fast = graph.position(sim, keys, side, false, root);
+      const full = atomic.position(sim, keys, side, false, root);
+      expand(full.id, depth);
+      // Warm the principal variation, then re-query descendants with
+      // full windows after the parent may have cut them off.
+      graph.estimate(fast.id, depth - 1, 2000);
+      for (const [i, id] of [fast.id, ...fast.children].entries()) {
+        const other = [full.id, ...full.children][i]!;
+        const expected = atomic.estimate(other, depth, 2000);
+        expect(Number.isFinite(expected)).toBe(true);
+        expect(graph.estimate(id, depth, 2000)).toBe(expected);
+        expect(graph.evaluate(id, depth, 2000)).toBe(Math.abs(expected) === 1 ? expected : 0);
+      }
+    }
+  }
+  expect(graph.metrics().cuts).toBeGreaterThan(0);
+  expect(graph.metrics().ordered).toBeGreaterThan(0);
+  expect(graph.metrics().grouped).toBeGreaterThan(0);
+}, 20000);

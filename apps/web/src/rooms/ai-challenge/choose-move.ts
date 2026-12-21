@@ -78,7 +78,7 @@ export async function chooseChallengeMove(state: GameState, terrains: TerrainCat
         const keys = intents.map(m => sim.key(state, m));
         const actor = state.players[state.turn.currentPlayerId]!;
         const side = Object.values(state.players).some(p => p.seat < actor.seat) ? -1 : 1;
-        const result = solveRoots(graph, sim, keys, started + maxTime, 120_000, Infinity, side);
+        const result = solveRoots(graph, sim, keys, started + maxTime, undefined, Infinity, side);
         if (!result) return fallback();
         const win = result.scores.indexOf(1);
         if (win >= 0) return intents[win];

@@ -11,6 +11,105 @@ struct State {
     winner: i32,
 }
 impl State {
+    fn material(&self, extra: usize) -> f64 {
+        let mut diff = extra as i64 * self.side as i64;
+        let mut total = extra as i64;
+        for &a in &self.b.a {
+            diff += a as i64;
+            total += (a as i64).abs();
+        }
+        let bound = 1. - f64::EPSILON;
+        (diff as f64 / total.max(1) as f64).clamp(-bound, bound)
+    }
+    // Over-approximate one actor's reach before buying. There are no
+    // merges. Entering an initially empty cell costs at least one point
+    // to continue (a one-point mover stops). Charge zero for every
+    // initially occupied cell, even if it is later vacated or captured.
+    fn reach(&self, map: &Map, side: i32) -> u128 {
+        let mut pending = 0;
+        let mut strength = [0; N];
+        for (i, v) in strength.iter_mut().enumerate() {
+            if self.b.a[i] * side > self.b.p(i) {
+                *v = self.b.a[i] * side;
+                pending |= bit(i);
+            }
+        }
+        let mut targets = 0;
+        while pending != 0 {
+            let i = pending.trailing_zeros() as usize;
+            pending &= !bit(i);
+            for &j in &map.adj[i] {
+                targets |= bit(j);
+                let v = strength[i] - (self.b.a[j] == 0) as i32;
+                if v > strength[j] {
+                    strength[j] = v;
+                    pending |= bit(j);
+                }
+            }
+        }
+        targets
+    }
+    fn cannot_attack(&self, map: &Map) -> bool {
+        if !bits(self.b.power & map.hubs).any(|i| self.b.a[i] * self.side > 0) {
+            return false;
+        }
+        // Before the FIRST attack every move enters an empty square,
+        // costing one to continue. Leaving water for land stops movement. Ignore blockers
+        // and enemy-base stops to obtain a superset of possible targets.
+        // Power persists along land while the source retains a guard.
+        // For an unpowered source ignore possible new supply (a weaker
+        // movement restriction). A powered one-point guard cannot move.
+        let mut strength = [[0; N]; 2];
+        let mut front = [0u128; 2];
+        for i in 0..N {
+            if self.b.live(i, self.side) {
+                let p = self.b.p(i) as usize;
+                strength[p][i] = self.b.a[i] * self.side;
+                front[p] |= bit(i);
+            }
+        }
+        for p in [1, 0] {
+            while front[p] != 0 {
+                let i = front[p].trailing_zeros() as usize;
+                front[p] &= !bit(i);
+                for &j in &map.adj[i] {
+                    if self.b.a[j] * self.side < 0 {
+                        return false;
+                    }
+                    if map.sea & bit(i) != 0 && map.sea & bit(j) == 0 {
+                        continue;
+                    }
+                    let q = if map.land & bit(j) != 0 { p } else { 0 };
+                    let v = strength[p][i] - 1;
+                    if v > q as i32 && v > strength[q][j] {
+                        strength[q][j] = v;
+                        front[q] |= bit(j);
+                    }
+                }
+            }
+        }
+        true
+    }
+    // Only one opposing turn remains. Outside its reach, a powered
+    // component connected to an untouchable hub cannot lose supply.
+    // The opponent observes only its total through the horizon ratio.
+    // Spending unused funds there weakly dominates saving them.
+    fn safe_reserve(&self, map: &Map, own: u128) -> u128 {
+        let safe = own & !self.reach(map, -self.side);
+        let mut front = safe & map.hubs;
+        let mut kept = front;
+        while front != 0 {
+            let i = front.trailing_zeros() as usize;
+            front &= !bit(i);
+            for &j in &map.adj[i] {
+                if safe & !kept & bit(j) != 0 {
+                    front |= bit(j);
+                    kept |= bit(j);
+                }
+            }
+        }
+        kept
+    }
     fn actor(&self) -> usize {
         (self.side < 0) as usize
     }
@@ -55,6 +154,7 @@ impl State {
 }
 #[derive(Default)]
 struct NodeData {
+    preferred: Option<usize>,
     actions: Path,
     edges: Vec<usize>, // indexed by the generator cursor
     cursor: Option<Box<Generator>>,
@@ -68,6 +168,7 @@ enum Generator {
         counts: Path,
         remaining: usize,
         first: bool,
+        reserve: Option<usize>,
     },
 }
 impl Generator {
@@ -83,6 +184,7 @@ impl Generator {
                 slots,
                 remaining: x.funds[x.actor()],
                 first: true,
+                reserve: None,
             }
         }
     }
@@ -116,6 +218,7 @@ impl Generator {
                 counts,
                 remaining,
                 first,
+                reserve,
             } => {
                 if *first {
                     *first = false
@@ -138,7 +241,12 @@ impl Generator {
                 for (&i, &v) in slots.iter().zip(counts.iter()) {
                     x.b.a[i] += x.side * v as i32
                 }
-                x.funds[x.actor()] = *remaining;
+                if let Some(i) = *reserve {
+                    x.b.a[i] += x.side * *remaining as i32;
+                    x.funds[x.actor()] = 0;
+                } else {
+                    x.funds[x.actor()] = *remaining;
+                }
                 x.handoff(map);
             }
         }
@@ -268,19 +376,38 @@ struct Graph {
     hits: usize,
     cuts: usize,
     diamonds: usize,
+    table: HashMap<(usize, usize, bool), (f64, f64)>,
+    bound_hits: usize,
+    ordered: usize,
+    grouped: usize,
+    streamed: usize,
+    replies: Vec<Option<Box<(State, bool, f64, f64)>>>,
 }
 impl Graph {
-    fn intern(&mut self, x: State) -> usize {
-        let hash = digest(&(x.b.a, x.side, x.funds[0], x.winner))
+    fn hash(x: &State) -> u64 {
+        digest(&(x.b.a, x.side, x.funds[0], x.winner))
             ^ ((x.funds[1] as u64) << 32)
-            ^ x.b.spent as u64;
+            ^ (x.b.spent as u64 ^ (x.b.spent >> 64) as u64).wrapping_mul(0x9e3779b97f4a7c15)
+    }
+    fn find(&self, x: &State, hash: u64) -> Option<usize> {
+        let mut slot = *self.index.get(&hash)?;
+        while slot != 0 {
+            if self.states[slot - 1].unpack(&self.pool) == *x {
+                return Some(slot - 1);
+            }
+            slot = self.links[slot - 1];
+        }
+        None
+    }
+    fn intern(&mut self, x: State) -> usize {
+        let hash = Self::hash(&x);
         let head = self.index.entry(hash).or_default();
         let mut slot = *head;
         while slot != 0 {
             if self.states[slot - 1].unpack(&self.pool) == x {
                 return slot - 1;
             }
-            slot = self.links[slot - 1]
+            slot = self.links[slot - 1];
         }
         let id = self.states.len();
         self.states.push(Packed::new(x, &mut self.pool));
@@ -452,18 +579,267 @@ impl Graph {
         if self.atomic && self.material[id].is_finite() {
             return self.material[id];
         }
-        let board = self.states[id].unpack(&self.pool).b;
-        let (mut diff, mut total) = (0i64, 0i64);
-        for a in board.a {
-            diff += a as i64;
-            total += (a as i64).abs();
-        }
-        let bound = 1.0 - f64::EPSILON;
-        let v = (diff as f64 / total.max(1) as f64).clamp(-bound, bound);
+        let v = self.states[id].unpack(&self.pool).material(0);
         if self.atomic {
             self.material[id] = v;
         }
         v
+    }
+    // Non-atomic search only. Cache pressure switches to a streaming
+    // traversal, never to a shallower horizon or a restricted move list.
+    fn caching(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            std::arch::wasm32::memory_size(0) < 3072
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            true
+        }
+    }
+    // Only one side moves until the horizon. Stopping and buying is
+    // always legal. No quiet continuation can improve on that score
+    // without eventually attacking, provided we can already buy.
+    fn reply(&mut self, x: &State, end: f64, estimate: bool, alpha: f64, beta: f64) -> Option<f64> {
+        let buy = bits(x.b.power).any(|i| x.b.a[i] * x.side > 0);
+        let pass = if estimate {
+            x.material(if buy { x.funds[x.actor()] } else { 0 })
+        } else {
+            0.
+        };
+        let cutoff = |v: f64| if x.side > 0 { v >= beta } else { v <= alpha };
+        if !x.action || cutoff(pass) {
+            return Some(pass);
+        }
+        // Bounded, replaceable cache for the large last-turn frontier.
+        // Collisions are misses unless every field matches.
+        if self.replies.is_empty() {
+            self.replies.resize_with(1 << 17, || None);
+        }
+        let slot = Self::hash(x) as usize % self.replies.len();
+        if let Some((state, mode, lo, hi)) = self.replies[slot].as_deref() {
+            if state == x && *mode == estimate && (lo == hi || *lo >= beta || *hi <= alpha) {
+                self.hits += 1;
+                if lo != hi {
+                    self.bound_hits += 1;
+                }
+                return Some(if *hi <= alpha { *hi } else { *lo });
+            }
+        }
+        let map = self.map.as_ref().unwrap();
+        if x.cannot_attack(map) {
+            return Some(pass);
+        }
+        let mut moves = map.moves(&x.b, x.side);
+        moves.sort_unstable_by_key(|&m| x.b.a[m % N] == 0);
+        let mut best = pass;
+        for m in moves {
+            if time() >= end {
+                return None;
+            }
+            let map = self.map.as_ref().unwrap();
+            let mut y = *x;
+            y.b = map.step(&x.b, m);
+            if x.b.a[m % N] != 0 {
+                y.terminal(map);
+            }
+            self.streamed += 1;
+            let v = if y.winner != 0 {
+                y.winner as f64
+            } else {
+                self.reply(
+                    &y,
+                    end,
+                    estimate,
+                    if x.side > 0 { alpha.max(best) } else { alpha },
+                    if x.side < 0 { beta.min(best) } else { beta },
+                )?
+            };
+            if (v - best) * x.side as f64 > 0. {
+                best = v;
+            }
+            if cutoff(best) {
+                self.cuts += 1;
+                break;
+            }
+        }
+        let interval = if cutoff(best) && x.side > 0 {
+            (best, 1.)
+        } else if cutoff(best) {
+            (-1., best)
+        } else {
+            (best, best)
+        };
+        let entry = (*x, estimate, interval.0, interval.1);
+        if let Some(old) = self.replies[slot].as_mut() {
+            **old = entry;
+        } else {
+            self.replies[slot] = Some(Box::new(entry));
+        }
+        self.solved += 1;
+        Some(best)
+    }
+    fn search(
+        &mut self,
+        id: Option<usize>,
+        x: &State,
+        left: usize,
+        end: f64,
+        limit: usize,
+        estimate: bool,
+        mut alpha: f64,
+        mut beta: f64,
+    ) -> Option<f64> {
+        if x.winner != 0 {
+            return Some(x.winner as f64);
+        }
+        if left == 0 {
+            return Some(if estimate { x.material(0) } else { 0.0 });
+        }
+        let key = (id.unwrap_or_default(), left, estimate);
+        let (lo, hi) = id
+            .and_then(|_| self.table.get(&key).copied())
+            .unwrap_or((-1., 1.));
+        if lo == hi || lo >= beta || hi <= alpha {
+            self.hits += 1;
+            if lo != hi {
+                self.bound_hits += 1;
+            }
+            return Some(if hi <= alpha { hi } else { lo });
+        }
+        if self.states.len() >= limit || time() >= end {
+            return None;
+        }
+        alpha = alpha.max(lo);
+        beta = beta.min(hi);
+        let window = (alpha, beta);
+        let map = self.map.as_ref().unwrap();
+        let own = bits(x.b.power)
+            .filter(|&i| x.b.a[i] * x.side > 0)
+            .fold(0, |m, i| m | bit(i));
+        let funds = if own != 0 { x.funds[x.actor()] } else { 0 };
+        if left == 1 {
+            return self.reply(x, end, estimate, alpha, beta);
+        }
+        // At two handoffs the opponent can always pass and buy. Its
+        // income is independent of our allocation. Even spending all our
+        // funds cannot beat that bound against optimal play.
+        let mut pass_bound = x.side as f64;
+        if left == 2 && !x.action {
+            let income = bits(x.b.power).filter(|&i| x.b.a[i] * x.side < 0).count();
+            let other = if income == 0 {
+                0
+            } else {
+                income + x.funds[1 - x.actor()]
+            };
+            let mut after = *x;
+            if let Some(i) = bits(own).next() {
+                after.b.a[i] += x.side * funds as i32;
+            }
+            after.side = -x.side;
+            pass_bound = if estimate { after.material(other) } else { 0. };
+            if (x.side > 0 && pass_bound <= alpha) || (x.side < 0 && pass_bound >= beta) {
+                self.cuts += 1;
+                return Some(pass_bound);
+            }
+        }
+        let mut generator = None;
+        if left == 2 && !x.action && funds > 0 {
+            let safe = x.safe_reserve(map, own);
+            if safe != 0 {
+                self.grouped += 1;
+                let slots: Path = bits(own & !safe).collect();
+                generator = Some(Generator::Buy {
+                    counts: vec![0; slots.len()],
+                    slots,
+                    remaining: funds,
+                    first: true,
+                    reserve: bits(safe).next(),
+                });
+            }
+        }
+        let mut best = -2. * x.side as f64;
+        let mut chosen = None;
+        let mut pos = Cursor::default();
+        let mut seen = HashSet::new();
+        let mut preferred = id.and_then(|i| self.data[i].preferred);
+        // A previous depth can order a legal successor, never supply a value.
+        // A reduced generator may omit that allocation. It is still legal.
+        if generator.is_none() && (id.is_none() || !self.caching()) {
+            generator = Some(Generator::new(map, *x));
+        }
+        loop {
+            if self.states.len() >= limit || time() >= end {
+                return None;
+            }
+            let (child, y) = if let Some(c) = preferred.take() {
+                self.ordered += 1;
+                (Some(c), self.states[c].unpack(&self.pool))
+            } else if let Some(it) = generator.as_mut() {
+                let Some(y) = it.next(self.map.as_ref().unwrap(), *x) else {
+                    break;
+                };
+                let c = if self.caching() {
+                    Some(self.intern(y))
+                } else {
+                    self.streamed += 1;
+                    self.find(&y, Self::hash(&y))
+                };
+                (c, y)
+            } else {
+                if !self.caching() {
+                    // The arena filled inside a descendant. Restart locally
+                    // with the original window and no more arena allocations.
+                    return self.search(None, x, left, end, limit, estimate, window.0, window.1);
+                }
+                let Some(c) = self.successor(id.unwrap(), &mut pos) else {
+                    break;
+                };
+                (Some(c), self.states[c].unpack(&self.pool))
+            };
+            if let Some(c) = child {
+                if x.action && !seen.insert(c) {
+                    self.diamonds += 1;
+                    continue;
+                }
+                if !x.action
+                    && chosen.is_some()
+                    && Some(c) == id.and_then(|i| self.data[i].preferred)
+                {
+                    continue;
+                }
+            }
+            let depth = left - (x.side != y.side) as usize;
+            let v = self.search(child, &y, depth, end, limit, estimate, alpha, beta)?;
+            if (v - best) * x.side as f64 > 0. {
+                best = v;
+                chosen = child;
+            }
+            if x.side > 0 {
+                alpha = alpha.max(v);
+            } else {
+                beta = beta.min(v);
+            }
+            if alpha >= beta || best == pass_bound {
+                self.cuts += 1;
+                break;
+            }
+        }
+        if let Some(i) = id {
+            self.data[i].preferred = chosen;
+            let interval = if best <= window.0 {
+                (lo, best)
+            } else if best >= window.1 {
+                (best, hi)
+            } else {
+                (best, best)
+            };
+            if self.caching() {
+                self.table.insert(key, interval);
+            }
+        }
+        self.solved += 1;
+        Some(best)
     }
     fn solve(
         &mut self,
@@ -473,6 +849,10 @@ impl Graph {
         limit: usize,
         estimate: bool,
     ) -> Option<f64> {
+        if !self.atomic {
+            let x = self.states[id].unpack(&self.pool);
+            return self.search(Some(id), &x, left, end, limit, estimate, -1., 1.);
+        }
         let x = &self.states[id];
         // Buying cannot end the game. If the horizon is the next handoff,
         // every allocation has the same unresolved proof status.
@@ -497,31 +877,11 @@ impl Graph {
             self.hits += 1;
             return Some(p.best);
         }
-        // At the last handoff material is monotone in one's own purchases.
-        // This shortcut affects only the timed comparison, never statistics.
-        if !self.atomic && estimate && left == 1 && !x.action {
-            if self.states.len() >= limit || time() >= end {
-                return None;
-            }
-            let b = x.unpack(&self.pool).b;
-            let extra = if bits(b.power).any(|i| b.a[i] * x.side > 0) {
-                x.funds[(x.side < 0) as usize] as i64
-            } else {
-                0
-            };
-            let diff = b.a.iter().map(|&v| v as i64).sum::<i64>() + extra * x.side as i64;
-            let total = b.a.iter().map(|&v| (v as i64).abs()).sum::<i64>() + extra;
-            p.best = diff as f64 / total.max(1) as f64;
-            p.done = true;
-            self.values.insert(key, p);
-            self.solved += 1;
-            return Some(p.best);
-        }
         loop {
             if self.states.len() >= limit || time() >= end {
                 return None;
             }
-            let child = if self.atomic {
+            let child = {
                 let range = &self.ranges[id];
                 // Read-only fold: statistics owns generation. Do not mistake
                 // an unopened state for a completed loss.
@@ -534,10 +894,6 @@ impl Graph {
                 }
                 p.next.outer += 1;
                 self.commands[index]
-            } else if let Some(next) = self.successor(id, &mut p.next) {
-                next
-            } else {
-                break;
             };
             let depth = left - (self.states[child].side != side) as usize;
             let score = self.solve(child, depth, end, limit, estimate)?;
@@ -547,10 +903,6 @@ impl Graph {
                 p.best = p.best.min(score)
             }
 
-            if !self.atomic && p.best == side as f64 {
-                self.cuts += 1;
-                break;
-            }
             self.values.insert(key, p);
         }
         p.done = true;
@@ -710,6 +1062,10 @@ pub extern "C" fn metrics() {
             g.cuts,
             g.diamonds,
             g.pool.len(),
+            g.bound_hits,
+            g.ordered,
+            g.grouped,
+            g.streamed,
         ]
         .into_iter()
         .enumerate()

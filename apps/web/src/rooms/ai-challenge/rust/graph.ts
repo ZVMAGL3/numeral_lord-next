@@ -64,8 +64,8 @@ export function createGraph(bytes:Uint8Array<ArrayBuffer>, atomic=false) {
     },
     metrics(){
       wasm.metrics();
-      const [states,edges,solved,hits,cuts,diamonds,cellBytes]=io();
-      return {states:states!,edges,solved,hits,cuts,diamonds,cellBytes,bytes:wasm.memory.buffer.byteLength};
+      const [states,edges,solved,hits,cuts,diamonds,cellBytes,boundHits,ordered,grouped,streamed]=io();
+      return {states:states!,edges,solved,hits,cuts,diamonds,cellBytes,boundHits,ordered,grouped,streamed,bytes:wasm.memory.buffer.byteLength};
     }
   };
 }
@@ -86,7 +86,7 @@ export function firstDepth(root:Sim["root"], key:string, depth:number) {
     (root.funds[root.side] === 1 || key === "end-reinforcement-phase"));
 }
 
-export function solveRoots(graph:Graph, sim:Sim, keys:string[], deadline:number, limit=120000, horizon=Infinity, side=1) {
+export function solveRoots(graph:Graph, sim:Sim, keys:string[], deadline:number, limit=0xffffffff, horizon=Infinity, side=1) {
   const {funds,t}=sim.root;
   if (funds[1]! > 1e6 || funds[-1]! > 1e6 || t.a.some(v=>Math.abs(v)>1e6)) return;
   const legal=sim.legal(sim.root);
@@ -97,7 +97,7 @@ export function solveRoots(graph:Graph, sim:Sim, keys:string[], deadline:number,
     ...sim.root, side, funds: { 1: funds[-1]!, [-1]: funds[1]! },
     t: { ...t, a: t.a.map(v => -v) }
   };
-  const {children}=graph.position(sim,keys,side,graph.metrics().states>=limit,root);
+  const {children}=graph.position(sim,keys,side,false,root);
   // Partial results are proofs for individual commands only. A timeout
   // can never turn an unexplored command into a loss or a draw.
   const scores=keys.map(()=>0);
@@ -106,28 +106,23 @@ export function solveRoots(graph:Graph, sim:Sim, keys:string[], deadline:number,
   let estimateDepth=0;
   const result=()=>({scores,complete,estimates,estimateDepth});
   for(let depth=1;depth<=horizon && performance.now()<deadline;depth++){
-    for(const [i,key] of keys.entries()){
+    // Mapping every interior material value to zero and fixing +/-1
+    // commutes with min and max. One full-window search gives both
+    // the proof and the tie-break value for each root.
+    const layer=scores.slice();
+    const order=keys.map((_,i)=>i).sort((a,b)=>estimates[b]!-estimates[a]!);
+    for(const i of order){
       if(scores[i]===-1)continue;
       const ms=deadline-performance.now();
       if(ms<=0)return result();
-      const v=side*graph.evaluate(children[i]!,firstDepth(root,key,depth),ms,limit);
+      const v=side*graph.estimate(children[i]!,firstDepth(root,keys[i]!,depth),ms,limit);
       if(!Number.isFinite(v))return result();
-      scores[i]=v || 0;
+      layer[i]=v || 0;
+      if(Math.abs(v)===1)scores[i]=v;
       if(v===1)return result();
     }
     complete=depth;
     if(scores.every(v=>v===-1))break;
-    // Compare unresolved moves only after an entire common horizon.
-    // Never use material as proof or leak an unfinished comparison.
-    const layer=scores.slice();
-    for(const [i,key] of keys.entries()){
-      if(scores[i]!==0)continue;
-      const ms=deadline-performance.now();
-      if(ms<=0)return result();
-      const value=graph.estimate(children[i]!,firstDepth(root,key,depth),ms,limit);
-      if(!Number.isFinite(value))return result();
-      layer[i]=side*value;
-    }
     estimates=layer;
     estimateDepth=depth;
   }

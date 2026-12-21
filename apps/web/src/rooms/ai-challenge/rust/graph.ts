@@ -86,7 +86,7 @@ export function firstDepth(root:Sim["root"], key:string, depth:number) {
     (root.funds[root.side] === 1 || key === "end-reinforcement-phase"));
 }
 
-export function solveRoots(graph:Graph, sim:Sim, keys:string[], deadline:number, limit=0xffffffff, horizon=Infinity, side=1) {
+export function solveRoots(graph:Graph, sim:Sim, keys:string[], deadline:number, limit=0xffffffff, horizon=Infinity, side=1, onDepth?:(depth:number)=>void) {
   const {funds,t}=sim.root;
   if (funds[1]! > 1e6 || funds[-1]! > 1e6 || t.a.some(v=>Math.abs(v)>1e6)) return;
   const legal=sim.legal(sim.root);
@@ -125,6 +125,7 @@ export function solveRoots(graph:Graph, sim:Sim, keys:string[], deadline:number,
     if(scores.every(v=>v===-1))break;
     estimates=layer;
     estimateDepth=depth;
+    onDepth?.(depth);
   }
   return result();
 }

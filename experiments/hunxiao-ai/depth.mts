@@ -31,18 +31,29 @@ const cases = [
   ["before", state, 10000],
   ["after", play(state, "seat-2-cell-69", "6,6"), 4000]
 ] as const;
+const midgame = process.argv.includes("--midgame");
 const warm = process.argv.includes("--reuse");
 const shared = createGraph(bytes);
-for (const [name, x, ms] of cases) {
+for (const [name, x, ms] of cases.slice(midgame ? 2 : 0)) {
   const graph = warm ? shared : createGraph(bytes);
   const sim = createRoamerSimulation(x, { patterns: coreTerrainMod.spatialPatterns ?? [], rules: coreTerrainMod.rules ?? [] });
   const keys = legal(x).map(m => sim.key(x, m));
   const t = performance.now();
   const side = x.turn.currentPlayerId === "player-1" ? 1 : -1;
-  const r = solveRoots(graph, sim, keys, t + ms, undefined, Infinity, side);
+  const completedMs: number[] = [];
+  const calls = new Map<number, number>();
+  const measured: typeof graph = { ...graph, estimate(id, depth, time, limit) {
+    const result = graph.estimate(id, depth, time, limit);
+    if (Number.isFinite(result)) calls.set(depth, (calls.get(depth) ?? 0) + 1);
+    return result;
+  } };
+  const r = solveRoots(measured, sim, keys, t + ms, undefined, Infinity, side, () => {
+    completedMs.push(Math.round(performance.now() - t));
+  });
   if (!r) throw Error("Unsupported benchmark position");
   const elapsed = Math.round(performance.now() - t);
   const { states, bytes: memory, streamed, hits, cuts, boundHits, grouped, ordered } = graph.metrics();
   console.log(JSON.stringify({ name, warm, elapsed, states, MiB: Math.round(memory / 1048576),
-    streamed, hits, cuts, boundHits, grouped, ordered, depth: r.estimateDepth, values: r.estimates }));
+    streamed, hits, cuts, boundHits, grouped, ordered, depth: r.estimateDepth, completedMs,
+    nextDepthFinished: sim.root.phase === "action" ? calls.get(r.estimateDepth + 1) ?? 0 : undefined, values: r.estimates }));
 }

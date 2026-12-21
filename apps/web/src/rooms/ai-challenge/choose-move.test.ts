@@ -446,3 +446,52 @@ it("matches exhaustive command minimax after bound hits, handoffs and root chang
   expect(graph.metrics().ordered).toBeGreaterThan(0);
   expect(graph.metrics().grouped).toBeGreaterThan(0);
 }, 20000);
+
+it("checks tactical bounds and purchase partitions against full play on mixed coastal maps", async () => {
+  const bytes = new Uint8Array(await readFile(new URL("./rust/point.wasm", import.meta.url)));
+  const fast = createGraph(bytes);
+  const full = createGraph(bytes, true);
+  let seed = 8232;
+  function pick(n: number) {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+    return (seed >>> 8) % n;
+  }
+  for (let trial = 0; trial < 60; trial++) {
+    const terrain = Array<string>(81).fill("B");
+    const soldiers: [number, number, number][] = [];
+    for (const [k, cell] of [0, 1, 2, 9, 10, 11, 18, 19, 20].entries()) {
+      const hub = [0, 3, 6, 8].includes(k);
+      terrain[cell] = hub ? "D" : pick(3) ? "A" : "E";
+      if (hub || pick(2)) soldiers.push([cell, k === 0 ? 1 : k === 8 ? 2 : pick(2) + 1, pick(2) + 1]);
+    }
+    const state = createMatchFromMapDefinition({
+      version: 1, id: "coast", name: "Coast", columns: 9,
+      terrain: terrain.join(""), soldiers,
+      terrainLegend: { A: "core/plain", B: "core/mountain", D: "core/stronghold", E: "core/ocean" },
+      requiredTerrainModIds: [], players: 2, teams: [1, 2],
+      matchConditionIds: ["core/lose-all-survival-anchors", "core/last-team-standing"]
+    });
+    const sim = createRoamerSimulation(state, { patterns: coreTerrainMod.spatialPatterns ?? [], rules: coreTerrainMod.rules ?? [] });
+    const side = pick(2) ? 1 : -1;
+    const phase = trial % 2 ? "reinforcement" as const : "action" as const;
+    const root = { ...sim.root, side, phase };
+    root.funds[1] = pick(2);
+    root.funds[-1] = pick(2);
+    const depth = trial % 5 === 0 ? 1 : 2;
+    const a = fast.position(sim, [], side, true, root).id;
+    const b = full.position(sim, [], side, true, root).id;
+    const seen = new Set<number>();
+    function expand(id: number, left: number) {
+      const key = id * 3 + left;
+      if (!left || seen.has(key)) return;
+      seen.add(key);
+      for (const edge of full.commands(id, true)) {
+        if ((edge & 3) !== 2) expand(edge >>> 2, left - (edge & 1));
+      }
+    }
+    expand(b, depth);
+    const value = full.estimate(b, depth, 2000);
+    expect(Number.isFinite(value)).toBe(true);
+    expect(fast.estimate(a, depth, 2000), "trial " + trial).toBe(value);
+  }
+}, 20000);

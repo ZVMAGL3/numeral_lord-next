@@ -193,6 +193,82 @@ impl Reach {
         }
         moves.sort_unstable_by_key(|&m| std::cmp::Reverse(rank[m % N]));
     }
+    // A powered guard cannot leave its cell except through a failed
+    // attack or a cut. Enemies cannot approach during our action phase.
+    // Grow an invariant powered component from these safe anchors.
+    fn permanent(&self, map: &Map, b: &Board, side: i32) -> u128 {
+        let mut fixed = 0;
+        for i in bits(b.power) {
+            if b.a[i] * side > 0 && !map.adj[i].iter().any(|&j| b.a[j] * side < 0) {
+                fixed |= bit(i);
+            }
+        }
+        let mut wall = fixed & map.hubs;
+        let mut front = wall;
+        while front != 0 {
+            let i = front.trailing_zeros() as usize;
+            front &= front - 1;
+            let more = self.adj[i] & fixed & !wall;
+            front |= more;
+            wall |= more;
+        }
+        wall
+    }
+
+    // An idle source must retain its guard for the entire turn.
+    // Ignore occupancy except the invariant guards. Each possible new
+    // land cell must be unable to supply anything outside their direct
+    // coverage. Water cannot relay supply. Erasing this stack's whole
+    // route then only frees cells and retains (at least) its material.
+    pub(super) fn rear(&self, map: &Map, x: &State, foes: u128, sources: u128) -> u128 {
+        let b = &x.b;
+        let wall = self.permanent(map, b, x.side);
+        if wall & sources == 0 {
+            return 0;
+        }
+        let neighbors = |set| bits(set).fold(0, |m, i| m | self.adj[i]);
+        let covered = wall | neighbors(wall);
+        let sensitive = foes | (map.land & neighbors(map.land & !covered));
+        let mut idle = 0;
+        'source: for i in bits(wall & sources) {
+            let force = b.a[i].abs() - 1;
+            let mut seen = wall;
+            let mut front = bit(i);
+            for n in 0..force {
+                let next = neighbors(front) & !seen;
+                if next & sensitive != 0 {
+                    continue 'source;
+                }
+                let water = next & map.sea;
+                // Entry from land into water costs no mobile point.
+                // Subsequent water movement costs at least one, and
+                // landing always ends this chain.
+                if water != 0 {
+                    let mut sea = water;
+                    let mut wet = water;
+                    for _ in n..force {
+                        let coast = neighbors(sea) & !wet & !wall;
+                        if coast & sensitive != 0 {
+                            continue 'source;
+                        }
+                        sea = coast & map.sea;
+                        if sea == 0 {
+                            break;
+                        }
+                        wet |= sea;
+                    }
+                }
+                front = next & map.land;
+                if front == 0 {
+                    break;
+                }
+                seen |= front;
+            }
+            idle |= bit(i);
+        }
+        idle
+    }
+
     fn costs(&mut self, map: &Map, b: &Board, foes: u128, sources: u128) -> &[[u8; N]] {
         // Every arrival beside a surviving enemy anchor ends that
         // stack's turn. Only stacks already adjacent can attack it.
@@ -301,8 +377,15 @@ impl Reach {
     // Any unplaced point is either saved until the last turn or
     // becomes mobile at exactly one source. Count the money once
     // in total material, relax the source capacities independently.
-    pub(super) fn envelope(&mut self, map: &Map, x: &State, slots: u128, extra: i32) -> f64 {
-        self.upper::<true>(map, x, true, false, slots, extra)
+    pub(super) fn envelope(
+        &mut self,
+        map: &Map,
+        x: &State,
+        slots: u128,
+        extra: i32,
+        second: bool,
+    ) -> f64 {
+        self.upper::<true>(map, x, true, second, slots, extra)
     }
     fn upper<const SYMBOLIC: bool>(
         &mut self,

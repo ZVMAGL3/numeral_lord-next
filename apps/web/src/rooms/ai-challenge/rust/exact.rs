@@ -3,6 +3,8 @@ use super::*;
 use std::cell::RefCell;
 #[path = "bounds.rs"]
 mod bounds;
+#[path = "family.rs"]
+mod family;
 #[path = "sectors.rs"]
 mod sectors;
 #[path = "sweep.rs"]
@@ -340,6 +342,10 @@ struct Graph {
     ordered: usize,
     grouped: usize,
     symbolic: usize,
+    families: usize,
+    deferred: usize,
+    four: usize,
+    narrowed: usize,
     reused: usize,
     sectors: usize,
     tables: sectors::Tables,
@@ -893,13 +899,13 @@ impl Graph {
             }
         }
         if estimate
-            && left == 3
+            && (left == 3 || left == 4)
             && !x.action
             && funds >= 2
             && own.count_ones() >= 2
             && funds <= 1000000
         {
-            let v = self.sweep(x, own, end, limit, alpha, beta)?;
+            let v = self.sweep(x, own, left, end, limit, alpha, beta)?;
             let interval = if v <= alpha {
                 (lo, v)
             } else if v >= beta {
@@ -1349,6 +1355,10 @@ pub extern "C" fn metrics() {
             g.sectors,
             g.frozen,
             g.local_hits,
+            g.families,
+            g.deferred,
+            g.four,
+            g.narrowed,
         ]
         .into_iter()
         .enumerate()

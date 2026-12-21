@@ -544,6 +544,12 @@ it("matches exhaustive spending across separated sectors and four handoffs", asy
   compare("DADBBBBBBAD", [[0,1,2],[2,2,2],[9,2,1],[10,2,1]], 1, 4, true);
   expect(fast.metrics().symbolic).toBeGreaterThan(0);
   expect(fast.metrics().reused).toBeGreaterThan(0);
+  expect(fast.metrics().families).toBeGreaterThan(0);
+  expect(fast.metrics().deferred).toBeGreaterThan(0);
+  // The quiet expansion is a legal defense against every assignment.
+  expect(compare("DADBBBBBBAD", [[0,1,2],[2,2,1],[9,1,1],[10,2,1]], 1, 4, true)).toBe(0.2);
+  const { four = 0, narrowed = 0 } = fast.metrics();
+  expect(four + narrowed).toBeGreaterThan(0);
   // A saved allocation can auto-pass. More troops at 7 unlock an attack
   // even while the remote anchor at 0 is still a free coordinate.
   const wake = compare("DBBBBBDAD".padEnd(80, "B") + "D",

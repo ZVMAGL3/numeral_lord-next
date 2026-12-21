@@ -1,4 +1,4 @@
-//! Three handoffs: purchases A, a complete B turn, then A's final reply.
+//! Purchases A, a complete B turn, A's reply and optionally B's final turn.
 use super::*;
 
 // All positions within one sweep share occupancy, power, map, side,
@@ -34,6 +34,7 @@ impl Defense {
 
 struct Sweep {
     owned: u128,
+    left: usize,
     order: Path,
     end: f64,
     limit: usize,
@@ -41,7 +42,7 @@ struct Sweep {
 }
 impl Sweep {
     fn prove(&mut self, g: &mut Graph, x: &State, variable: u128, threshold: f64) -> Option<f64> {
-        if threshold <= -1. {
+        if threshold <= -1. && self.left != 4 {
             return None;
         }
 
@@ -50,6 +51,35 @@ impl Sweep {
         } else {
             x.funds[x.actor()] as i32
         };
+        if self.left == 4 {
+            // Expand onto vacant land only, so the same B sequence
+            // works for every completion. This is just one witness.
+            let map = g.map.as_ref().unwrap();
+            let mut z = *x;
+            z.handoff(map);
+            while z.action {
+                let m = map
+                    .moves(&z.b, z.side)
+                    .into_iter()
+                    .find(|&m| z.b.p(m / N) > 0 && z.b.a[m % N] == 0 && map.land & bit(m % N) != 0);
+                let Some(m) = m else { break };
+                z.b = map.step(&z.b, m);
+            }
+            let own = bits(z.b.power)
+                .filter(|&i| z.b.a[i] * z.side > 0)
+                .fold(0, |m, i| m | bit(i));
+            let y = g.reach.defend(map, &z, own);
+            let v = g.reach.envelope(map, &y, variable, extra, true);
+            if v <= threshold {
+                g.four += 1;
+                return Some(v);
+            }
+            if threshold > -1. && g.family(y, variable, extra, threshold, self.end, true) {
+                g.four += 1;
+                return Some(threshold);
+            }
+            return Some(v);
+        }
         if let Some(y) = self
             .defense
             .as_ref()
@@ -57,10 +87,16 @@ impl Sweep {
         {
             let v = g
                 .reach
-                .envelope(g.map.as_ref().unwrap(), &y, variable, extra);
+                .envelope(g.map.as_ref().unwrap(), &y, variable, extra, false);
             if v <= threshold {
                 g.reused += 1;
                 return Some(v);
+            }
+            if variable.count_ones() >= 2
+                && g.family(y, variable, extra, threshold, self.end, false)
+            {
+                g.reused += 1;
+                return Some(threshold);
             }
             if variable != 0 && variable.count_ones() <= 5 {
                 if let Some(projected) = g.project(y, variable, extra) {
@@ -91,7 +127,7 @@ impl Sweep {
             .filter(|&i| z.b.a[i] * z.side > 0)
             .fold(0, |m, i| m | bit(i));
         let y = g.reach.defend(map, &z, own);
-        let v = g.reach.envelope(map, &y, variable, extra);
+        let v = g.reach.envelope(map, &y, variable, extra, false);
         (v <= threshold).then_some(v)
     }
 
@@ -103,12 +139,19 @@ impl Sweep {
         }
         let money = x.funds[x.actor()];
         let variable = if money == 0 { 0 } else { slots };
-        if let Some(bound) = self.prove(g, x, variable, a) {
+        let upper = self.prove(g, x, variable, a).unwrap_or(1.);
+        if upper <= a {
             if variable != 0 {
                 g.symbolic += 1;
             }
-            return Some(bound);
+            return Some(upper);
         }
+        // A legal defense bounds every child even without an
+        // incumbent. A fail-high at that bound proves equality.
+        if upper < b {
+            g.narrowed += 1;
+        }
+        let b = b.min(upper);
         if variable == 0 {
             let mut y = *x;
             y.handoff(g.map.as_ref().unwrap());
@@ -120,7 +163,7 @@ impl Sweep {
             let side = x.side as f64;
             let search = |g: &mut Graph, hi: f64| {
                 let (lo, hi) = if side > 0. { (a, hi) } else { (-hi, -a) };
-                g.search(id, &y, 2, self.end, self.limit, true, lo, hi)
+                g.search(id, &y, self.left - 1, self.end, self.limit, true, lo, hi)
                     .map(|v| side * v)
             };
             g.last_defense = None;
@@ -129,10 +172,12 @@ impl Sweep {
             if hi < b && v > a && v < b {
                 v = search(g, b)?;
             }
-            if let Some(after) = g.last_defense.take() {
-                self.defense = Some(Defense { before: *x, after });
+            if self.left == 3 {
+                if let Some(after) = g.last_defense.take() {
+                    self.defense = Some(Defense { before: *x, after });
+                }
             }
-            return Some(v);
+            return Some(v.min(upper));
         }
         let j = self.order[self.order.len() - variable.count_ones() as usize];
         let mut best: f64 = -1.;
@@ -148,7 +193,7 @@ impl Sweep {
                 break;
             }
         }
-        Some(best)
+        Some(best.min(upper))
     }
 }
 impl Graph {
@@ -156,6 +201,7 @@ impl Graph {
         &mut self,
         x: &State,
         owned: u128,
+        left: usize,
         end: f64,
         limit: usize,
         a: f64,
@@ -163,6 +209,7 @@ impl Graph {
     ) -> Option<f64> {
         let mut group = Sweep {
             owned,
+            left,
             order: self.reach.split_order(x, owned),
             end,
             limit,

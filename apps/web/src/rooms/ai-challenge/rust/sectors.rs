@@ -213,6 +213,10 @@ impl Graph {
         if sources.count_ones() < 2 {
             return 0;
         }
+        let rear = self.reach.rear(map, y, foes, sources);
+        if rear == sources {
+            return rear;
+        }
         let (regions, targets) = self.reach.regions(map, b, sources, occupied, foes);
         // The only way to lose one's own hub on this turn is a
         // failed attack launched from it. Adjacent enemy stacks can
@@ -227,7 +231,7 @@ impl Graph {
         regions
             .iter()
             .filter(|&&m| m & targets == 0)
-            .fold(0, |s, m| s | (m & sources))
+            .fold(rear, |s, m| s | (m & sources))
     }
 
     pub(super) fn separate(&mut self, x: &State, own: u128, end: f64) -> Option<f64> {

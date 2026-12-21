@@ -64,8 +64,8 @@ export function createGraph(bytes:Uint8Array<ArrayBuffer>, atomic=false) {
     },
     metrics(){
       wasm.metrics();
-      const [states,edges,solved,hits,cuts,diamonds,cellBytes,boundHits,ordered,grouped,streamed]=io();
-      return {states:states!,edges,solved,hits,cuts,diamonds,cellBytes,boundHits,ordered,grouped,streamed,bytes:wasm.memory.buffer.byteLength};
+      const [states,edges,solved,hits,cuts,diamonds,cellBytes,boundHits,ordered,grouped,streamed,symbolic,reused,sectors,frozen,localHits]=io();
+      return {states:states!,edges,solved,hits,cuts,diamonds,cellBytes,boundHits,ordered,grouped,streamed,symbolic,reused,sectors,frozen,localHits,bytes:wasm.memory.buffer.byteLength};
     }
   };
 }

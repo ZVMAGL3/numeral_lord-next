@@ -52,8 +52,8 @@ for (const [name, x, ms] of cases.slice(midgame ? 2 : 0)) {
   });
   if (!r) throw Error("Unsupported benchmark position");
   const elapsed = Math.round(performance.now() - t);
-  const { states, bytes: memory, streamed, hits, cuts, boundHits, grouped, ordered } = graph.metrics();
+  const { states, bytes: memory, streamed, hits, cuts, boundHits, grouped, symbolic, reused, sectors, frozen, localHits, ordered } = graph.metrics();
   console.log(JSON.stringify({ name, warm, elapsed, states, MiB: Math.round(memory / 1048576),
-    streamed, hits, cuts, boundHits, grouped, ordered, depth: r.estimateDepth, completedMs,
+    streamed, hits, cuts, boundHits, grouped, symbolic, reused, sectors, frozen, localHits, ordered, depth: r.estimateDepth, completedMs,
     nextDepthFinished: sim.root.phase === "action" ? calls.get(r.estimateDepth + 1) ?? 0 : undefined, values: r.estimates }));
 }

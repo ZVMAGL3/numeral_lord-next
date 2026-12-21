@@ -22,6 +22,73 @@ impl Reach {
             barriers: HashMap::new(),
         }
     }
+    // Each moving stack stays inside its origin and all cells that
+    // its mobile force can reach. Union overlaps, possible supply links
+    // and all adjacency tests for anchors, including newly owned ones.
+    pub(super) fn regions(
+        &mut self,
+        map: &Map,
+        b: &Board,
+        sources: u128,
+        occupied: u128,
+        own: u128,
+    ) -> (Vec<u128>, u128) {
+        let costs = self.costs(map, b, own, sources);
+        let mut all = occupied;
+        let mut links = [0u128; N];
+        for i in bits(sources) {
+            let f = b.a[i].abs() - b.p(i);
+            for (j, &d) in costs[i].iter().enumerate() {
+                if d != 255 && (d as i32) < f {
+                    all |= bit(j);
+                    links[i] |= bit(j);
+                    links[j] |= bit(i);
+                }
+            }
+        }
+        let mut result = Vec::new();
+        let mut targets = 0;
+        for i in bits(sources) {
+            targets |= links[i] & own;
+        }
+        let mut left = all;
+        while left != 0 {
+            let mut front = bit(left.trailing_zeros() as usize);
+            let mut cells = front;
+            while front != 0 {
+                let i = front.trailing_zeros() as usize;
+                front &= !bit(i);
+                let contact = if map.hubs & bit(i) != 0 {
+                    all
+                } else if map.land & bit(i) != 0 {
+                    map.land | map.hubs
+                } else {
+                    map.hubs
+                };
+                let more = (links[i] | (self.adj[i] & contact)) & all & !cells;
+                front |= more;
+                cells |= more;
+            }
+
+            result.push(cells);
+            left &= !cells;
+        }
+        (result, targets)
+    }
+    // Branch first on coordinates near the enemy. Leave remote
+    // ones symbolic as long as possible. Only changes enumeration.
+    pub(super) fn split_order(&self, x: &State, owned: u128) -> Path {
+        let mut order: Path = bits(owned).collect();
+        if order.len() >= 9 {
+            let foes = (0..N)
+                .filter(|&i| x.b.a[i] * x.side < 0)
+                .fold(0, |m, i| m | bit(i));
+            order.sort_by_cached_key(|&i| bits(foes).map(|j| self.cost[i][j]).min().unwrap_or(255));
+        } else {
+            order.reverse();
+        }
+        order
+    }
     fn distances(map: &Map, stop: u128) -> Vec<[u8; N]> {
         let mut cost = vec![[255; N]; N];
         // Mobile force is |stack|-power. Disconnecting a stack cannot
@@ -229,6 +296,23 @@ impl Reach {
     // Such a capture can keep moving, so do NOT cap total damage by
     // starting force. A stack can attack a given defender only once.
     pub(super) fn ceiling(&mut self, map: &Map, x: &State, estimate: bool, second: bool) -> f64 {
+        self.upper::<false>(map, x, estimate, second, 0, 0)
+    }
+    // Any unplaced point is either saved until the last turn or
+    // becomes mobile at exactly one source. Count the money once
+    // in total material, relax the source capacities independently.
+    pub(super) fn envelope(&mut self, map: &Map, x: &State, slots: u128, extra: i32) -> f64 {
+        self.upper::<true>(map, x, true, false, slots, extra)
+    }
+    fn upper<const SYMBOLIC: bool>(
+        &mut self,
+        map: &Map,
+        x: &State,
+        estimate: bool,
+        second: bool,
+        slots: u128,
+        extra: i32,
+    ) -> f64 {
         let b = &x.b;
         let mut foes = 0;
         let mut sources = 0;
@@ -245,6 +329,17 @@ impl Reach {
                 }
             }
         }
+        let mut relaxed;
+        let b = if SYMBOLIC {
+            relaxed = *b;
+            for i in bits(slots) {
+                relaxed.a[i] += x.side * extra;
+                sources |= bit(i);
+            }
+            &relaxed
+        } else {
+            b
+        };
         let costs = self.costs(map, b, foes, sources);
         let mut paid = [0; N];
         let mut dead = 0;
@@ -253,6 +348,7 @@ impl Reach {
         for j in bits(foes) {
             let mut incoming = 0i64;
             let mut count = 0;
+            let mut marginal = 0;
             for i in bits(sources) {
                 let cost = costs[i][j];
                 if cost == 255 {
@@ -264,10 +360,17 @@ impl Reach {
                     // other hits are free, the total paid by one source
                     // cannot exceed its budget at its first reachable hit.
                     paid[i] = paid[i].max(f);
-                    incoming += f as i64;
+                    let bonus = if SYMBOLIC && slots & bit(i) != 0 {
+                        f.min(extra)
+                    } else {
+                        0
+                    };
+                    marginal = marginal.max(bonus);
+                    incoming += (f - bonus) as i64;
                     count += 1;
                 }
             }
+            incoming += marginal as i64;
             let guard = b.a[j].abs() as i64;
             let loss = incoming.min(guard);
             damage += loss;
@@ -329,7 +432,16 @@ impl Reach {
             let b = them - d;
             (a - b) as f64 / (a + b) as f64
         };
-        let paid = bits(sources).map(|i| paid[i] as i64).sum::<i64>();
+        let paid = bits(sources)
+            .map(|i| {
+                if SYMBOLIC && slots & bit(i) != 0 {
+                    (paid[i] - extra).max(0) as i64
+                } else {
+                    paid[i] as i64
+                }
+            })
+            .sum::<i64>()
+            + extra as i64;
         let max = damage.min(them - 1).min(free + (us - 1).min(paid));
         ratio(max).max(ratio(max.min(free)))
     }

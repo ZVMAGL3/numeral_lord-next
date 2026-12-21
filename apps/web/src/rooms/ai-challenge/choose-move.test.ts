@@ -495,3 +495,61 @@ it("checks tactical bounds and purchase partitions against full play on mixed co
     expect(fast.estimate(a, depth, 2000), "trial " + trial).toBe(value);
   }
 }, 20000);
+
+it("matches exhaustive spending across separated sectors and four handoffs", async () => {
+  const bytes = new Uint8Array(await readFile(new URL("./rust/point.wasm", import.meta.url)));
+  const fast = createGraph(bytes);
+  const full = createGraph(bytes, true);
+  function compare(
+    terrain: string, soldiers: [number, number, number][], side: number, depth: number, reset: boolean, funds = 2
+  ) {
+    const state = createMatchFromMapDefinition({
+      version: 1, id: "sectors", name: "Sectors", columns: 9,
+      terrain: terrain.padEnd(81, "B"), soldiers,
+      terrainLegend: { A: "core/plain", B: "core/mountain", D: "core/stronghold", E: "core/ocean" },
+      requiredTerrainModIds: [], players: 2, teams: [1, 2],
+      matchConditionIds: ["core/lose-all-survival-anchors", "core/last-team-standing"]
+    });
+    const sim = createRoamerSimulation(state, { patterns: coreTerrainMod.spatialPatterns ?? [], rules: coreTerrainMod.rules ?? [] });
+    const root = { ...sim.root, side, phase: "reinforcement" as const };
+    root.funds[side] = funds;
+    root.funds[-side] = 0;
+    const a = fast.position(sim, [], side, reset, root).id;
+    const b = full.position(sim, [], side, true, root).id;
+    const visited = new Set<number>();
+    function expand(id: number, left: number) {
+      const key = id * (depth + 1) + left;
+      if (!left || visited.has(key)) return;
+      visited.add(key);
+      for (const edge of full.commands(id, true)) {
+        if ((edge & 3) !== 2) expand(edge >>> 2, left - (edge & 1));
+      }
+    }
+    expand(b, depth);
+    const expected = full.estimate(b, depth, 3000);
+    expect(Number.isFinite(expected)).toBe(true);
+    expect(fast.estimate(a, depth, 0)).toBeNaN();
+    expect(fast.estimate(a, depth, 3000)).toBe(expected);
+    expect(fast.metrics().states).toBeLessThan(full.metrics().states);
+    return expected;
+  }
+  // A change at the isolated anchor must alter the global ratio without
+  // invalidating the two local tables or fixing their shares of the budget.
+  for (const strength of [1, 2]) {
+    compare("DADBBBDAD".padEnd(72, "B") + "DBBBBBBBD",
+      [[0,1,2],[1,1,2],[2,2,3],[6,1,3],[7,2,1],[8,2,2],[72,1,1],[80,2,strength]], -1, 2, strength === 1);
+    expect(fast.metrics().sectors).toBeGreaterThan(0);
+  }
+  expect(fast.metrics().localHits).toBeGreaterThan(0);
+  compare("DADBBBBBBAD", [[0,1,2],[2,2,2],[9,2,1],[10,2,1]], 1, 4, true);
+  expect(fast.metrics().symbolic).toBeGreaterThan(0);
+  expect(fast.metrics().reused).toBeGreaterThan(0);
+  // A saved allocation can auto-pass. More troops at 7 unlock an attack
+  // even while the remote anchor at 0 is still a free coordinate.
+  const wake = compare("DBBBBBDAD".padEnd(80, "B") + "D",
+    [[0,1,1],[6,2,1],[7,1,1],[8,1,1],[80,2,1]], 1, 3, true, 4);
+  expect(wake).toBe(0.5);
+  expect(fast.metrics().frozen).toBeGreaterThan(0);
+  expect(full.metrics().symbolic).toBe(0);
+  expect(full.metrics().sectors).toBe(0);
+});

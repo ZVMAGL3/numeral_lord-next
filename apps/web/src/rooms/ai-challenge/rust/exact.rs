@@ -3,6 +3,10 @@ use super::*;
 use std::cell::RefCell;
 #[path = "bounds.rs"]
 mod bounds;
+#[path = "sectors.rs"]
+mod sectors;
+#[path = "sweep.rs"]
+mod sweep;
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 struct State {
@@ -335,6 +339,13 @@ struct Graph {
     bound_hits: usize,
     ordered: usize,
     grouped: usize,
+    symbolic: usize,
+    reused: usize,
+    sectors: usize,
+    tables: sectors::Tables,
+    local_hits: usize,
+    frozen: usize,
+    last_defense: Option<State>,
     streamed: usize,
     frontier: Vec<Option<Box<(State, bool, usize, f64, f64)>>>,
     replies: Vec<Option<Box<(State, bool, f64, f64, u128)>>>,
@@ -698,11 +709,15 @@ impl Graph {
             y.funds[x.actor()] = 0;
         }
         y.handoff(map);
-        let (mut best, mask) = self.reply(&y, end, estimate, alpha, beta)?;
+        let projected = self.project(y, 0, 0).unwrap();
+        let (mut best, mask) = self.reply(&projected, end, estimate, alpha, beta)?;
         if x.side > 0 {
             alpha = alpha.max(best);
         } else {
             beta = beta.min(best);
+        }
+        if alpha >= beta || best == upper {
+            self.last_defense = Some(y);
         }
         if funds == 0 || alpha >= beta || best == upper {
             return Some(best);
@@ -873,11 +888,40 @@ impl Graph {
             let bound = self.reach.ceiling(map, &y, estimate, false) * y.side as f64;
             if (x.side > 0 && bound >= beta) || (x.side < 0 && bound <= alpha) {
                 self.cuts += 1;
+                self.last_defense = Some(y);
                 return Some(bound);
             }
         }
+        if estimate
+            && left == 3
+            && !x.action
+            && funds >= 2
+            && own.count_ones() >= 2
+            && funds <= 1000000
+        {
+            let v = self.sweep(x, own, end, limit, alpha, beta)?;
+            let interval = if v <= alpha {
+                (lo, v)
+            } else if v >= beta {
+                (v, hi)
+            } else {
+                (v, v)
+            };
+            if id.is_some() && self.caching() {
+                self.table.insert(key, interval);
+            }
+            if local {
+                self.cache_frontier(slot, x, estimate, left, v, window);
+            }
+            return Some(v);
+        }
         if left == 2 && !x.action && funds > 0 {
-            let (slots, caps, reserve) = self.reach.purchases(map, x, own);
+            if estimate {
+                if let Some(score) = self.separate(x, own, end) {
+                    return Some(score);
+                }
+            }
+            let (slots, caps, reserve) = self.reach.purchases(self.map.as_ref().unwrap(), x, own);
             self.grouped += 1;
             let best = self.allocate(
                 x, slots, &caps, reserve, end, estimate, alpha, beta, pass_bound,
@@ -1300,6 +1344,11 @@ pub extern "C" fn metrics() {
             g.ordered,
             g.grouped,
             g.streamed,
+            g.symbolic,
+            g.reused,
+            g.sectors,
+            g.frozen,
+            g.local_hits,
         ]
         .into_iter()
         .enumerate()

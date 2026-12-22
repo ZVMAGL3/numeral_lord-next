@@ -34,7 +34,8 @@ export interface ReinforceUnitCommand extends CommandBase {
   readonly unitId: UnitId;
 }
 
-export type GameCommand = MoveUnitCommand
+export type GameCommand = (CommandBase & { readonly type: "surrender" })
+  | MoveUnitCommand
   | AttackUnitCommand
   | ReinforceUnitCommand
   | EndActionPhaseCommand

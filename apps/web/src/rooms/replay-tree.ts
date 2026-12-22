@@ -5,13 +5,15 @@ import {
   createMatchFromMapCode,
   type MapCatalogs
 } from "@numeral-lord/core-content";
-import { applyIntent, fromCellId, toCellId, type CellId, type GameIntent, type GameState, type LobbyModSettings, type PlayerId, type UnitId } from "@numeral-lord/game-core";
+import { applyCommand, createCommandFromIntent, fromCellId, toCellId, type CellId, type GameIntent, type GameState, type LobbyModSettings, type PlayerId, type UnitId } from "@numeral-lord/game-core";
 import type { MatchHistoryRecord } from "./match-history";
 import {
   isReplayCellMarkKind, normalizeReplayCellMarkText, replayActionMarkKey,
   type ReplayActionMark, type ReplayActionMarkTarget, type ReplayCellMark, type ReplayCellMarkKind, type ReplayTrailStep
 } from "./replay-board-marks";
 import { addReinforcementPoint, getReinforcementVector, type ReplayReinforcementVector } from "./replay-reinforcement-vector";
+
+export type ReplayIntent = GameIntent | { readonly type: "surrender"; readonly actorId: PlayerId };
 
 export const REPLAY_ROOT_ID = "root";
 const REPLAY_FORMAT = "numeral-lord-replay";
@@ -28,7 +30,7 @@ interface ReplayMoveDetails {
 export interface ReplayNode extends ReplayMoveDetails {
   readonly id: string;
   readonly parentId: string | null;
-  readonly intent: GameIntent | null;
+  readonly intent: ReplayIntent | null;
   readonly note: string;
   readonly cellMarks?: readonly ReplayCellMark[];
   readonly actionMarks?: readonly ReplayActionMark[];
@@ -82,7 +84,8 @@ export function getReplayPath(document: ReplayDocument, nodeId: string): ReplayN
   return path.reverse();
 }
 
-function moveKey(intent: GameIntent): string {
+function moveKey(intent: ReplayIntent): string {
+  if (intent.type === "surrender") return JSON.stringify([intent.type, intent.actorId]);
   return JSON.stringify([
     intent.type,
     "unitId" in intent ? intent.unitId : null,
@@ -193,7 +196,7 @@ function requiredString(value: unknown, message: string, limit = 1_024): string 
   return value;
 }
 
-function replayIntent(value: unknown): GameIntent {
+function replayIntent(value: unknown): ReplayIntent {
   const move = asObject(value, "棋谱里有无效的着法。");
   const message = "棋谱里有无效的着法。";
   switch (move.type) {
@@ -205,6 +208,8 @@ function replayIntent(value: unknown): GameIntent {
         targetId: requiredString(move.targetId, message) as CellId };
     case "reinforce-unit":
       return { type: move.type, unitId: requiredString(move.unitId, message) as UnitId };
+    case "surrender":
+      return { type: move.type, actorId: requiredString(move.actorId, message) as PlayerId };
     case "end-action-phase":
     case "end-reinforcement-phase":
       return { type: move.type };
@@ -432,7 +437,7 @@ function replayInitialPosition(document: ReplayDocument, catalogs: MapCatalogs):
 
 function applyReplayNode(state: GameState, node: ReplayNode, catalogs: MapCatalogs) {
   if (!node.intent) throw new Error("棋谱步骤缺少着法。");
-  if (node.actorId && node.actorId !== state.turn.currentPlayerId) {
+  if (node.actorId && node.actorId !== (node.intent.type === "surrender" ? node.intent.actorId : state.turn.currentPlayerId)) {
     throw new Error(`第 ${state.sequence + 1} 步的行动者与实际回合不一致。`);
   }
   if (node.sourceCellId && "unitId" in node.intent && state.units[node.intent.unitId]?.cellId !== node.sourceCellId) {
@@ -441,8 +446,10 @@ function applyReplayNode(state: GameState, node: ReplayNode, catalogs: MapCatalo
   return applyReplayIntent(state, node.intent, `replay-${node.id}`, catalogs);
 }
 
-function applyReplayIntent(state: GameState, intent: GameIntent, commandId: string, catalogs: MapCatalogs) {
-  const result = applyIntent(state, intent, commandId, catalogs.terrains ?? coreTerrainCatalog,
+function applyReplayIntent(state: GameState, intent: ReplayIntent, commandId: string, catalogs: MapCatalogs) {
+  const command = intent.type === "surrender" ? { ...intent, commandId, expectedSequence: state.sequence }
+    : createCommandFromIntent(state, intent, commandId);
+  const result = applyCommand(state, command, catalogs.terrains ?? coreTerrainCatalog,
     catalogs.units ?? coreUnitCatalog, catalogs.matchConditions ?? coreMatchConditionCatalog);
   if (!result.accepted) throw new Error(`第 ${state.sequence + 1} 步无法走出。 ${result.error.message}`);
   return result;

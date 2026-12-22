@@ -11,12 +11,19 @@ export function createDeferredSnapshotCache(writeSnapshot: () => void) {
   }
 
   function flush(): void {
+    if (timer === undefined && frame === undefined) return;
     cancel();
     writeSnapshot();
   }
 
   function schedule(): void {
     if (frame !== undefined || timer !== undefined) return;
+
+    // Background tabs can throttle both timers and animation frames for seconds.
+    if (typeof document !== "undefined" && document.hidden) {
+      writeSnapshot();
+      return;
+    }
 
     // The fallback also runs when a background tab throttles animation frames.
     timer = window.setTimeout(flush, 250);
@@ -27,5 +34,5 @@ export function createDeferredSnapshotCache(writeSnapshot: () => void) {
     });
   }
 
-  return { cancel, schedule };
+  return { cancel, schedule, flush };
 }

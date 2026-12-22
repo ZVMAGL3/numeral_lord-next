@@ -17,7 +17,7 @@ import { formatReplayCell, formatReinforcementVector, getReinforcementVector } f
 import {
   REPLAY_ROOT_ID, annotateReplayNode, appendReplayMove, appendReplayReinforcement, createReplayDocument, decodeReplayDocument,
   getReplayPath, promoteReplayBranch, pruneReplayBranch, replayFromMatchHistory, replayPosition, replayPositionWithTrail,
-  setReplayActionMark, setReplayCellMark, validateReplayPositions, type ReplayDocument
+  setReplayActionMark, setReplayCellMark, validateReplayPositions, type ReplayIntent, type ReplayDocument
 } from "../rooms/replay-tree";
 
 type TargetedIntent = Extract<GameIntent, { type: "move-unit" | "attack-unit" }>;
@@ -59,7 +59,7 @@ const markPresets = [
   { kind: "tag", text: "", label: "自定义", color: "#c7b8fc" }
 ] as const;
 
-function isTargetedIntent(intent: GameIntent | null | undefined): intent is TargetedIntent {
+function isTargetedIntent(intent: ReplayIntent | null | undefined): intent is TargetedIntent {
   return intent?.type === "move-unit" || intent?.type === "attack-unit";
 }
 

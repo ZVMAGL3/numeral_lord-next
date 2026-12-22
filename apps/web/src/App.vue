@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { provide, proxyRefs } from "vue";
+import { provide, proxyRefs, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useAppRuntime } from "./app/app-runtime";
 import { appRuntimeKey } from "./app/app-runtime-key";
@@ -18,8 +18,19 @@ const {
   overtimeClockUrgent, configuredMaps, battleLobbyStatus,
   workshopStatus, publicBattleRooms, lobbyState, privateReservePlayer, privateReserveIncome,
   gameOptionsOpen, gameActionsOpen, game, requestHome, requestBattleHall, openNotationDialog, resetMatch, zoomBoard,
-  openMatchHistory
+  openMatchHistory, surrenderPlayer, confirmSurrender
 } = runtime.shell;
+const surrenderDialog = ref<HTMLDialogElement>();
+const resetDialog = ref<HTMLDialogElement>();
+watch(() => showGame.value && game.value.turn.phase !== "finished", active => {
+  if (active) return;
+  resetDialog.value?.close();
+  gameOptionsOpen.value = false;
+  gameActionsOpen.value = false;
+});
+watch(surrenderPlayer, (player, previous) => {
+  if (player?.id !== previous?.id) surrenderDialog.value?.close();
+});
 const {
   leaveDialogOpen, leaveDestination, leaveRoom, notationDialogOpen, notationText, latestContinuation,
   notationCopyMessage, copyNotation, connectionLogDialogOpen, connectionLogText,
@@ -50,8 +61,8 @@ function openReplayEditor(matchId?: string): void {
           <div v-else class="game-options-status" :class="{ connected: relayStatus === '已连接' }"><span class="turn-dot" />PvP {{ relayStatus }}<small v-if="relayRoomId">房间 {{ relayRoomId }}<template v-if="relayIsHost"> · 房主</template><template v-else-if="isSpectator"> · 观战</template><template v-else-if="relayPlayerId"> · {{ relayPlayerId }}</template></small></div>
           <button v-if="!isAiPage" type="button" role="menuitem" @click="connectionLogCopyMessage = ''; connectionLogDialogOpen = true; gameOptionsOpen = false">连接日志</button>
           <button type="button" role="menuitem" @click="openNotationDialog(); gameOptionsOpen = false">查看 / 复制本地棋谱</button>
-          <button type="button" role="menuitem" @click="openMatchHistory(); gameOptionsOpen = false">历史对局</button>
-          <button v-if="isAiPage || relayStatus !== '已连接' || relayIsHost" type="button" role="menuitem" @click="resetMatch(); gameOptionsOpen = false">{{ isAiPage ? '返回人机设置' : relayRoomId ? '返回准备房间' : '重置演示对局' }}</button>
+          <button v-if="surrenderPlayer" type="button" role="menuitem" class="game-menu-surrender" @click="gameOptionsOpen = false; surrenderDialog?.showModal()">投降</button>
+          <button v-if="isAiPage || relayStatus !== '已连接' || relayIsHost" type="button" role="menuitem" @click="gameOptionsOpen = false; resetDialog?.showModal()">{{ isAiPage ? '返回人机设置' : relayRoomId ? '返回准备房间' : '重置演示对局' }}</button>
           <button type="button" role="menuitem" class="game-menu-leave" @click="requestBattleHall(); gameOptionsOpen = false">返回战斗大厅</button>
         </div>
       </div>
@@ -110,7 +121,6 @@ function openReplayEditor(matchId?: string): void {
             <button type="button" role="menuitem" @click="zoomBoard('in'); gameActionsOpen = false">放大棋盘</button>
             <button type="button" role="menuitem" @click="zoomBoard('out'); gameActionsOpen = false">缩小棋盘</button>
             <button type="button" role="menuitem" @click="zoomBoard('reset'); gameActionsOpen = false">重置视图</button>
-            <button type="button" role="menuitem" class="game-menu-leave" @click="requestBattleHall(); gameActionsOpen = false">返回战斗大厅</button>
           </div>
         </div>
       </div>
@@ -121,6 +131,24 @@ function openReplayEditor(matchId?: string): void {
       :write-failed="matchHistoryWriteFailed" :load-record="loadMatchHistoryRecord" @close="closeMatchHistory" @edit="openReplayEditor" />
     <FullscreenControl />
     <footer v-if="!isAiPage">Numeral Lord · 多人战棋测试版</footer>
+
+    <dialog ref="resetDialog" class="leave-dialog surrender-dialog" aria-labelledby="reset-title">
+      <h2 id="reset-title">{{ isAiPage ? '返回人机设置？' : '返回准备房间？' }}</h2>
+      <p>{{ isAiPage ? '当前对局将结束，无法继续。' : '这会结束当前对局，所有玩家都会回到准备房间。' }}</p>
+      <div class="leave-actions">
+        <button type="button" class="ghost" autofocus @click="resetDialog?.close()">继续对战</button>
+        <button type="button" class="secondary" @click="resetDialog?.close(); resetMatch()">确认返回</button>
+      </div>
+    </dialog>
+
+    <dialog ref="surrenderDialog" class="leave-dialog surrender-dialog" aria-labelledby="surrender-title">
+      <h2 id="surrender-title">确认投降？</h2>
+      <p>你的所有单位将退出战场，投降后无法撤销。如果队友仍在场，他们可以继续对战。</p>
+      <div class="leave-actions">
+        <button type="button" class="ghost" autofocus @click="surrenderDialog?.close()">继续对战</button>
+        <button type="button" class="secondary" :disabled="!surrenderPlayer" @click="surrenderDialog?.close(); confirmSurrender()">确认投降</button>
+      </div>
+    </dialog>
 
     <div v-if="leaveDialogOpen" class="notation-backdrop" @click.self="leaveDialogOpen = false">
       <section class="leave-dialog" role="dialog" aria-modal="true" aria-labelledby="leave-title">

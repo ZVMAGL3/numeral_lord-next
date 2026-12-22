@@ -250,6 +250,17 @@ export class PvpRelayRoom extends Room {
         expectedSequence: isRecord(command) ? command.expectedSequence : undefined,
         hostSessionId: this.hostSessionId
       });
+      // Concessions can arrive during another player's move. Only the authority
+      // orders them against its latest board and publishes the settled snapshot.
+      if (command.type === "surrender") {
+        const host = this.clients.find(peer => peer.sessionId === this.authoritativeHostSessionId);
+        if (!host || payload.startedAtEpochMs !== this.matchStartedAtEpochMs) {
+          client.send("intent-rejected", { commandId: command.commandId, reason: "match-changed" });
+          return;
+        }
+        host.send("player-intent", { parentCommandId, command, playerId });
+        return;
+      }
       this.broadcast("player-intent", { parentCommandId, command, playerId }, { except: client });
     });
     this.onMessage("match-history-append", (client, payload: unknown) => {
@@ -1411,6 +1422,7 @@ function sanitizeRelayedCommand(input: unknown, actorId: PlayerId): GameCommand 
       return typeof input.unitId === "string" && input.unitId.length > 0 && input.unitId.length <= 80
         ? { ...base, type: input.type, unitId: input.unitId as UnitId }
         : undefined;
+    case "surrender":
     case "end-action-phase":
     case "end-reinforcement-phase":
       return { ...base, type: input.type };

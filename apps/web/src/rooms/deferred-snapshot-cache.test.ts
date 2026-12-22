@@ -26,4 +26,14 @@ it("coalesces recovery snapshots and cancels a queued write when leaving a room"
   cache.schedule();
   vi.advanceTimersByTime(250);
   expect(writeSnapshot).toHaveBeenCalledTimes(1);
+
+  cache.schedule();
+  cache.flush();
+  cache.flush();
+  vi.advanceTimersByTime(250);
+  expect(writeSnapshot).toHaveBeenCalledTimes(2);
+
+  vi.stubGlobal("document", { hidden: true });
+  cache.schedule();
+  expect(writeSnapshot).toHaveBeenCalledTimes(3);
 });

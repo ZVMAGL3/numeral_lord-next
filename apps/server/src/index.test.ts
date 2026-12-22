@@ -510,6 +510,23 @@ describe("PvpRelayRoom lobby contract", () => {
     expect(room.broadcasts.some((event) => event.type === "snapshot-request")).toBe(false);
   });
 
+  it("orders surrender through the host using only the sender's seat and current match", () => {
+    const room = createRoom(2);
+    const host = join(room, "host");
+    const peer = join(room, "peer");
+    const observer = join(room, "other", "peer", "account-peer");
+    room.receive("lobby-ready", host, { ready: true });
+    room.receive("lobby-ready", peer, { ready: true });
+    const { startedAtEpochMs } = lastSent<MatchStartPayload>(host, "match-start");
+    const command = { type: "surrender", commandId: "quit", expectedSequence: 0, actorId: "player-1" };
+    room.receive("player-intent", observer, { command, startedAtEpochMs });
+    room.receive("player-intent", peer, { command, startedAtEpochMs: startedAtEpochMs - 1 });
+    expect(host.sent.some(msg => msg.type === "player-intent")).toBe(false);
+    room.receive("player-intent", peer, { command, startedAtEpochMs });
+    expect(lastSent(host, "player-intent")).toMatchObject({ command: { type: "surrender", actorId: "player-2" } });
+    expect(observer.sent.some(msg => msg.type === "player-intent")).toBe(false);
+  });
+
   it("relays local-first commands and keeps ordinary host snapshots as cache-only", () => {
     const room = createRoom(2);
     const host = join(room, "host");

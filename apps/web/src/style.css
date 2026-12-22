@@ -140,6 +140,10 @@ button:not(:disabled):hover { filter: brightness(1.12); transform: translateY(-1
 .notation-trigger { margin-top: 16px; }
 .notation-backdrop { position: fixed; z-index: 20; inset: 0; display: grid; place-items: center; padding: 18px; background: rgba(5, 11, 19, .68); backdrop-filter: blur(5px); }
 .leave-dialog { width: min(440px, 100%); padding: clamp(22px, 4vw, 30px); border: 1px solid rgba(153,200,233,.42); border-radius: 19px; background: linear-gradient(150deg, #20334c, #142238); box-shadow: 0 22px 80px rgba(0,0,0,.42); }
+.surrender-dialog { margin: auto; width: min(380px, calc(100% - 32px)); }
+.surrender-dialog::backdrop { background: rgba(5, 11, 19, .72); backdrop-filter: blur(5px); }
+.surrender-dialog .secondary { color: #fff; background: #a73946; border-color: #dd6671; }
+.surrender-dialog .secondary:hover { background: #bc4451; }
 .leave-dialog h2 { margin: 7px 0 11px; color: #f6faff; font-size: clamp(22px, 4vw, 29px); }
 .leave-dialog > p:not(.entry-kicker) { margin: 0; color: #b7cadc; font-size: 13px; line-height: 1.7; }
 .leave-actions { display: flex; gap: 10px; margin-top: 24px; }
@@ -185,6 +189,8 @@ code { color: #9adffc; }
 .game-options-menu { position:absolute; z-index:10; top:calc(100% + 8px); right:0; display:grid; min-width:220px; gap:4px; padding:7px; border:1px solid rgba(143,188,206,.3); border-radius:12px; background:rgba(12,24,40,.97); box-shadow:0 14px 32px rgba(0,0,0,.35); backdrop-filter:blur(12px); }
 .game-options-menu button { width:100%; min-height:38px; margin:0; padding:8px 10px; border-radius:7px; color:#c9dbea; background:transparent; text-align:left; font-size:11px; }
 .game-options-menu button:hover { color:white; background:rgba(104,153,188,.18); }
+.game-options-menu button.game-menu-surrender { color: #ff9b96; }
+.game-options-menu button.game-menu-surrender:hover { color: #ffd2d6; background: rgba(150,48,60,.24); }
 .game-options-menu button.game-menu-leave{margin-top:4px;border-top:1px solid rgba(220,230,240,.13);border-radius:0;color:#f0a0a7}
 .game-options-menu button.game-menu-leave:hover{color:#ffd2d6;background:rgba(150,48,60,.18)}
 .game-options-status { display:grid; grid-template-columns:8px 1fr; align-items:center; column-gap:8px; padding:9px 9px 10px; border-bottom:1px solid rgba(143,188,206,.15); color:#9aabc0; font-size:11px; }

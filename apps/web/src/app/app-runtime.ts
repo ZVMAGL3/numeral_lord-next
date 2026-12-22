@@ -532,7 +532,7 @@ export function useAppRuntime(): AppRuntime {
         .filter((player) => player.teamId === teamId)
         .map((player) => player.displayName)
         .join("、");
-      return members ? `${teamId}（${members}）` : teamId;
+      return members || teamId;
     }).join("、");
   });
   const matchResultTitle = computed(() => game.value.result?.winningTeamIds.length
@@ -613,6 +613,26 @@ export function useAppRuntime(): AppRuntime {
   const missingLoadedModIds = computed(() => lobbyState.value.requiredTerrainModIds.filter(
     (id) => !resolveMapCatalogs(lobbyState.value.mapCode)?.mods?.[id]
   ));
+  const localParticipant = computed(() => {
+    if (!showGame.value || isMatchFinished.value) return null;
+    const id = aiMatch.value?.humanId ?? relayPlayerId.value;
+    return players.value.find(player => player.id === id);
+  });
+  const isEliminated = computed(() => !!localParticipant.value && !publicBoardPoints.value[localParticipant.value.id]);
+  const surrenderPlayer = computed(() => isEliminated.value || isRepairing.value ? null : localParticipant.value);
+
+  function confirmSurrender(): void {
+    const player = surrenderPlayer.value;
+    if (!player) return;
+    const command = {
+      type: "surrender" as const, actorId: player.id, commandId: createCommandId(), expectedSequence: game.value.sequence
+    };
+    clearReinforcementHold();
+    clearSelectionSilently();
+    if (aiMatch.value) executeLocalCommand(command);
+    else relayRoom?.send("player-intent", { ...commandTimeline.envelope(command), startedAtEpochMs: lobbyState.value.startedAtEpochMs });
+  }
+
   const isSpectator = computed(() => !isAiPage.value && lobbyState.value.phase === "playing" && relayPlayerId.value === null);
   const isReadOnlyPeer = computed(() => relayRole.value?.canControl === false && relayRole.value.participating);
   const canActCurrentPlayer = computed(() => aiMatch.value
@@ -983,7 +1003,7 @@ export function useAppRuntime(): AppRuntime {
   }
 
   /** Every participant executes locally first; the relay distributes commands in the background. */
-  function executeLocalCommand(command: GameCommand, quiet = false, fromMatchClock = false): CommandResult {
+  function executeLocalCommand(command: GameCommand, quiet = false, publishResolution = false): CommandResult {
     const startedAt = performance.now();
     const before = game.value;
     const envelope = commandTimeline.envelope(command);
@@ -1034,7 +1054,7 @@ export function useAppRuntime(): AppRuntime {
     const localBookkeepingMs = performance.now() - bookkeepingStartedAt;
     let intentSendMs = 0;
     let hostSnapshotScheduleMs = 0;
-    if (fromMatchClock) broadcastSnapshot({ reconcile: true, resolvedCommandId: command.commandId });
+    if (publishResolution) broadcastSnapshot({ reconcile: true, resolvedCommandId: command.commandId });
     else if (relayRoom) {
       try {
         const intentSendStartedAt = performance.now();
@@ -1421,6 +1441,12 @@ export function useAppRuntime(): AppRuntime {
       });
       onCurrentRoomMessage("player-intent", (payload: { playerId?: string; command?: GameCommand; parentCommandId?: string | null }) => {
         if (!payload.command || !hasLiveSnapshot.value) return;
+        if (payload.command.type === "surrender") {
+          if (relayIsMatchAuthority.value && !isMatchFinished.value && !isRepairing.value) {
+            executeLocalCommand({ ...payload.command, expectedSequence: game.value.sequence }, false, true);
+          }
+          return;
+        }
         const envelope: CommandEnvelope = { command: payload.command, parentCommandId: payload.parentCommandId ?? null };
         const inspection = commandTimeline.inspect(envelope);
         if (inspection === "duplicate") return;
@@ -1475,10 +1501,11 @@ export function useAppRuntime(): AppRuntime {
         serverSentAtEpochMs?: number;
         errorMessage?: string;
         handoff?: boolean;
+        reconcile?: boolean;
       }) => {
         if (!payload.state || (relayIsMatchAuthority.value && payload.handoff !== true)) return;
         const currentGame = hasLiveSnapshot.value ? matchStore.game : null;
-        if (currentGame && payload.state.sequence < currentGame.sequence && !(payload.handoff && isRepairing.value)) {
+        if (currentGame && payload.state.sequence < currentGame.sequence && !payload.reconcile && !(payload.handoff && isRepairing.value)) {
           logConnection("snapshot.ignored-stale", {
             sequence: payload.state.sequence,
             currentSequence: currentGame.sequence,
@@ -1501,7 +1528,7 @@ export function useAppRuntime(): AppRuntime {
           previousSequence: currentGame?.sequence ?? null
         });
         // Snapshots are recovery only; routine player actions travel as commands.
-        if (!isRepairing.value && payload.handoff !== true
+        if (!isRepairing.value && !payload.reconcile && payload.handoff !== true
           && currentGame && payload.state.sequence === currentGame.sequence) {
           acknowledgeControlHandoff();
           return;
@@ -1989,7 +2016,7 @@ export function useAppRuntime(): AppRuntime {
 
   function requestLeave(destination: "/" | "/rooms"): void {
     leaveDestination.value = destination;
-    if (relayRoom) {
+    if (relayRoom && !(showGame.value && isMatchFinished.value)) {
       leaveDialogOpen.value = true;
       return;
     }
@@ -2620,6 +2647,7 @@ export function useAppRuntime(): AppRuntime {
   }
 
   function logBrowserConnectionState(): void {
+    if (document.hidden) hostSnapshotCache.flush();
     logConnection("browser.connection", { online: navigator.onLine, visibility: document.visibilityState });
   }
 
@@ -2640,6 +2668,7 @@ export function useAppRuntime(): AppRuntime {
       else connectWorkshopForLobbyModUpdates(true);
     }
     logConnection("page.loaded", { path: window.location.pathname, invitedRoom: Boolean(invitedRoomId), online: navigator.onLine });
+    window.addEventListener("pagehide", hostSnapshotCache.flush);
     window.addEventListener("online", logBrowserConnectionState);
     window.addEventListener("offline", logBrowserConnectionState);
     document.addEventListener("visibilitychange", logBrowserConnectionState);
@@ -2659,6 +2688,7 @@ export function useAppRuntime(): AppRuntime {
     clearReinforcementHold();
     cancelReconnect();
     hostSnapshotCache.cancel();
+    window.removeEventListener("pagehide", hostSnapshotCache.flush);
     window.removeEventListener("online", logBrowserConnectionState);
     window.removeEventListener("offline", logBrowserConnectionState);
     document.removeEventListener("visibilitychange", logBrowserConnectionState);
@@ -2681,7 +2711,7 @@ export function useAppRuntime(): AppRuntime {
         relayPlayerId, stepClockLabel, matchClockLabel, stepClockUrgent, overtimeClockLabel, overtimeClockUrgent,
         configuredMaps, workshopStatus, publicBattleRooms,
         lobbyState, privateReservePlayer, privateReserveIncome, gameOptionsOpen, gameActionsOpen, game,
-        registerGameBoard, zoomBoard, requestHome, requestBattleHall, openNotationDialog, resetMatch, openMatchHistory
+        registerGameBoard, zoomBoard, surrenderPlayer, confirmSurrender, requestHome, requestBattleHall, openNotationDialog, resetMatch, openMatchHistory
       },
       dialogs: {
         leaveDialogOpen, leaveDestination, leaveRoom, notationDialogOpen, notationText, latestContinuation,
@@ -2715,8 +2745,8 @@ export function useAppRuntime(): AppRuntime {
         pendingSubscribedModUpdateIds, sendLobbyReady, sendLobbySeat, sendLobbyParticipation,
         sendLobbyColor, sendLobbySettings, sendLobbyModSettings, sendLobbyAssignment, sendLobbyMap,
         openWorkshopForMissingTerrainMod, updateRoomModVersion, showGameLoading, missingLoadedModIds,
-        showGame, isMatchFinished, matchResultTitle, matchResultMessage, relayIsHost,
-        resetMatch, players, currentPlayer, hoveredTeamId, disconnectedPlayerIds,
+        showGame, isEliminated, isMatchFinished, matchResultTitle, matchResultMessage, relayIsHost,
+        resetMatch, requestBattleHall, players, currentPlayer, hoveredTeamId, disconnectedPlayerIds,
         teamColors, publicBoardPoints, onPlayerCardPointerEnter, clearPlayerCardHover, game,
         selectedUnitId, legalActionCellIds, counterattackCellIds, noCounterattackCellIds,
         actionableUnitIds, highlightedUnitIds, poweredUnitIds, hoveredPlayerId, onCellClick, onBoardDrawMeasured,

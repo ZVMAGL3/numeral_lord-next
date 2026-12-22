@@ -33,6 +33,19 @@ function createFixture(friendlyUnits = 1) {
 }
 
 describe("replay tree", () => {
+  it("replays a surrender by the waiting player from match history", () => {
+    const { mapCode } = createFixture();
+    const replay = decodeReplayDocument(JSON.stringify({
+      version: 1, mode: "pvp", mapCode, mapName: "三路口", friendlyFire: false, roomModSettings: {},
+      initialSequence: 0, sequence: 1, complete: true,
+      commands: [{ type: "surrender", actorId: "player-2", expectedSequence: 0, commandId: "quit" }]
+    }));
+    const restored = decodeReplayDocument(JSON.stringify(replay));
+    const state = replayPosition(restored, "move-1");
+    expect(state.turn.phase).toBe("finished");
+    expect(state.result?.message).toContain("投降");
+  });
+
   it("round-trips one custom mark per square at each position and edits it immutably", () => {
     const root = createFixture();
     const cell = "1,1" as CellId;

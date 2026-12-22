@@ -174,6 +174,32 @@ export function resolveMatchConditions(
   }
 }
 
+/** A player can concede between moves, including during another seat's turn. */
+export function surrender(
+  state: GameState, actorId: PlayerId, terrains: TerrainCatalog, conditions: MatchConditionCatalog
+): CommandResult {
+  const player = state.players[actorId];
+  const army = Object.values(state.units).filter(unit => unit.ownerId === actorId);
+  if (!player || !army.length) return fail(state, "invalid-command", "该玩家已出局或未参战。");
+
+  const draft = createDraft(state);
+  for (const unit of army) removeUnit(draft, unit.id);
+  writePlayers(draft)[actorId] = { ...player, reinforcementPoints: 0 };
+  const message = `${player.displayName} 已投降。`;
+  const events: GameEvent[] = [{ type: "player-eliminated", message }];
+  resolveMatchConditions(draft, terrains, conditions, events);
+  const survivors = new Set(Object.values(draft.units).map(unit => unit.ownerId));
+  const teams = new Set([...survivors].map(id => draft.players[id]!.teamId));
+  if (draft.result || teams.size <= 1) {
+    if (!draft.result) events.push({ type: "match-finished", message });
+    draft.result = { winningTeamIds: draft.result?.winningTeamIds ?? [...teams], message };
+    draft.turn = { ...draft.turn, phase: "finished", exhaustedUnitIds: [], counterattacksUsed: {} };
+  } else if (!survivors.has(draft.turn.currentPlayerId)) {
+    startNextActionPhase(draft, terrains, events);
+  }
+  return succeed(draft, events);
+}
+
 export function reinforceUnit(
   state: GameState,
   command: Extract<GameCommand, { type: "reinforce-unit" }>,

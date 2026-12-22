@@ -149,7 +149,7 @@ onBeforeUnmount(() => page.registerGameBoard(null));
         <p id="match-result-message" class="result-message">{{ page.matchResultMessage }}</p>
         <div class="result-divider"><span /><i>本局结算</i><span /></div>
         <button v-if="page.isAiPage || page.relayStatus !== '已连接' || page.relayIsHost" class="primary result-return" @click="page.resetMatch">{{ page.isAiPage ? '返回人机设置' : page.relayRoomId ? '返回准备房间' : '重新开始演示对局' }} <span aria-hidden="true">→</span></button>
-        <p v-else class="result-waiting">等待房主返回准备房间</p>
+        <button v-else class="primary result-return" @click="page.requestBattleHall">返回战斗大厅 <span aria-hidden="true">→</span></button>
         <button class="match-history-trigger result-history-trigger" type="button" @click="page.openMatchHistory">查看历史对局</button>
       </section>
     </div>
@@ -188,7 +188,10 @@ onBeforeUnmount(() => page.registerGameBoard(null));
     </section>
 
     <aside class="panel action-panel" :class="{ 'action-panel-full-cta': page.isActionPhase || page.isReinforcementPhase }">
-      <button v-if="page.isAiPage && page.aiTurnFailed" class="phase-end-action" type="button" @click="page.requestAiTurn">
+      <div v-if="page.isEliminated" class="phase-end-action phase-end-action-other-turn" role="status">
+        <strong>你已出局</strong><span>正在观战，其他玩家继续对战</span>
+      </div>
+      <button v-else-if="page.isAiPage && page.aiTurnFailed" class="phase-end-action" type="button" @click="page.requestAiTurn">
         <strong>AI 未能完成本步</strong><span>点击重试</span>
       </button>
       <button v-else-if="page.isActionPhase" class="phase-end-action" :class="{ 'phase-end-action-other-turn': !page.canActCurrentPlayer && !page.isSpectator && !page.isRepairing && !page.isMatchFinished }" :aria-label="page.isSpectator ? '观战中' : !page.canActCurrentPlayer && page.isAiPage ? 'AI 行动中' : '点击这里结束行动'" :disabled="!page.canActCurrentPlayer" @click="page.endActionPhase">

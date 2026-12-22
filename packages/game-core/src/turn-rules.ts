@@ -1,7 +1,7 @@
 import type { GameCommand } from "./commands.js";
 import type { MatchPhase } from "./state.js";
 
-type Kind = GameCommand["type"];
+type Kind = Exclude<GameCommand["type"], "surrender">;
 const phases: Record<Kind, MatchPhase> = {
   "move-unit": "action", "attack-unit": "action", "end-action-phase": "action",
   "reinforce-unit": "reinforcement", "end-reinforcement-phase": "reinforcement"

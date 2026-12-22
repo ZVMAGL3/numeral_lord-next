@@ -140,6 +140,36 @@ function withCoreTerrainRules(state: GameState): GameState {
   };
 }
 
+describe("surrender", () => {
+  it("allows a non-active player to concede once and clears its occupied cells", () => {
+    const before = fixture();
+    const command = { type: "surrender", actorId: p2, commandId: "quit", expectedSequence: 0 };
+    const result = applyCommand(before, command, terrains, unitCatalog);
+    expect(result.accepted).toBe(true);
+    expect(result.state).toMatchObject({ sequence: 1, turn: { phase: "finished" }, result: { winningTeamIds: [t1] } });
+    expect(result.state.cells[before.units[id("p2-home")]!.cellId]?.unitId).toBeUndefined();
+    expect(before.units[id("p2-home")]).toBeDefined();
+    expect(applyCommand(result.state, { ...command, expectedSequence: 1 }, terrains, unitCatalog).accepted).toBe(false);
+  });
+
+  it("keeps a teammate alive and hands the turn to the next remaining seat", () => {
+    const state = fixture();
+    const ally = "ally" as PlayerId;
+    const scout = id("p1-scout");
+    const before = {
+      ...state,
+      players: { ...state.players, [ally]: { ...state.players[p1]!, id: ally, seat: 3 } },
+      teams: { ...state.teams, [t1]: { id: t1, playerIds: [p1, ally] } },
+      units: { ...state.units, [scout]: { ...state.units[scout]!, ownerId: ally } }
+    };
+    const result = applyCommand(before, { type: "surrender", actorId: p1, commandId: "quit", expectedSequence: 0 }, terrains, unitCatalog);
+    expect(result.state.result).toBeUndefined();
+    expect(result.state.turn.currentPlayerId).toBe(p2);
+    expect(result.state.units[scout]?.ownerId).toBe(ally);
+    expect(result.state.units[id("p1-home")]).toBeUndefined();
+  });
+});
+
 describe("core turn rules", () => {
   const siegeCatalog: UnitCatalog = {
     ...unitCatalog,

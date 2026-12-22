@@ -1,6 +1,7 @@
 import {
-  formatHexNotation, formatNotationCell, fromCellId, toCellId, type CellId, type GameIntent, type HexCoordinate
+  formatHexNotation, formatNotationCell, fromCellId, toCellId, type CellId, type HexCoordinate
 } from "@numeral-lord/game-core";
+import type { ReplayIntent } from "./replay-tree";
 import { formatReplayCell, formatReinforcementVector, type ReplayReinforcementVector } from "./replay-reinforcement-vector";
 
 function notationCoordinate(id?: CellId): HexCoordinate | undefined {
@@ -15,8 +16,9 @@ function notationCoordinate(id?: CellId): HexCoordinate | undefined {
 }
 
 export function describeReplayMove(
-  intent: GameIntent | null, sourceCellId?: CellId, allocation?: ReplayReinforcementVector
+  intent: ReplayIntent | null, sourceCellId?: CellId, allocation?: ReplayReinforcementVector
 ): { readonly token: string; readonly text: string; readonly description: string } {
+  if (intent?.type === "surrender") return { token: "投降", text: "投降", description: "投降出局" };
   if (!intent) return { token: "开局", text: "开局", description: "初始局面" };
 
   if (intent.type === "move-unit" || intent.type === "attack-unit") {

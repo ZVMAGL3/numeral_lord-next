@@ -6,7 +6,7 @@ import { applyModRules } from "./mod-rules.js";
 import { moveUnit, attackUnit } from "./actions.js";
 import { finalizeCommand } from "./settlement.js";
 import { getPoweredUnitIds } from "./power.js";
-import { grantReinforcementIncome, reinforceUnit, endActionPhase, endReinforcementPhase, resolveMatchConditions } from "./turn.js";
+import { surrender, grantReinforcementIncome, reinforceUnit, endActionPhase, endReinforcementPhase, resolveMatchConditions } from "./turn.js";
 import { asDraftState, createDraft, fail, type GameEvent, type CommandResult, type MatchStartResult } from "./transition.js";
 
 export { canCounterattack, getLegalActionDestinationIds, getActionableUnitIds,
@@ -37,6 +37,7 @@ export function applyCommand(
   if (command.expectedSequence !== state.sequence) {
     return fail(state, "stale-command", "棋盘已更新，请按最新状态重新操作。");
   }
+  if (command.type === "surrender") return surrender(state, command.actorId, terrains, matchConditions);
   if (command.actorId !== state.turn.currentPlayerId) {
     return fail(state, "not-current-player", "现在不是该玩家的行动回合。");
   }
@@ -53,7 +54,7 @@ interface Context {
   matchConditions: MatchConditionCatalog;
 }
 
-const native: CommandAdapter<Context, GameCommand, CommandResult> = {
+const native: CommandAdapter<Context, Exclude<GameCommand, { type: "surrender" }>, CommandResult> = {
   invalid({ state }, command) {
     const messages = {
       "move-unit": "加点回合不能移动或攻击。",
@@ -99,6 +100,7 @@ function isWellFormedGameCommand(command: unknown): command is GameCommand {
       return typeof command.unitId === "string" && typeof command.targetId === "string";
     case "reinforce-unit":
       return typeof command.unitId === "string";
+    case "surrender":
     case "end-action-phase":
     case "end-reinforcement-phase":
       return true;
@@ -108,7 +110,8 @@ function isWellFormedGameCommand(command: unknown): command is GameCommand {
 }
 
 function isKnownCommandType(type: string): type is GameCommand["type"] {
-  return type === "move-unit"
+  return type === "surrender"
+    || type === "move-unit"
     || type === "attack-unit"
     || type === "reinforce-unit"
     || type === "end-action-phase"

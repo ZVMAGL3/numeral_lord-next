@@ -262,7 +262,8 @@ export function useAppRuntime(): AppRuntime {
     const freshKey = createCommandId();
     try {
       // A newly opened tab can inherit sessionStorage from its opener.
-      const savedKey = navigation?.type === "reload" ? sessionStorage.getItem(ROOM_RECONNECT_STORAGE_KEY) : null;
+      const reload = navigation ? navigation.type === "reload" : performance.navigation?.type === 1;
+      const savedKey = reload ? sessionStorage.getItem(ROOM_RECONNECT_STORAGE_KEY) : null;
       const key = savedKey || freshKey;
       sessionStorage.setItem(ROOM_RECONNECT_STORAGE_KEY, key);
       return key;
@@ -278,7 +279,20 @@ export function useAppRuntime(): AppRuntime {
   const game = computed(() => matchStore.game!);
   const commandTimeline = createCommandTimeline();
   const isRepairing = ref(false);
-  const playerName = ref(loadOrCreateLocalValue(PLAYER_NAME_STORAGE_KEY, randomPlayerName));
+  const relayReconnectKey = createRoomReconnectKey();
+  const invitedRoomId = new URLSearchParams(window.location.search).get("room")?.trim() ?? "";
+  const tabRoomStorageKey = ROOM_RECONNECT_STORAGE_KEY + ".joined";
+  function previousRoomName(): string | undefined {
+    if (!invitedRoomId) return;
+    try {
+      const joined = JSON.parse(sessionStorage.getItem(tabRoomStorageKey) ?? "null");
+      if (joined?.roomId === invitedRoomId && joined.key === relayReconnectKey && typeof joined.name === "string") {
+        return joined.name;
+      }
+    } catch { /* Tab storage may be disabled. */ }
+  }
+  const resumedName = previousRoomName();
+  const playerName = ref(resumedName ?? loadOrCreateLocalValue(PLAYER_NAME_STORAGE_KEY, randomPlayerName));
   const configuredMaps = ref(loadMapLibrary(playerName.value));
   const selectedMapLibraryId = ref(configuredMaps.value[0]?.definition.id ?? "");
   const mapActionMessage = ref("");
@@ -338,8 +352,6 @@ export function useAppRuntime(): AppRuntime {
     return workshopClient.syncPersonalMaps(createPersonalMapSyncRequest(identityName));
   }
   let lastLobbyModCatalogCheckKey = "";
-  const relayReconnectKey = createRoomReconnectKey();
-  const invitedRoomId = new URLSearchParams(window.location.search).get("room")?.trim() ?? "";
   // A room link is already an explicit game entry. Only the bare site URL shows
   // the name/start home page; invite links join immediately with the saved (or
   // freshly generated) local name.
@@ -1291,6 +1303,9 @@ export function useAppRuntime(): AppRuntime {
         return false;
       }
       relayRoom = room;
+      try {
+        sessionStorage.setItem(tabRoomStorageKey, JSON.stringify({ roomId: room.roomId, name: options.name, key: relayReconnectKey }));
+      } catch { /* Keep the live connection even without tab storage. */ }
       cancelReconnect();
       logConnection("connect.joined", { roomId: room.roomId, retry: reconnectAttempt });
       relayRoomId.value = room.roomId;
@@ -1567,7 +1582,10 @@ export function useAppRuntime(): AppRuntime {
         error: error instanceof Error ? error.message.slice(0, 250) : String(error).slice(0, 250)
       });
       const errorMessage = error instanceof Error ? error.message : "请检查后端地址";
-      if (mode === "join" && requestedRoomId && reconnectAttempt === 0 && isCurrentRoomRoute(requestedRoomId)) {
+      if (mode === "join" && requestedRoomId && reconnectAttempt === 0 && isCurrentRoomRoute(requestedRoomId)
+        && resumedName && invitedRoomId === requestedRoomId) {
+        scheduleReconnect(requestedRoomId, 1);
+      } else if (mode === "join" && requestedRoomId && reconnectAttempt === 0 && isCurrentRoomRoute(requestedRoomId)) {
         returnToBattleHall(requestedRoomId, `无法进入此房间（${errorMessage}），已返回战斗大厅。`);
       } else {
         relayStatus.value = "连接失败";

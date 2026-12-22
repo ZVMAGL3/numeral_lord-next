@@ -166,7 +166,23 @@ try {
   }
 
   if (checkReturnToLobby) {
-    const states = Promise.all([observer, guest, originalReturns].map((room) =>
+    // Simulate a refresh before the server has detected the previous socket closing.
+    const revoked = nextMessage(guest, "room-role", role => !role.canControl);
+    const refreshed = track(await new Client(endpoint).joinById(host.roomId, {
+      name: `SmokeB-${unique.slice(-8)}`, reconnectKey: `guest-${unique}`
+    }));
+    const handoff = nextMessage(refreshed, "room-control-handoff");
+    const board = nextMessage(refreshed, "host-snapshot", snapshot => snapshot.handoff);
+    refreshed.send("room-sync", {});
+    const [offer, saved] = await Promise.all([handoff, board, revoked]);
+    assert.equal(saved.state.sequence, offer.sequence);
+    const granted = nextMessage(refreshed, "room-role", role => role.canControl);
+    refreshed.send("room-control-ready", offer);
+    assert.equal((await granted).playerId, guestRole.playerId);
+    await guest.leave();
+    console.log(`PUBLIC_PVP_OVERLAPPING_REFRESH_OK room=${host.roomId}`);
+
+    const states = Promise.all([observer, refreshed, originalReturns].map((room) =>
       nextMessage(room, "room-state", (payload) => payload?.phase === "lobby")));
     observer.send("match-return-to-lobby", {});
     for (const state of await states) {

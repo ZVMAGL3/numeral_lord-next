@@ -9,6 +9,8 @@ User=numeral-lord
 Group=numeral-lord
 WorkingDirectory=/opt/numeral-lord-next/apps/server
 Environment=NODE_ENV=production
+StateDirectory=numeral-lord
+Environment=PVP_RECOVERY_DIRECTORY=/var/lib/numeral-lord/pvp-rooms
 Environment=PORT=2567
 Environment=HOST=127.0.0.1
 Environment=WORKSHOP_ENABLED=1

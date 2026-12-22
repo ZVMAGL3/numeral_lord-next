@@ -24,7 +24,8 @@ import type {
   UnitId,
   UnitCatalog
 } from "@numeral-lord/game-core/node";
-import { CloseCode, Room, Server, WebSocketTransport, type Client } from "colyseus";
+import { CloseCode, Room, Server, WebSocketTransport, matchMaker, type Client } from "colyseus";
+import { ROOM_RETENTION_MS, RestoredMatch, RoomCheckpoint, restoreMatches } from "./room-recovery.js";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -97,6 +98,7 @@ interface CachedHostSnapshot {
 }
 
 interface RoomCreateOptions {
+  restore?: unknown;
   allowReconnectionTime?: number;
   mapCode?: string;
   maxClients?: number;
@@ -135,6 +137,11 @@ export class PvpRelayRoom extends Room {
   private readonly matchHistory: MatchHistoryCommand[] = [];
   private matchHistoryRevision = 0;
   private matchHistoryReplaceFrom: number | undefined;
+  private checkpoint: RoomCheckpoint | undefined;
+  private heartbeat: NodeJS.Timeout | undefined;
+  private idleTimer: NodeJS.Timeout | undefined;
+  private idleDeadline: number | undefined;
+  private stopping = false;
 
   private get hostSessionId(): string | undefined {
     return this.hostAccountId ? this.members.get(this.hostAccountId)?.controllerSessionId ?? undefined : undefined;
@@ -171,6 +178,29 @@ export class PvpRelayRoom extends Room {
       openSeats: this.mapPlayerCount,
       hostName: ""
     });
+
+    if (options.restore instanceof RestoredMatch) {
+      const saved = options.restore.data;
+      this.roomId = saved.roomId;
+      this.phase = "playing";
+      this.matchStartPayload = saved.start;
+      this.matchStartedAtEpochMs = saved.start.startedAtEpochMs;
+      this.settings = saved.start.settings;
+      this.roomModSettings = saved.start.roomModSettings ?? {};
+      this.latestHostSnapshot = saved.snapshot;
+      this.matchHistoryRevision = saved.revision;
+      this.matchHistoryReplaceFrom = saved.replaceFrom;
+      for (const command of saved.history) this.matchHistory.push(command);
+      for (const player of saved.start.assignments) {
+        this.members.set(player.accountId, {
+          accountId: player.accountId, displayName: player.displayName ?? player.playerId, seat: player.seat,
+          playerColorId: player.playerColorId ?? null, participating: true, ready: true,
+          controllerSessionId: null, joinOrder: ++this.nextJoinOrder
+        });
+      }
+      this.idleDeadline = saved.expiresAt;
+      this.broadcastRoomState();
+    }
 
     // The server owns room membership and setup, while game-core remains the
     // authority for board rules in the host client.
@@ -253,6 +283,7 @@ export class PvpRelayRoom extends Room {
       }
       const previousSequence = this.latestHostSnapshot?.sequence;
       this.latestHostSnapshot = snapshot;
+      this.checkpoint?.schedule();
       if (previousSequence !== snapshot.sequence || typeof payload.resolvedCommandId === "string") {
         console.info("PvP host snapshot accepted", {
           roomId: this.roomId,
@@ -430,6 +461,7 @@ export class PvpRelayRoom extends Room {
       ? input.sourceCellId as CellId : undefined;
     const accepted: MatchHistoryCommand = { ...command, ...(sourceCellId ? { sourceCellId } : {}) };
     this.matchHistory.push(accepted);
+    this.checkpoint?.schedule();
     const chunk: MatchHistoryChunk = {
       startedAtEpochMs: match.startedAtEpochMs,
       revision: this.matchHistoryRevision,
@@ -575,7 +607,41 @@ export class PvpRelayRoom extends Room {
     };
   }
 
+  private updateRetention(): void {
+    if (this.stopping) return;
+    const playing = this.phase === "playing";
+    this.autoDispose = !playing;
+    if (!playing || this.connections.size > 0) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+      this.idleDeadline = undefined;
+    } else if (!this.idleTimer) {
+      this.idleDeadline ??= Date.now() + ROOM_RETENTION_MS;
+      this.idleTimer = setTimeout(() => {
+        if (!this.connections.size && this.phase === "playing") void this.disconnect();
+      }, this.idleDeadline - Date.now()).unref();
+    }
+    if (!playing) {
+      clearInterval(this.heartbeat);
+      this.heartbeat = undefined;
+      return;
+    }
+    if (!process.env.PVP_RECOVERY_DIRECTORY) return;
+    if (!this.checkpoint) {
+      this.checkpoint = new RoomCheckpoint(process.env.PVP_RECOVERY_DIRECTORY, this.roomId, () => ({
+        version: 1, roomId: this.roomId, expiresAt: this.idleDeadline ?? Date.now() + ROOM_RETENTION_MS,
+        start: this.matchStartPayload!, snapshot: this.latestHostSnapshot, history: this.matchHistory,
+        revision: this.matchHistoryRevision, replaceFrom: this.matchHistoryReplaceFrom
+      }));
+    }
+    this.heartbeat ??= setInterval(() => {
+      if (this.connections.size) this.checkpoint?.schedule();
+    }, 60_000).unref();
+    this.checkpoint.schedule();
+  }
+
   private broadcastRoomState(): void {
+    this.updateRetention();
     this.updateLobbyListingMetadata();
     for (const client of this.clients) {
       this.sendClientRole(client);
@@ -647,7 +713,7 @@ export class PvpRelayRoom extends Room {
     const reconnectKey = typeof options.reconnectKey === "string" && /^[a-zA-Z0-9_-]{16,128}$/.test(options.reconnectKey)
       ? options.reconnectKey
       : undefined;
-    this.attachConnection(client, identity, reconnectKey);
+    this.attachConnection(client, identity, reconnectKey, true);
   }
 
   override async onLeave(client: Client, code: number): Promise<void> {
@@ -658,7 +724,7 @@ export class PvpRelayRoom extends Room {
     this.controlHandoffs.delete(client.sessionId);
     this.freshSnapshotReceivers.delete(client.sessionId);
     this.lastRoomSyncAtBySession.delete(client.sessionId);
-    const mayReconnect = this.allowReconnectionTime > 0 && code !== CloseCode.CONSENTED;
+    const mayReconnect = !this.stopping && this.allowReconnectionTime > 0 && code !== CloseCode.CONSENTED;
 
     if (member.controllerSessionId === client.sessionId) {
       member.controllerSessionId = null;
@@ -694,13 +760,23 @@ export class PvpRelayRoom extends Room {
     this.attachConnection(reconnected, { userId: member.accountId, displayName: member.displayName }, reconnectKey);
   }
 
-  override onDispose(): void {
+  override onBeforeShutdown(): void {
+    this.stopping = true;
+    clearInterval(this.heartbeat);
+    clearTimeout(this.idleTimer);
+    super.onBeforeShutdown();
+  }
+
+  override async onDispose(): Promise<void> {
+    clearInterval(this.heartbeat);
+    clearTimeout(this.idleTimer);
     for (const member of this.members.values()) {
       if (member.recovery) clearTimeout(member.recovery.timer);
     }
+    if (this.checkpoint) await (this.stopping && this.matchStartPayload ? this.checkpoint.save() : this.checkpoint.remove());
   }
 
-  private attachConnection(client: Client, identity: WorkshopUserIdentity, reconnectKey?: string): void {
+  private attachConnection(client: Client, identity: WorkshopUserIdentity, reconnectKey?: string, freshJoin = false): void {
     let member = this.members.get(identity.userId);
     if (!member) {
       const defaultSeat = this.phase === "lobby" && !this.settings.randomizePositions ? this.firstOpenSeat() : null;
@@ -719,10 +795,20 @@ export class PvpRelayRoom extends Room {
       };
       this.members.set(member.accountId, member);
     }
-    this.connections.set(client.sessionId, { member, reconnectKey });
+    // A refreshed document can join while its old socket is still open. A
+    // native reconnect of that old socket must not take control back.
+    const controllerSessionId = member.controllerSessionId;
+    const replacesController = freshJoin && controllerSessionId !== null && reconnectKey !== undefined
+      && this.connections.get(controllerSessionId)?.reconnectKey === reconnectKey;
     const recovery = member.recovery;
-    if (!member.controllerSessionId && (!recovery || recovery.sessionId === client.sessionId
-      || (reconnectKey !== undefined && recovery.reconnectKey === reconnectKey))) {
+    const reclaimsControl = controllerSessionId === null && (!recovery || recovery.sessionId === client.sessionId
+      || (reconnectKey !== undefined && recovery.reconnectKey === reconnectKey));
+    this.connections.set(client.sessionId, { member, reconnectKey });
+    if (replacesController || reclaimsControl) {
+      if (controllerSessionId !== null) {
+        this.controlHandoffs.delete(controllerSessionId);
+        this.freshSnapshotReceivers.delete(controllerSessionId);
+      }
       if (recovery) {
         clearTimeout(recovery.timer);
         delete member.recovery;
@@ -1055,6 +1141,7 @@ export class PvpRelayRoom extends Room {
 
   /** End the current online match for every member, not just the host's local board. */
   private returnToLobby(): void {
+    void this.checkpoint?.remove();
     this.phase = "lobby";
     this.matchStartedAtEpochMs = null;
     this.latestHostSnapshot = undefined;
@@ -1136,6 +1223,10 @@ export function validateIntent(
  */
 export function createGameServer(): Server {
   const gameServer = new Server({
+    beforeListen: async () => {
+      await matchMaker.onReady;
+      await restoreMatches(restore => matchMaker.createRoom("pvp", { mapCode: restore.data.start.mapCode, restore }));
+    },
     transport: new WebSocketTransport({ maxPayload: MAX_CLIENT_MESSAGE_BYTES }),
     express: (app) => {
       const corsHeaders = {

@@ -326,6 +326,7 @@ describe("PvpRelayRoom lobby contract", () => {
 
     await leave(room, peer);
     expect(room.metadataSnapshot).toMatchObject({ visibility: "private", phase: "playing" });
+    expect(room.autoDispose).toBe(false);
     expect(room.privateSnapshot).toBe(true);
 
     const resumedHost = join(room, "host-return", "房主", "stable-host");
@@ -339,6 +340,27 @@ describe("PvpRelayRoom lobby contract", () => {
     acknowledgeHandoff(room, resumedHost);
     expect(lastSent<Record<string, unknown>>(resumedHost, "room-role"))
       .toMatchObject({ seat: 1, participating: true, playerId: "player-1" });
+  });
+
+  it("cancels idle disposal on return and gives the next outage a fresh five minutes", async () => {
+    vi.useFakeTimers();
+    const room = createRoom(2);
+    const disconnect = vi.spyOn(room, "disconnect").mockResolvedValue(undefined);
+    try {
+      const host = join(room, "host", "房主", "stable-host");
+      room.receive("lobby-ready", host, { ready: true });
+      await leave(room, host);
+      vi.advanceTimersByTime(299_000);
+      const back = join(room, "back", "房主", "stable-host");
+      vi.advanceTimersByTime(2_000);
+      expect(disconnect).not.toHaveBeenCalled();
+      await leave(room, back);
+      vi.advanceTimersByTime(300_000);
+      expect(disconnect).toHaveBeenCalledOnce();
+    } finally {
+      await room.onDispose();
+      vi.useRealTimers();
+    }
   });
 
   it("keeps one ready seat and gives the later device a private read-only role", () => {
@@ -1142,28 +1164,36 @@ describe("PvpRelayRoom lobby contract", () => {
     )).toHaveLength(1);
   });
 
-  it("appoints an already connected refresh of the original tab before older standby devices", async () => {
+  it("hands control to a same-tab refresh before the old socket leaves", async () => {
     const room = createRoom(2);
     room.allowReconnectionTime = 30;
     const reconnectKey = "same-desktop-tab";
     const original = join(room, "original", "棋手", "shared-account", reconnectKey);
     const phone = join(room, "phone", "棋手", "shared-account", "another-mobile-tab");
+    room.receive("lobby-ready", original, { ready: true });
+    room.receive("host-snapshot", original, { state: { sequence: 4 } });
+
     const refreshed = join(room, "refreshed", "棋手", "shared-account", reconnectKey);
+    expect(lastSent<LobbyRolePayload>(original, "room-role").canControl).toBe(false);
     expect(lastSent<LobbyRolePayload>(refreshed, "room-role").canControl).toBe(false);
+    expect(lastSent(refreshed, "room-control-handoff")).toMatchObject({ sequence: 4 });
+    acknowledgeHandoff(room, refreshed);
+    expect(lastSent<LobbyRolePayload>(refreshed, "room-role")).toMatchObject({ canControl: true, seat: 1, isHost: true });
+    expect(lastSent<LobbyRolePayload>(phone, "room-role")).toMatchObject({ canControl: false, isHost: false });
+    room.receive("host-snapshot", original, { state: { sequence: 5 } });
+    room.receive("room-sync", phone);
+    expect(lastSent(phone, "host-snapshot")).toMatchObject({ state: { sequence: 4 } });
+
     const pendingReconnection = new Deferred<Client>();
     vi.spyOn(room, "allowReconnection").mockReturnValue(pendingReconnection);
-
     dropSocket(room, original);
     const departure = room.onLeave(original, 1006);
-    pendingReconnection.reject(new Error("original socket expired"));
+    room.clients.push(original);
+    pendingReconnection.resolve(original);
     await departure;
 
-    try {
-      expect(lastSent<LobbyRolePayload>(refreshed, "room-role")).toMatchObject({ canControl: true, seat: 1, isHost: true });
-      expect(lastSent<LobbyRolePayload>(phone, "room-role")).toMatchObject({ canControl: false, isHost: false });
-    } finally {
-      room.onDispose();
-    }
+    expect(lastSent<LobbyRolePayload>(original, "room-role").canControl).toBe(false);
+    expect(lastSent<LobbyRolePayload>(refreshed, "room-role")).toMatchObject({ canControl: true, seat: 1, isHost: true });
   });
 
   it("transfers control after reconnect grace and leaves a late native reconnection read-only", async () => {
